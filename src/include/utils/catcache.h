@@ -64,6 +64,10 @@ typedef struct catcache
 	ScanKeyData cc_skey[CATCACHE_MAXKEYS];	/* precomputed key info for heap
 											 * scans */
 
+	/* CLOCK sweep hands, used when catalog_cache_max_size is set */
+	uint32		cc_clock_hand;	/* next tuple bucket to examine */
+	uint32		cc_lclock_hand; /* next list bucket to examine */
+
 	/*
 	 * Keep these at the end, so that compiling catcache.c with CATCACHE_STATS
 	 * doesn't break ABI for other modules
@@ -121,6 +125,7 @@ typedef struct catctup
 	int			refcount;		/* number of active references */
 	bool		dead;			/* dead but not yet removed? */
 	bool		negative;		/* negative cache entry? */
+	bool		clock_ref;		/* referenced since last CLOCK sweep? */
 	HeapTupleData tuple;		/* tuple management header */
 
 	/*
@@ -178,6 +183,7 @@ typedef struct catclist
 	bool		ordered;		/* members listed in index order? */
 	short		nkeys;			/* number of lookup keys specified */
 	int			n_members;		/* number of member tuples */
+	bool		clock_ref;		/* referenced since last CLOCK sweep? */
 	CatCache   *my_cache;		/* link to owning catcache */
 	pg_attribute_counted_by(n_members) CatCTup *members[FLEXIBLE_ARRAY_MEMBER]; /* members */
 } CatCList;
@@ -192,6 +198,14 @@ typedef struct catcacheheader
 
 /* this extern duplicates utils/memutils.h... */
 extern PGDLLIMPORT MemoryContext CacheMemoryContext;
+
+/* GUC: soft limit on total catcache size, in kB (0 = unlimited) */
+extern PGDLLIMPORT int catalog_cache_max_size;
+
+/* statistics for the catcache size limit machinery */
+extern void CatCacheGetLimitStats(uint64 *bytes, int64 *ntuples,
+								  int64 *nlists, uint64 *loads,
+								  uint64 *evictions);
 
 extern void CreateCacheMemoryContext(void);
 

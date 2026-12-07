@@ -394,6 +394,16 @@
   options => 'bytea_output_options',
 },
 
+{ name => 'catalog_cache_max_size', type => 'int', context => 'PGC_USERSET', group => 'RESOURCES_MEM',
+  short_desc => 'Sets a soft limit on the size of the system catalog cache of each backend.',
+  long_desc => '0 means no limit.',
+  flags => 'GUC_UNIT_KB | GUC_NOT_IN_SAMPLE',
+  variable => 'catalog_cache_max_size',
+  boot_val => '0',
+  min => '0',
+  max => 'MAX_KILOBYTES',
+},
+
 { name => 'check_function_bodies', type => 'bool', context => 'PGC_USERSET', group => 'CLIENT_CONN_STATEMENT',
   short_desc => 'Check routine bodies during CREATE FUNCTION and CREATE PROCEDURE.',
   variable => 'check_function_bodies',
@@ -2552,6 +2562,16 @@
   boot_val => 'DEFAULT_RECURSIVE_WORKTABLE_FACTOR',
   min => '0.001',
   max => '1000000.0',
+},
+
+{ name => 'relation_cache_max_size', type => 'int', context => 'PGC_USERSET', group => 'RESOURCES_MEM',
+  short_desc => 'Sets a soft limit on the size of the relation cache of each backend.',
+  long_desc => '0 means no limit.',
+  flags => 'GUC_UNIT_KB | GUC_NOT_IN_SAMPLE',
+  variable => 'relation_cache_max_size',
+  boot_val => '0',
+  min => '0',
+  max => 'MAX_KILOBYTES',
 },
 
 { name => 'remove_temp_files_after_crash', type => 'bool', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',

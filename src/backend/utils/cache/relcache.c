@@ -70,6 +70,7 @@
 #include "commands/publicationcmds.h"
 #include "commands/trigger.h"
 #include "common/int.h"
+#include "funcapi.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -209,6 +210,24 @@ static int	NextEOXactTupleDescNum = 0;
 static int	EOXactTupleDescArrayLen = 0;
 
 /*
+ * Soft limit on the total size of the relcache, in kB (0 = unlimited).  Sizes
+ * are estimates (see RelationEstimateSize).  When the limit is exceeded and a
+ * new entry has to be built, unreferenced entries are evicted in a batch,
+ * preferring entries with a low decayed access count.
+ */
+int			relation_cache_max_size = 0;
+
+/* bookkeeping for the size limit; maintained even when the limit is off */
+static uint64 RelCacheTotalBytes = 0;
+static uint64 RelCacheBuilds = 0;
+static uint64 RelCacheEvictions = 0;
+static uint32 relcache_tick = 1;	/* advanced at every transaction end */
+static bool relcache_evicting = false;
+
+static Size RelationEstimateSize(Relation relation);
+static void RelationCacheEvictSome(void);
+
+/*
  *		macros to manipulate the lookup hashtable
  */
 #define RelationCacheInsert(RELATION, replace_allowed)	\
@@ -217,6 +236,10 @@ do { \
 	hentry = (RelIdCacheEnt *) hash_search(RelationIdCache, \
 										   &((RELATION)->rd_id), \
 										   HASH_ENTER, &found); \
+	(RELATION)->rd_cache_count = 0; \
+	(RELATION)->rd_cache_tick = relcache_tick; \
+	(RELATION)->rd_memsize = RelationEstimateSize(RELATION); \
+	RelCacheTotalBytes += (RELATION)->rd_memsize; \
 	if (found) \
 	{ \
 		/* see comments in RelationBuildDesc and RelationBuildLocalRelation */ \
@@ -2150,6 +2173,17 @@ RelationIdGetRelation(Oid relationId)
 			return NULL;
 		}
 
+		/*
+		 * Count the access, at most once per transaction, so that a scan that
+		 * opens many relations does not make them all look hot.
+		 */
+		if (rd->rd_cache_tick != relcache_tick)
+		{
+			rd->rd_cache_tick = relcache_tick;
+			if (rd->rd_cache_count < 3)
+				rd->rd_cache_count++;
+		}
+
 		RelationIncrementReferenceCount(rd);
 		/* revalidate cache entry if necessary */
 		if (!rd->rd_isvalid)
@@ -2173,6 +2207,11 @@ RelationIdGetRelation(Oid relationId)
 	 * no reldesc in the cache, so have RelationBuildDesc() build one and add
 	 * it.
 	 */
+	if (unlikely(relation_cache_max_size > 0) &&
+		RelCacheTotalBytes > (uint64) relation_cache_max_size * 1024)
+		RelationCacheEvictSome();
+
+	RelCacheBuilds++;
 	rd = RelationBuildDesc(relationId, true);
 	if (RelationIsValid(rd))
 		RelationIncrementReferenceCount(rd);
@@ -2474,6 +2513,10 @@ static void
 RelationDestroyRelation(Relation relation, bool remember_tupdesc)
 {
 	Assert(RelationHasReferenceCountZero(relation));
+
+	Assert(RelCacheTotalBytes >= relation->rd_memsize);
+	RelCacheTotalBytes -= relation->rd_memsize;
+	relation->rd_memsize = 0;
 
 	/*
 	 * Make sure smgr and lower levels close the relation's files, if they
@@ -2788,6 +2831,9 @@ RelationRebuildRelation(Relation relation)
 		}
 		if (keep_policies)
 			SWAPFIELD(RowSecurityDesc *, rd_rsdesc);
+		/* eviction bookkeeping belongs to the entry, not to its contents */
+		SWAPFIELD(uint8, rd_cache_count);
+		SWAPFIELD(uint32, rd_cache_tick);
 		/* toast OID override must be preserved */
 		SWAPFIELD(Oid, rd_toastoid);
 		/* pgstat_info / enabled must be preserved */
@@ -2849,6 +2895,10 @@ RelationRebuildRelation(Relation relation)
 
 		/* And now we can throw away the temporary entry */
 		RelationDestroyRelation(newrel, !keep_tupdesc);
+
+		/* charge the rebuilt contents (newrel's old charge was just undone) */
+		relation->rd_memsize = RelationEstimateSize(relation);
+		RelCacheTotalBytes += relation->rd_memsize;
 	}
 }
 
@@ -2919,6 +2969,179 @@ RelationFlushRelation(Relation relation)
 		else
 			RelationRebuildRelation(relation);
 	}
+}
+
+/*
+ * RelationEstimateSize
+ *		Estimate the memory held by a relcache entry, including the
+ *		subsidiary structures that exist when it is inserted.  Structures
+ *		built lazily later (index lists, partition descriptors, ...) are not
+ *		included, so this is a lower bound.
+ */
+static Size
+RelationEstimateSize(Relation relation)
+{
+	Size		sz = GetMemoryChunkSpace(relation);
+
+	if (relation->rd_rel)
+		sz += GetMemoryChunkSpace(relation->rd_rel);
+	if (relation->rd_att)
+	{
+		TupleDesc	tupdesc = relation->rd_att;
+
+		sz += GetMemoryChunkSpace(tupdesc);
+		if (tupdesc->constr)
+		{
+			sz += GetMemoryChunkSpace(tupdesc->constr);
+			if (tupdesc->constr->defval)
+				sz += GetMemoryChunkSpace(tupdesc->constr->defval);
+			if (tupdesc->constr->check)
+				sz += GetMemoryChunkSpace(tupdesc->constr->check);
+		}
+	}
+	if (relation->trigdesc)
+	{
+		sz += GetMemoryChunkSpace(relation->trigdesc);
+		if (relation->trigdesc->triggers)
+			sz += GetMemoryChunkSpace(relation->trigdesc->triggers);
+	}
+	if (relation->rd_options)
+		sz += GetMemoryChunkSpace(relation->rd_options);
+	if (relation->rd_indextuple)
+		sz += GetMemoryChunkSpace(relation->rd_indextuple);
+	if (relation->rd_indexcxt)
+		sz += MemoryContextMemAllocated(relation->rd_indexcxt, true);
+	if (relation->rd_rulescxt)
+		sz += MemoryContextMemAllocated(relation->rd_rulescxt, true);
+	if (relation->rd_rsdesc)
+		sz += MemoryContextMemAllocated(relation->rd_rsdesc->rscxt, true);
+	if (relation->rd_partkeycxt)
+		sz += MemoryContextMemAllocated(relation->rd_partkeycxt, true);
+	if (relation->rd_pdcxt)
+		sz += MemoryContextMemAllocated(relation->rd_pdcxt, true);
+	if (relation->rd_pddcxt)
+		sz += MemoryContextMemAllocated(relation->rd_pddcxt, true);
+	if (relation->rd_partcheckcxt)
+		sz += MemoryContextMemAllocated(relation->rd_partcheckcxt, true);
+
+	return Min(sz, (Size) PG_UINT32_MAX);
+}
+
+/*
+ * RelationCacheEvictSome
+ *		Shrink the relcache to about 90% of relation_cache_max_size.
+ *
+ * Only unreferenced, ordinary entries are candidates; this is exactly the set
+ * that an invalidation message could remove at any moment, so the rest of the
+ * system must already cope with their disappearance.  We make up to four
+ * passes over the hash table.  Pass 0 evicts entries with a zero access count
+ * that were not used in the current transaction.  Each later pass ages the
+ * remaining counts by one; the last two passes also consider entries touched
+ * in the current transaction.  The limit is soft: if everything is pinned or
+ * hot, the cache simply stays larger.
+ */
+static void
+RelationCacheEvictSome(void)
+{
+	uint64		target;
+	HASH_SEQ_STATUS status;
+	RelIdCacheEnt *idhentry;
+
+	if (relcache_evicting || !criticalRelcachesBuilt ||
+		in_progress_list_len > 0 || !IsTransactionState())
+		return;
+	relcache_evicting = true;
+
+	target = ((uint64) relation_cache_max_size * 1024) / 10 * 9;
+
+	for (int pass = 0; pass < 4 && RelCacheTotalBytes > target; pass++)
+	{
+		hash_seq_init(&status, RelationIdCache);
+		while ((idhentry = (RelIdCacheEnt *) hash_seq_search(&status)) != NULL)
+		{
+			Relation	rel = idhentry->reldesc;
+
+			if (!RelationHasReferenceCountZero(rel) ||
+				rel->rd_isnailed ||
+				rel->rd_createSubid != InvalidSubTransactionId ||
+				rel->rd_firstRelfilelocatorSubid != InvalidSubTransactionId ||
+				rel->rd_droppedSubid != InvalidSubTransactionId)
+				continue;
+			if (pass < 2 && rel->rd_cache_tick == relcache_tick)
+				continue;
+
+			if (pass > 0 && rel->rd_cache_count > 0)
+				rel->rd_cache_count--;
+			if (rel->rd_cache_count > 0)
+				continue;
+
+			RelationClearRelation(rel);
+			RelCacheEvictions++;
+
+			if (RelCacheTotalBytes <= target)
+			{
+				hash_seq_term(&status);
+				break;
+			}
+		}
+	}
+
+	relcache_evicting = false;
+}
+
+/*
+ * RelCacheGetLimitStats
+ *		Report relcache size and eviction counters (for pg_cache_stats()).
+ */
+void
+RelCacheGetLimitStats(uint64 *bytes, int64 *nentries, uint64 *builds,
+					  uint64 *evictions)
+{
+	*bytes = RelCacheTotalBytes;
+	*nentries = RelationIdCache ? hash_get_num_entries(RelationIdCache) : 0;
+	*builds = RelCacheBuilds;
+	*evictions = RelCacheEvictions;
+}
+
+/*
+ * pg_cache_stats - SQL-callable report of catcache/relcache sizes and
+ * eviction counters for this backend.
+ */
+Datum
+pg_cache_stats(PG_FUNCTION_ARGS)
+{
+	TupleDesc	tupdesc;
+	Datum		values[11];
+	bool		nulls[11] = {false};
+	uint64		cbytes,
+				cloads,
+				cevict,
+				rbytes,
+				rbuilds,
+				revict;
+	int64		ctuples,
+				clists,
+				rentries;
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+
+	CatCacheGetLimitStats(&cbytes, &ctuples, &clists, &cloads, &cevict);
+	RelCacheGetLimitStats(&rbytes, &rentries, &rbuilds, &revict);
+
+	values[0] = Int64GetDatum((int64) cbytes);
+	values[1] = Int64GetDatum(ctuples);
+	values[2] = Int64GetDatum(clists);
+	values[3] = Int64GetDatum((int64) cloads);
+	values[4] = Int64GetDatum((int64) cevict);
+	values[5] = Int64GetDatum((int64) rbytes);
+	values[6] = Int64GetDatum(rentries);
+	values[7] = Int64GetDatum((int64) rbuilds);
+	values[8] = Int64GetDatum((int64) revict);
+	values[9] = Int64GetDatum((int64) MemoryContextMemAllocated(CacheMemoryContext, true));
+	values[10] = Int64GetDatum((int64) MemoryContextMemAllocated(TopMemoryContext, true));
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }
 
 /*
@@ -3262,6 +3485,9 @@ AtEOXact_RelationCache(bool isCommit)
 	HASH_SEQ_STATUS status;
 	RelIdCacheEnt *idhentry;
 	int			i;
+
+	/* advance the access-counting clock used by relation_cache_max_size */
+	relcache_tick++;
 
 	/*
 	 * Forget in_progress_list.  This is relevant when we're aborting due to
