@@ -83,6 +83,23 @@ static CatCInProgress *catcache_in_progress_stack = NULL;
 /* Cache management header --- pointer is NULL until created */
 static CatCacheHeader *CacheHdr = NULL;
 
+/*
+ * Soft limit on the total size of all catcache entries (tuples and lists),
+ * in kB.  0 means no limit.  When the limit is exceeded, a CLOCK sweep evicts
+ * unreferenced entries that have not been used since the previous sweep.
+ */
+int			catalog_cache_max_size = 0;
+
+/* bookkeeping for the size limit; maintained even when the limit is off */
+static uint64 CatCacheTotalBytes = 0;
+static uint64 CatCacheLoads = 0;
+static uint64 CatCacheEvictions = 0;
+static CatCache *catcache_clock_cache = NULL;
+static bool catcache_evicting = false;
+
+/* max number of (cache, bucket) visits per eviction call */
+#define CATCACHE_EVICT_MAX_STEPS 4096
+
 static inline HeapTuple SearchCatCacheInternal(CatCache *cache,
 											   int nkeys,
 											   Datum v1, Datum v2,
@@ -108,6 +125,7 @@ static void CatCachePrintStats(int code, Datum arg);
 #endif
 static void CatCacheRemoveCTup(CatCache *cache, CatCTup *ct);
 static void CatCacheRemoveCList(CatCache *cache, CatCList *cl);
+static void CatCacheEvictSome(void);
 static void RehashCatCache(CatCache *cp);
 static void RehashCatCacheLists(CatCache *cp);
 static void CatalogCacheInitializeCache(CatCache *cache);
@@ -571,6 +589,7 @@ CatCacheRemoveCTup(CatCache *cache, CatCTup *ct)
 		CatCacheFreeKeys(cache->cc_tupdesc, cache->cc_nkeys,
 						 cache->cc_keyno, ct->keys);
 
+	CatCacheTotalBytes -= GetMemoryChunkSpace(ct);
 	pfree(ct);
 
 	--cache->cc_ntup;
@@ -615,6 +634,7 @@ CatCacheRemoveCList(CatCache *cache, CatCList *cl)
 	CatCacheFreeKeys(cache->cc_tupdesc, cl->nkeys,
 					 cache->cc_keyno, cl->keys);
 
+	CatCacheTotalBytes -= GetMemoryChunkSpace(cl);
 	pfree(cl);
 
 	--cache->cc_nlist;
@@ -1486,6 +1506,7 @@ SearchCatCacheInternal(CatCache *cache,
 		 * near the front of the hashbucket's list.)
 		 */
 		dlist_move_head(bucket, &ct->cache_elem);
+		ct->clock_ref = true;
 
 		/*
 		 * If it's a positive entry, bump its refcount and return it. If it's
@@ -1857,6 +1878,7 @@ SearchCatCacheList(CatCache *cache,
 		 * individually.)
 		 */
 		dlist_move_head(lbucket, &cl->cache_elem);
+		cl->clock_ref = true;
 
 		/* Bump the list's refcount and return it */
 		ResourceOwnerEnlarge(CurrentResourceOwner);
@@ -2085,6 +2107,8 @@ SearchCatCacheList(CatCache *cache,
 	cl->nkeys = nkeys;
 	cl->hash_value = lHashValue;
 	cl->n_members = nmembers;
+	cl->clock_ref = false;
+	CatCacheTotalBytes += GetMemoryChunkSpace(cl);
 
 	i = 0;
 	foreach(ctlist_item, ctlist)
@@ -2169,6 +2193,17 @@ CatalogCacheCreateEntry(CatCache *cache, HeapTuple ntp, Datum *arguments,
 {
 	CatCTup    *ct;
 	MemoryContext oldcxt;
+
+	/*
+	 * If the cache has outgrown its size limit, make room before adding
+	 * anything new.  This runs before we allocate, so that the new entry can
+	 * never be a victim.  Entries pinned by callers (refcount > 0) are never
+	 * evicted, so this is safe at any point where an invalidation could also
+	 * have removed entries.
+	 */
+	if (unlikely(catalog_cache_max_size > 0) &&
+		CatCacheTotalBytes > (uint64) catalog_cache_max_size * 1024)
+		CatCacheEvictSome();
 
 	if (ntp)
 	{
@@ -2289,7 +2324,10 @@ CatalogCacheCreateEntry(CatCache *cache, HeapTuple ntp, Datum *arguments,
 	ct->refcount = 0;			/* for the moment */
 	ct->dead = false;
 	ct->negative = (ntp == NULL);
+	ct->clock_ref = false;
 	ct->hash_value = hashValue;
+	CatCacheTotalBytes += GetMemoryChunkSpace(ct);
+	CatCacheLoads++;
 
 	dlist_push_head(&cache->cc_bucket[hashIndex], &ct->cache_elem);
 
@@ -2304,6 +2342,142 @@ CatalogCacheCreateEntry(CatCache *cache, HeapTuple ntp, Datum *arguments,
 		RehashCatCache(cache);
 
 	return ct;
+}
+
+/*
+ * CatCacheClockVisit
+ *		Examine one hash bucket of tuples and one bucket of lists of the given
+ *		cache, clearing the reference bit of recently used entries and
+ *		evicting unreferenced entries whose bit is already clear.
+ *
+ * Tuples that belong to a CatCList are left for the list's own CLOCK state to
+ * decide; when a list is evicted its members go with it.
+ */
+static void
+CatCacheClockVisit(CatCache *cache)
+{
+	dlist_mutable_iter iter;
+
+	if (cache->cc_ntup > 0)
+	{
+		uint32		b = cache->cc_clock_hand % cache->cc_nbuckets;
+
+		cache->cc_clock_hand = b + 1;
+		dlist_foreach_modify(iter, &cache->cc_bucket[b])
+		{
+			CatCTup    *ct = dlist_container(CatCTup, cache_elem, iter.cur);
+
+			if (ct->refcount > 0 || ct->dead || ct->c_list != NULL)
+				continue;
+			if (ct->clock_ref)
+			{
+				ct->clock_ref = false;
+				continue;
+			}
+			CatCacheRemoveCTup(cache, ct);
+			CatCacheEvictions++;
+		}
+	}
+
+	if (cache->cc_nlist > 0)
+	{
+		uint32		b = cache->cc_lclock_hand % cache->cc_nlbuckets;
+
+		cache->cc_lclock_hand = b + 1;
+		dlist_foreach_modify(iter, &cache->cc_lbucket[b])
+		{
+			CatCList   *cl = dlist_container(CatCList, cache_elem, iter.cur);
+
+			if (cl->refcount > 0 || cl->dead)
+				continue;
+			if (cl->clock_ref)
+			{
+				cl->clock_ref = false;
+				continue;
+			}
+
+			/*
+			 * Evict the list together with its members: mark the members
+			 * dead so that CatCacheRemoveCList frees the unpinned ones (a
+			 * pinned one is freed when it is released).
+			 */
+			for (int i = 0; i < cl->n_members; i++)
+				cl->members[i]->dead = true;
+			CatCacheRemoveCList(cache, cl);
+			CatCacheEvictions++;
+		}
+	}
+}
+
+/*
+ * CatCacheEvictSome
+ *		Shrink the catcaches to about 90% of catalog_cache_max_size using a
+ *		CLOCK sweep over all caches in round-robin order.
+ *
+ * The amount of work per call is bounded; if the sweep could not free enough
+ * (for example because most entries are pinned or were recently used), the
+ * next entry creation continues where this one stopped.  The limit is
+ * therefore a soft one.
+ */
+static void
+CatCacheEvictSome(void)
+{
+	uint64		target;
+	CatCache   *cache;
+
+	if (catcache_evicting || CacheHdr == NULL)
+		return;
+	catcache_evicting = true;
+
+	target = ((uint64) catalog_cache_max_size * 1024) / 10 * 9;
+	cache = catcache_clock_cache;
+
+	for (int step = 0;
+		 step < CATCACHE_EVICT_MAX_STEPS && CatCacheTotalBytes > target;
+		 step++)
+	{
+		if (cache == NULL)
+			cache = slist_container(CatCache, cc_next,
+									slist_head_node(&CacheHdr->ch_caches));
+
+		CatCacheClockVisit(cache);
+
+		if (slist_has_next(&CacheHdr->ch_caches, &cache->cc_next))
+			cache = slist_container(CatCache, cc_next,
+									slist_next_node(&CacheHdr->ch_caches,
+													&cache->cc_next));
+		else
+			cache = NULL;
+	}
+
+	catcache_clock_cache = cache;
+	catcache_evicting = false;
+}
+
+/*
+ * CatCacheGetLimitStats
+ *		Report catcache size and eviction counters (for pg_cache_stats()).
+ */
+void
+CatCacheGetLimitStats(uint64 *bytes, int64 *ntuples, int64 *nlists,
+					  uint64 *loads, uint64 *evictions)
+{
+	slist_iter	iter;
+
+	*bytes = CatCacheTotalBytes;
+	*loads = CatCacheLoads;
+	*evictions = CatCacheEvictions;
+	*ntuples = 0;
+	*nlists = 0;
+	if (CacheHdr == NULL)
+		return;
+	*ntuples = CacheHdr->ch_ntup;
+	slist_foreach(iter, &CacheHdr->ch_caches)
+	{
+		CatCache   *cache = slist_container(CatCache, cc_next, iter.cur);
+
+		*nlists += cache->cc_nlist;
+	}
 }
 
 /*

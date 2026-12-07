@@ -65,6 +65,11 @@ typedef struct RelationData
 								 * rd_replidindex) */
 	bool		rd_statvalid;	/* is rd_statlist valid? */
 
+	/* bookkeeping for relation_cache_max_size; managed by relcache.c only */
+	uint8		rd_cache_count; /* decayed access count (0..3) */
+	uint32		rd_cache_tick;	/* xact tick of the last counted access */
+	uint32		rd_memsize;		/* bytes charged to the relcache limit */
+
 	/*----------
 	 * rd_createSubid is the ID of the highest subtransaction the rel has
 	 * survived into or zero if the rel or its storage was created before the

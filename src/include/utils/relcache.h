@@ -158,6 +158,12 @@ extern void RelationCacheInitFileRemove(void);
 /* should be used only by relcache.c and catcache.c */
 extern PGDLLIMPORT bool criticalRelcachesBuilt;
 
+/* GUC: soft limit on the total size of the relcache, in kB (0 = unlimited) */
+extern PGDLLIMPORT int relation_cache_max_size;
+
+extern void RelCacheGetLimitStats(uint64 *bytes, int64 *nentries,
+								  uint64 *builds, uint64 *evictions);
+
 /* should be used only by relcache.c and postinit.c */
 extern PGDLLIMPORT bool criticalSharedRelcachesBuilt;
 
