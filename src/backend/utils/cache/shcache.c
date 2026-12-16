@@ -1,0 +1,1477 @@
+/*-------------------------------------------------------------------------
+ *
+ * shcache.c
+ *	  Shared L2 catalog and relation metadata cache backed by DSA.
+ *
+ * Architecture:
+ *	  - L1 (catcache.c / relcache.c) remains completely backend-local and
+ *		lock-free on hits.  Callers outside the cache modules continue to see
+ *		ordinary backend-local HeapTuple and Relation pointers.
+ *	  - L2 lives in a dynamic shared memory area (DSA) rooted in a small
+ *		256 kB in-place shared-memory header (so postmaster can initialize it
+ *		and backends attach lazily on first L2 access).
+ *	  - Entries are organized into 128 cacheline-aligned lock partitions, each
+ *		owning 512 hash buckets (65,536 buckets total in fixed shmem) and a
+ *		CLOCK hand for low-overhead per-partition eviction under the partition
+ *		LWLock already held on insert.
+ *	  - L2 invalidation never touches DSA inside SIInsertDataEntries() (which
+ *		runs inside critical sections during inplace catalog updates).  Instead
+ *		SISeg tracks a non-blocking virtual cursor (shcacheNextMsgNum), and
+ *		backends entering L2 drain pending sinvals under SharedCacheInvalLock.
+ *		Bulk invalidations (CatCList per-cache flushes, catalog flushes, whole
+ *		relcache flushes, and sinval queue resets) are O(1) atomic epoch bumps.
+ *	  - Singleflight loading uses a short-lived LOADING stub + ConditionVariable
+ *		per partition, guarded against deadlocks by refusing to sleep whenever
+ *		the backend already owns a LOADING stub, holds any strong relation lock
+ *		or LWLock, or exceeds a 10 ms wait budget.
+ *
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1994, Regents of the University of California
+ *
+ * IDENTIFICATION
+ *	  src/backend/utils/cache/shcache.c
+ *
+ *-------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include "access/parallel.h"
+#include "access/xact.h"
+#include "catalog/binary_upgrade.h"
+#include "catalog/catalog.h"
+#include "common/hashfn.h"
+#include "miscadmin.h"
+#include "portability/instr_time.h"
+#include "storage/condition_variable.h"
+#include "storage/ipc.h"
+#include "storage/lock.h"
+#include "storage/lwlock.h"
+#include "storage/procnumber.h"
+#include "storage/shmem.h"
+#include "storage/sinvaladt.h"
+#include "storage/subsystems.h"
+#include "utils/dsa.h"
+#include "utils/inval.h"
+#include "utils/memutils.h"
+#include "utils/relcache.h"
+#include "utils/shcache.h"
+#include "utils/snapmgr.h"
+#include "utils/syscache.h"
+#include "utils/wait_event.h"
+
+/* GUC: soft limit on shared L2 cache size in kB (0 = disabled) */
+int			shared_cache_max_size = 0;
+
+#define SHCACHE_DSA_INIT_SIZE			(256 * 1024)
+
+#define SHCACHE_NUM_PARTITIONS_LOG2		7
+#define SHCACHE_NUM_PARTITIONS			(1 << SHCACHE_NUM_PARTITIONS_LOG2)	/* 128 */
+#define SHCACHE_BUCKETS_PER_PART_LOG2	9
+#define SHCACHE_BUCKETS_PER_PART		(1 << SHCACHE_BUCKETS_PER_PART_LOG2)	/* 512 */
+
+/* Max buckets visited per partition CLOCK eviction sweep (4 full passes for clock_ref <= 3) */
+#define SHCACHE_EVICT_MAX_STEPS			(SHCACHE_BUCKETS_PER_PART * 4)
+
+/* Minimum per-partition quota where strict per-partition budgeting applies */
+#define SHCACHE_MIN_PART_QUOTA			(32 * 1024)
+
+/* Max headroom freed in one partition sweep */
+#define SHCACHE_EVICT_MAX_HEADROOM		(64 * 1024)
+
+/* Max wait time (ms) on another backend's LOADING stub before loading locally */
+#define SHCACHE_LOAD_WAIT_MS			10
+
+/* Entry state flags (protected by owning partition LW_EXCLUSIVE lock) */
+#define SHCACHE_FLAG_VALID				0x01
+#define SHCACHE_FLAG_LOADING			0x02
+#define SHCACHE_FLAG_INVALIDATED		0x04
+
+typedef struct ShCacheEntry
+{
+	dsa_pointer next;			/* next entry in bucket chain */
+	uint32		bucket_hash;	/* routing hash */
+	uint8		kind;			/* ShCacheKind */
+	uint8		flags;			/* SHCACHE_FLAG_* */
+	uint8		clock_ref;		/* separate byte: written under LW_SHARED */
+	uint8		pad;
+	int16		cache_id;		/* syscache ID, or 0 */
+	uint16		key_len;		/* exact key bytes length */
+	Oid			db_id;			/* database OID, or InvalidOid if shared */
+	uint32		obj_hash;		/* CatCache hashValue, or relId */
+	ProcNumber	loader_proc;	/* backend owning SHCACHE_FLAG_LOADING */
+	uint32		alloc_size;		/* bytes charged against shared_cache_max_size */
+	uint32		data_len;		/* serialized payload length */
+	uint64		global_epoch;	/* ctl->global_epoch when created */
+	uint64		kind_epoch;		/* catlist_epoch or relcache_epoch when created */
+} ShCacheEntry;
+
+#define SHCACHE_ENTRY_KEY_OFFSET	MAXALIGN(sizeof(ShCacheEntry))
+#define SHCACHE_ENTRY_KEY_PTR(e)	((char *) (e) + SHCACHE_ENTRY_KEY_OFFSET)
+#define SHCACHE_ENTRY_DATA_OFFSET(key_len) \
+	(SHCACHE_ENTRY_KEY_OFFSET + MAXALIGN((Size) (key_len)))
+#define SHCACHE_ENTRY_DATA_PTR(e) \
+	((char *) (e) + SHCACHE_ENTRY_DATA_OFFSET((e)->key_len))
+
+#define SHCACHE_NUM_SIZE_CLASSES		11
+
+typedef struct pg_attribute_aligned(PG_CACHE_LINE_SIZE) ShCachePartition
+{
+	LWLock		lock;
+	ConditionVariable wait_cv;
+	uint32		clock_hand;
+	uint32		free_bytes;
+	dsa_pointer freelist[SHCACHE_NUM_SIZE_CLASSES];
+	pg_atomic_uint64 bytes;
+	pg_atomic_uint64 entries;
+	pg_atomic_uint64 cat_hits;
+	pg_atomic_uint64 cat_misses;
+	pg_atomic_uint64 rel_hits;
+	pg_atomic_uint64 rel_misses;
+	pg_atomic_uint64 evictions;
+} ShCachePartition;
+
+typedef struct SharedCacheShmemControl
+{
+	LWLock		inval_lock;
+	void	   *raw_dsa_area;
+	pg_atomic_uint64 invals;
+	pg_atomic_uint64 global_epoch;
+	pg_atomic_uint64 relcache_epoch;
+	pg_atomic_uint64 catlist_epoch[SysCacheSize];
+	ShCachePartition parts[SHCACHE_NUM_PARTITIONS];
+	dsa_pointer buckets[SHCACHE_NUM_PARTITIONS][SHCACHE_BUCKETS_PER_PART];
+} SharedCacheShmemControl;
+
+static SharedCacheShmemControl *shcache_ctl = NULL;
+static dsa_area *shcache_dsa = NULL;
+static int	shcache_loading_depth = 0;
+static uint32 shcache_admit_sample = 0;
+
+static const uint32 shcache_size_classes[SHCACHE_NUM_SIZE_CLASSES] = {
+	64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 24576, 32768
+};
+
+/* Active LOADING stub owned by this backend, for FATAL/shmem-exit cleanup */
+static struct
+{
+	bool		active;
+	uint32		bucket_hash;
+	dsa_pointer stub_dp;
+} shcache_proc_stub = {false, 0, InvalidDsaPointer};
+
+static void SharedCacheShmemRequest(void *arg);
+static void SharedCacheShmemInit(void *arg);
+static bool ShCacheEnsureAttached(void);
+static void ShCacheShmemExit(int code, Datum arg);
+static void ShCacheRemoveStubOnExit(void);
+
+const ShmemCallbacks SharedCacheShmemCallbacks = {
+	.request_fn = SharedCacheShmemRequest,
+	.init_fn = SharedCacheShmemInit,
+};
+
+static inline Size
+shcache_dsa_init_size(void)
+{
+	Size		sz = SHCACHE_DSA_INIT_SIZE;
+
+	Assert(dsa_minimum_size() <= sz);
+	return MAXALIGN(sz);
+}
+
+static Size
+SharedCacheShmemSize(void)
+{
+	Size		sz;
+
+	sz = MAXALIGN(sizeof(SharedCacheShmemControl));
+	sz = add_size(sz, shcache_dsa_init_size());
+	return sz;
+}
+
+static void
+SharedCacheShmemRequest(void *arg)
+{
+	ShmemRequestStruct(.name = "Shared Metadata Cache",
+					   .size = SharedCacheShmemSize(),
+					   .ptr = (void **) &shcache_ctl,
+		);
+}
+
+static void
+SharedCacheShmemInit(void *arg)
+{
+	SharedCacheShmemControl *ctl = shcache_ctl;
+	char	   *p = (char *) ctl;
+	dsa_area   *dsa;
+
+	memset(ctl, 0, sizeof(SharedCacheShmemControl));
+	LWLockInitialize(&ctl->inval_lock, LWTRANCHE_SHCACHE_INVAL);
+
+	p += MAXALIGN(sizeof(SharedCacheShmemControl));
+	ctl->raw_dsa_area = p;
+
+	dsa = dsa_create_in_place(ctl->raw_dsa_area,
+							  shcache_dsa_init_size(),
+							  LWTRANCHE_SHCACHE_DSA, NULL);
+	dsa_pin(dsa);
+	dsa_detach(dsa);
+
+	pg_atomic_init_u64(&ctl->invals, 0);
+	pg_atomic_init_u64(&ctl->global_epoch, 1);
+	pg_atomic_init_u64(&ctl->relcache_epoch, 1);
+
+	for (int i = 0; i < SysCacheSize; i++)
+		pg_atomic_init_u64(&ctl->catlist_epoch[i], 1);
+
+	for (int i = 0; i < SHCACHE_NUM_PARTITIONS; i++)
+	{
+		LWLockInitialize(&ctl->parts[i].lock, LWTRANCHE_SHCACHE_HASH);
+		ConditionVariableInit(&ctl->parts[i].wait_cv);
+		ctl->parts[i].clock_hand = 0;
+		ctl->parts[i].free_bytes = 0;
+		for (int c = 0; c < SHCACHE_NUM_SIZE_CLASSES; c++)
+			ctl->parts[i].freelist[c] = InvalidDsaPointer;
+		pg_atomic_init_u64(&ctl->parts[i].bytes, 0);
+		pg_atomic_init_u64(&ctl->parts[i].entries, 0);
+		pg_atomic_init_u64(&ctl->parts[i].cat_hits, 0);
+		pg_atomic_init_u64(&ctl->parts[i].cat_misses, 0);
+		pg_atomic_init_u64(&ctl->parts[i].rel_hits, 0);
+		pg_atomic_init_u64(&ctl->parts[i].rel_misses, 0);
+		pg_atomic_init_u64(&ctl->parts[i].evictions, 0);
+	}
+}
+
+static bool
+ShCacheEnsureAttached(void)
+{
+	MemoryContext oldcxt;
+
+	if (likely(shcache_dsa != NULL))
+		return true;
+
+	if (shcache_ctl == NULL || !IsUnderPostmaster)
+		return false;
+
+	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	shcache_dsa = dsa_attach_in_place(shcache_ctl->raw_dsa_area, NULL);
+	dsa_pin_mapping(shcache_dsa);
+	before_shmem_exit(ShCacheShmemExit, (Datum) 0);
+	MemoryContextSwitchTo(oldcxt);
+
+	return true;
+}
+
+static inline uint32
+ShCacheComputeBucketHash(ShCacheKind kind, Oid db_id, int16 cache_id, uint32 obj_hash)
+{
+	uint32		h;
+
+	h = murmurhash32(((uint32) kind << 24) ^ ((uint32) (uint16) cache_id));
+	h = hash_combine(h, murmurhash32((uint32) db_id));
+	h = hash_combine(h, murmurhash32(obj_hash));
+	return h;
+}
+
+static inline uint32
+ShCachePartIdx(uint32 bucket_hash)
+{
+	return bucket_hash & (SHCACHE_NUM_PARTITIONS - 1);
+}
+
+static inline uint32
+ShCacheBucketIdx(uint32 bucket_hash)
+{
+	return (bucket_hash >> SHCACHE_NUM_PARTITIONS_LOG2) & (SHCACHE_BUCKETS_PER_PART - 1);
+}
+
+static inline uint64
+ShCacheCurrentKindEpoch(ShCacheKind kind, int16 cache_id)
+{
+	switch (kind)
+	{
+		case SHCACHE_KIND_CATTUP:
+			return 1;
+		case SHCACHE_KIND_CATLIST:
+			Assert(cache_id >= 0 && cache_id < SysCacheSize);
+			return pg_atomic_read_u64(&shcache_ctl->catlist_epoch[cache_id]);
+		case SHCACHE_KIND_RELCACHE:
+		case SHCACHE_KIND_PARTDESC:
+			return pg_atomic_read_u64(&shcache_ctl->relcache_epoch);
+	}
+	return 1;
+}
+
+static inline const char *
+ShCacheHandleKeyPtr(const ShCacheLoadHandle *handle)
+{
+	return handle->key_alloc ? handle->key_alloc : handle->key_inline;
+}
+
+static inline void
+ShCacheFreeHandleKey(ShCacheLoadHandle *handle)
+{
+	if (handle->key_alloc != NULL)
+	{
+		pfree(handle->key_alloc);
+		handle->key_alloc = NULL;
+	}
+}
+
+static inline void
+ShCacheRecordHit(ShCachePartition *part, ShCacheKind kind)
+{
+	if (kind == SHCACHE_KIND_CATTUP || kind == SHCACHE_KIND_CATLIST)
+		pg_atomic_fetch_add_u64(&part->cat_hits, 1);
+	else
+		pg_atomic_fetch_add_u64(&part->rel_hits, 1);
+}
+
+static inline void
+ShCacheRecordMiss(ShCachePartition *part, ShCacheKind kind)
+{
+	if (kind == SHCACHE_KIND_CATTUP || kind == SHCACHE_KIND_CATLIST)
+		pg_atomic_fetch_add_u64(&part->cat_misses, 1);
+	else
+		pg_atomic_fetch_add_u64(&part->rel_misses, 1);
+}
+
+/*
+ * Higher-cost entries (PartitionDesc, RelCacheImage, CatCList) get higher
+ * CLOCK retention counts so one-off CatCTup scans cannot displace them when
+ * L2 is smaller than the total metadata working set.
+ */
+static inline uint8
+ShCacheInitialClockRef(ShCacheKind kind)
+{
+	switch (kind)
+	{
+		case SHCACHE_KIND_PARTDESC:
+		case SHCACHE_KIND_RELCACHE:
+			return 3;
+		case SHCACHE_KIND_CATLIST:
+			return 2;
+		case SHCACHE_KIND_CATTUP:
+			return 1;
+	}
+	return 1;
+}
+
+static inline uint8
+ShCacheHitClockRef(ShCacheKind kind)
+{
+	switch (kind)
+	{
+		case SHCACHE_KIND_PARTDESC:
+		case SHCACHE_KIND_RELCACHE:
+			return 3;
+		case SHCACHE_KIND_CATLIST:
+		case SHCACHE_KIND_CATTUP:
+			return 2;
+	}
+	return 2;
+}
+
+static inline void
+ShCachePartAddUsageLocked(ShCachePartition *part, uint64 add_bytes, uint64 add_entries)
+{
+	pg_atomic_write_u64(&part->bytes, pg_atomic_read_u64(&part->bytes) + add_bytes);
+	pg_atomic_write_u64(&part->entries, pg_atomic_read_u64(&part->entries) + add_entries);
+}
+
+static inline void
+ShCachePartSubUsageLocked(ShCachePartition *part, uint64 sub_bytes, uint64 sub_entries)
+{
+	uint64		cur_b = pg_atomic_read_u64(&part->bytes);
+	uint64		cur_e = pg_atomic_read_u64(&part->entries);
+
+	pg_atomic_write_u64(&part->bytes, cur_b >= sub_bytes ? cur_b - sub_bytes : 0);
+	pg_atomic_write_u64(&part->entries, cur_e >= sub_entries ? cur_e - sub_entries : 0);
+}
+
+static uint64
+ShCacheTotalBytes(void)
+{
+	uint64		sum = 0;
+
+	for (int i = 0; i < SHCACHE_NUM_PARTITIONS; i++)
+		sum += pg_atomic_read_u64(&shcache_ctl->parts[i].bytes);
+	return sum;
+}
+
+/*
+ * Map an entry allocation size (<= 32 kB) to one of dsa.c's exact block size
+ * classes so evicted entries can be recycled inside their owning partition
+ * under part->lock without acquiring dsa.c's global size-class pool locks.
+ */
+static inline int
+ShCacheRoundSizeClass(Size raw_sz, Size *rounded_out)
+{
+	for (int c = 0; c < SHCACHE_NUM_SIZE_CLASSES; c++)
+	{
+		if (raw_sz <= shcache_size_classes[c])
+		{
+			*rounded_out = shcache_size_classes[c];
+			return c;
+		}
+	}
+	*rounded_out = raw_sz;
+	return -1;
+}
+
+static inline int
+ShCacheExactSizeClass(uint32 alloc_sz)
+{
+	for (int c = 0; c < SHCACHE_NUM_SIZE_CLASSES; c++)
+	{
+		if (alloc_sz == shcache_size_classes[c])
+			return c;
+	}
+	return -1;
+}
+
+static inline uint32
+ShCacheMaxPartFreeBytes(void)
+{
+	uint64		part_quota = ((uint64) shared_cache_max_size * 1024) / SHCACHE_NUM_PARTITIONS;
+
+	if (part_quota < SHCACHE_MIN_PART_QUOTA)
+		return 0;
+	return (uint32) Min(part_quota / 8, (uint64) (64 * 1024));
+}
+
+static inline void
+ShCacheFreeBlockLocked(ShCachePartition *part, dsa_pointer dp, uint32 alloc_sz,
+					   uint32 max_free_bytes)
+{
+	int			cls = ShCacheExactSizeClass(alloc_sz);
+
+	if (cls >= 0 && part->free_bytes + alloc_sz <= max_free_bytes)
+	{
+		*(dsa_pointer *) dsa_get_address(shcache_dsa, dp) = part->freelist[cls];
+		part->freelist[cls] = dp;
+		part->free_bytes += alloc_sz;
+		return;
+	}
+	dsa_free(shcache_dsa, dp);
+}
+
+static void
+ShCacheDrainFreelistLocked(ShCachePartition *part)
+{
+	for (int c = 0; c < SHCACHE_NUM_SIZE_CLASSES; c++)
+	{
+		dsa_pointer dp = part->freelist[c];
+
+		part->freelist[c] = InvalidDsaPointer;
+		while (DsaPointerIsValid(dp))
+		{
+			dsa_pointer next_dp = *(dsa_pointer *) dsa_get_address(shcache_dsa, dp);
+
+			dsa_free(shcache_dsa, dp);
+			dp = next_dp;
+		}
+	}
+	part->free_bytes = 0;
+}
+
+/*
+ * Remove any dangling LOADING stub on process exit (e.g., FATAL).
+ */
+static void
+ShCacheRemoveStubOnExit(void)
+{
+	uint32		part_idx;
+	uint32		bucket_idx;
+	ShCachePartition *part;
+	dsa_pointer *prev_ptr;
+	dsa_pointer cur_dp;
+
+	if (!shcache_proc_stub.active || shcache_dsa == NULL || shcache_ctl == NULL)
+		return;
+
+	part_idx = ShCachePartIdx(shcache_proc_stub.bucket_hash);
+	bucket_idx = ShCacheBucketIdx(shcache_proc_stub.bucket_hash);
+	part = &shcache_ctl->parts[part_idx];
+
+	LWLockAcquire(&part->lock, LW_EXCLUSIVE);
+	prev_ptr = &shcache_ctl->buckets[part_idx][bucket_idx];
+	cur_dp = *prev_ptr;
+	while (DsaPointerIsValid(cur_dp))
+	{
+		ShCacheEntry *e = (ShCacheEntry *) dsa_get_address(shcache_dsa, cur_dp);
+
+		if (cur_dp == shcache_proc_stub.stub_dp)
+		{
+			*prev_ptr = e->next;
+			dsa_free(shcache_dsa, cur_dp);
+			break;
+		}
+		prev_ptr = &e->next;
+		cur_dp = e->next;
+	}
+	shcache_proc_stub.active = false;
+	shcache_proc_stub.stub_dp = InvalidDsaPointer;
+	shcache_loading_depth = 0;
+	LWLockRelease(&part->lock);
+
+	ConditionVariableBroadcast(&part->wait_cv);
+}
+
+static void
+ShCacheShmemExit(int code, Datum arg)
+{
+	ConditionVariableCancelSleep();
+	ShCacheRemoveStubOnExit();
+
+	if (shcache_dsa != NULL)
+	{
+		dsa_detach(shcache_dsa);
+		shcache_dsa = NULL;
+		dsa_release_in_place(shcache_ctl->raw_dsa_area);
+	}
+}
+
+/*
+ * Check whether this backend may read from or publish to the shared L2 cache.
+ */
+bool
+SharedCacheCanUse(void)
+{
+	if (shared_cache_max_size <= 0 ||
+		shcache_ctl == NULL ||
+		!IsUnderPostmaster ||
+		!criticalRelcachesBuilt ||
+		IsBootstrapProcessingMode() ||
+		IsBinaryUpgrade ||
+		!IsTransactionState())
+		return false;
+
+	if (HistoricSnapshotActive() ||
+		IsInParallelMode() ||
+		IsParallelWorker() ||
+		TransactionHasPendingInvalidations() ||
+		SharedInvalidHasPendingMessages())
+		return false;
+
+	return true;
+}
+
+/*
+ * Delete all entries matching (kind, db_id, cache_id, obj_hash) from their
+ * bucket, or mark in-progress LOADING stubs as invalidated.
+ */
+static void
+ShCacheInvalidateBucketKey(ShCacheKind kind, Oid db_id, int16 cache_id, uint32 obj_hash)
+{
+	uint32		bucket_hash = ShCacheComputeBucketHash(kind, db_id, cache_id, obj_hash);
+	uint32		part_idx = ShCachePartIdx(bucket_hash);
+	uint32		bucket_idx = ShCacheBucketIdx(bucket_hash);
+	ShCachePartition *part = &shcache_ctl->parts[part_idx];
+	dsa_pointer *prev_ptr;
+	dsa_pointer cur_dp;
+	uint64		freed_bytes = 0;
+	uint64		freed_entries = 0;
+
+	/* Fast unlocked check: empty bucket needs no lock if no concurrent writer */
+	LWLockAcquire(&part->lock, LW_EXCLUSIVE);
+
+	prev_ptr = &shcache_ctl->buckets[part_idx][bucket_idx];
+	cur_dp = *prev_ptr;
+	while (DsaPointerIsValid(cur_dp))
+	{
+		ShCacheEntry *e = (ShCacheEntry *) dsa_get_address(shcache_dsa, cur_dp);
+		dsa_pointer next_dp = e->next;
+
+		if (e->kind == (uint8) kind &&
+			e->db_id == db_id &&
+			e->cache_id == cache_id &&
+			e->obj_hash == obj_hash)
+		{
+			if (e->flags & SHCACHE_FLAG_LOADING)
+			{
+				e->flags |= SHCACHE_FLAG_INVALIDATED;
+				prev_ptr = &e->next;
+			}
+			else
+			{
+				*prev_ptr = next_dp;
+				freed_bytes += e->alloc_size;
+				freed_entries++;
+				ShCacheFreeBlockLocked(part, cur_dp, e->alloc_size,
+									   ShCacheMaxPartFreeBytes());
+			}
+		}
+		else
+		{
+			prev_ptr = &e->next;
+		}
+		cur_dp = next_dp;
+	}
+
+	if (freed_entries > 0)
+	{
+		ShCachePartSubUsageLocked(part, freed_bytes, freed_entries);
+		pg_atomic_fetch_add_u64(&shcache_ctl->invals, freed_entries);
+	}
+
+	LWLockRelease(&part->lock);
+}
+
+/*
+ * Drain any pending sinval messages from SISeg and apply them to L2.
+ */
+void
+SharedCacheSyncInvalidations(void)
+{
+#define SHCACHE_INVAL_BATCH 64
+	SharedInvalidationMessage msgs[SHCACHE_INVAL_BATCH];
+
+	if (!SharedInvalidNeedsShCacheDrain())
+		return;
+
+	if (!ShCacheEnsureAttached())
+		return;
+
+	LWLockAcquire(&shcache_ctl->inval_lock, LW_EXCLUSIVE);
+
+	while (SharedInvalidNeedsShCacheDrain())
+	{
+		int			n = SIGetSharedCacheEntries(msgs, SHCACHE_INVAL_BATCH);
+
+		if (n < 0)
+		{
+			/* Queue wrapped past L2's cursor: O(1) global epoch reset */
+			pg_atomic_fetch_add_u64(&shcache_ctl->global_epoch, 1);
+			pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
+			SIAdvanceSharedCacheEntries(-1);
+			break;
+		}
+		if (n == 0)
+			break;
+
+		for (int i = 0; i < n; i++)
+		{
+			const SharedInvalidationMessage *msg = &msgs[i];
+
+			if (msg->id >= 0)
+			{
+				if (msg->cc.id < SysCacheSize)
+					pg_atomic_fetch_add_u64(&shcache_ctl->catlist_epoch[msg->cc.id], 1);
+
+				ShCacheInvalidateBucketKey(SHCACHE_KIND_CATTUP,
+										   msg->cc.dbId,
+										   msg->cc.id,
+										   msg->cc.hashValue);
+			}
+			else if (msg->id == SHAREDINVALCATALOG_ID)
+			{
+				pg_atomic_fetch_add_u64(&shcache_ctl->global_epoch, 1);
+				pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
+			}
+			else if (msg->id == SHAREDINVALRELCACHE_ID)
+			{
+				if (!OidIsValid(msg->rc.relId) || !OidIsValid(msg->rc.dbId))
+				{
+					pg_atomic_fetch_add_u64(&shcache_ctl->relcache_epoch, 1);
+					pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
+				}
+				else
+				{
+					ShCacheInvalidateBucketKey(SHCACHE_KIND_RELCACHE,
+											   msg->rc.dbId, 0, msg->rc.relId);
+					ShCacheInvalidateBucketKey(SHCACHE_KIND_PARTDESC,
+											   msg->rc.dbId, 0, msg->rc.relId);
+				}
+			}
+			else if (msg->id == SHAREDINVALRELMAP_ID)
+			{
+				pg_atomic_fetch_add_u64(&shcache_ctl->relcache_epoch, 1);
+				pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
+			}
+		}
+
+		SIAdvanceSharedCacheEntries(n);
+	}
+
+	LWLockRelease(&shcache_ctl->inval_lock);
+}
+
+/*
+ * CLOCK sweep within a single partition whose LW_EXCLUSIVE lock is already
+ * held by the caller, evicting down to part_target_bytes.  Reclaims
+ * expired-epoch entries immediately and decrements clock_ref on live entries
+ * before evicting unreferenced ones.
+ */
+static void
+ShCacheEvictPartitionLocked(uint32 part_idx, uint64 part_target_bytes)
+{
+	ShCachePartition *part = &shcache_ctl->parts[part_idx];
+	uint64		cur_bytes = pg_atomic_read_u64(&part->bytes);
+	uint64		global_epoch;
+	uint64		rel_epoch;
+	uint64		freed_bytes = 0;
+	uint64		freed_entries = 0;
+	uint64		evicted_live = 0;
+
+	if (cur_bytes <= part_target_bytes)
+		return;
+
+	global_epoch = pg_atomic_read_u64(&shcache_ctl->global_epoch);
+	rel_epoch = pg_atomic_read_u64(&shcache_ctl->relcache_epoch);
+
+	for (int step = 0;
+		 step < SHCACHE_EVICT_MAX_STEPS && (cur_bytes - freed_bytes) > part_target_bytes;
+		 step++)
+	{
+		uint32		b = part->clock_hand & (SHCACHE_BUCKETS_PER_PART - 1);
+		dsa_pointer *prev_ptr = &shcache_ctl->buckets[part_idx][b];
+		dsa_pointer cur_dp = *prev_ptr;
+
+		part->clock_hand = (b + 1) & (SHCACHE_BUCKETS_PER_PART - 1);
+
+		while (DsaPointerIsValid(cur_dp))
+		{
+			ShCacheEntry *e = (ShCacheEntry *) dsa_get_address(shcache_dsa, cur_dp);
+			dsa_pointer next_dp = e->next;
+			bool		expired = false;
+
+			if (e->flags & SHCACHE_FLAG_LOADING)
+			{
+				prev_ptr = &e->next;
+				cur_dp = next_dp;
+				continue;
+			}
+
+			if (e->global_epoch != global_epoch)
+				expired = true;
+			else if (e->kind == SHCACHE_KIND_RELCACHE || e->kind == SHCACHE_KIND_PARTDESC)
+				expired = (e->kind_epoch != rel_epoch);
+			else if (e->kind == SHCACHE_KIND_CATLIST &&
+					 e->cache_id >= 0 && e->cache_id < SysCacheSize)
+				expired = (e->kind_epoch != pg_atomic_read_u64(&shcache_ctl->catlist_epoch[e->cache_id]));
+
+			if (!expired && e->clock_ref > 0)
+			{
+				e->clock_ref--;
+				prev_ptr = &e->next;
+				cur_dp = next_dp;
+				continue;
+			}
+
+			*prev_ptr = next_dp;
+			freed_bytes += e->alloc_size;
+			freed_entries++;
+			if (!expired)
+				evicted_live++;
+			ShCacheFreeBlockLocked(part, cur_dp, e->alloc_size,
+								   ShCacheMaxPartFreeBytes());
+			cur_dp = next_dp;
+		}
+	}
+
+	if (freed_entries > 0)
+	{
+		ShCachePartSubUsageLocked(part, freed_bytes, freed_entries);
+		if (evicted_live > 0)
+			pg_atomic_fetch_add_u64(&part->evictions, evicted_live);
+	}
+}
+
+static inline bool
+ShCacheEntryMatches(const ShCacheEntry *e,
+					ShCacheKind kind,
+					Oid db_id,
+					int16 cache_id,
+					uint32 obj_hash,
+					const void *key_bytes,
+					uint16 key_len,
+					uint64 global_epoch,
+					uint64 kind_epoch)
+{
+	if (e->kind != (uint8) kind ||
+		e->db_id != db_id ||
+		e->cache_id != cache_id ||
+		e->obj_hash != obj_hash ||
+		e->key_len != key_len)
+		return false;
+
+	if ((e->flags & SHCACHE_FLAG_VALID) &&
+		(e->global_epoch != global_epoch || e->kind_epoch != kind_epoch))
+		return false;
+
+	if (key_len > 0 &&
+		memcmp(SHCACHE_ENTRY_KEY_PTR(e), key_bytes, key_len) != 0)
+		return false;
+
+	return true;
+}
+
+/*
+ * Probe L2 for an entry; on miss, optionally register a LOADING stub so
+ * concurrent backends wait briefly rather than stampeding the system catalogs.
+ */
+ShCacheLookupResult
+SharedCacheLookupOrBeginLoad(ShCacheKind kind,
+							 Oid db_id,
+							 int16 cache_id,
+							 uint32 obj_hash,
+							 const void *key_bytes,
+							 uint16 key_len,
+							 void **data_out,
+							 Size *len_out,
+							 ShCacheLoadHandle *handle)
+{
+	uint32		bucket_hash;
+	uint32		part_idx;
+	uint32		bucket_idx;
+	ShCachePartition *part;
+	uint64		start_seq;
+	uint64		global_epoch;
+	uint64		kind_epoch;
+	bool		sleeping = false;
+	instr_time	wait_start;
+
+	memset(handle, 0, sizeof(ShCacheLoadHandle));
+	handle->stub_dp = InvalidDsaPointer;
+	*data_out = NULL;
+	*len_out = 0;
+
+	if (!SharedCacheCanUse() || !ShCacheEnsureAttached())
+		return SHCACHE_MISS_BYPASS;
+
+	bucket_hash = ShCacheComputeBucketHash(kind, db_id, cache_id, obj_hash);
+	part_idx = ShCachePartIdx(bucket_hash);
+	bucket_idx = ShCacheBucketIdx(bucket_hash);
+	part = &shcache_ctl->parts[part_idx];
+
+	for (;;)
+	{
+		dsa_pointer cur_dp;
+		ProcNumber	loader_proc = INVALID_PROC_NUMBER;
+		bool		found_loading = false;
+
+		start_seq = SharedInvalidGetTotalSeq();
+		SharedCacheSyncInvalidations();
+
+		if (!SharedCacheCanUse())
+		{
+			if (sleeping)
+				ConditionVariableCancelSleep();
+			return SHCACHE_MISS_BYPASS;
+		}
+
+		global_epoch = pg_atomic_read_u64(&shcache_ctl->global_epoch);
+		kind_epoch = ShCacheCurrentKindEpoch(kind, cache_id);
+
+		LWLockAcquire(&part->lock, LW_SHARED);
+
+		cur_dp = shcache_ctl->buckets[part_idx][bucket_idx];
+		while (DsaPointerIsValid(cur_dp))
+		{
+			ShCacheEntry *e = (ShCacheEntry *) dsa_get_address(shcache_dsa, cur_dp);
+
+			if (ShCacheEntryMatches(e, kind, db_id, cache_id, obj_hash,
+									key_bytes, key_len, global_epoch, kind_epoch))
+			{
+				if (e->flags & SHCACHE_FLAG_VALID)
+				{
+					void	   *buf;
+					uint32		dlen = e->data_len;
+
+					buf = MemoryContextAllocExtended(CurrentMemoryContext,
+													 dlen, MCXT_ALLOC_NO_OOM);
+					if (buf == NULL)
+					{
+						LWLockRelease(&part->lock);
+						if (sleeping)
+							ConditionVariableCancelSleep();
+						return SHCACHE_MISS_BYPASS;
+					}
+					memcpy(buf, SHCACHE_ENTRY_DATA_PTR(e), dlen);
+					{
+						uint8		hit_ref = ShCacheHitClockRef(kind);
+
+						if (e->clock_ref < hit_ref)
+							e->clock_ref = hit_ref;
+					}
+					LWLockRelease(&part->lock);
+
+					if (sleeping)
+						ConditionVariableCancelSleep();
+					ShCacheRecordHit(part, kind);
+					*data_out = buf;
+					*len_out = dlen;
+					return SHCACHE_FOUND;
+				}
+				else if ((e->flags & SHCACHE_FLAG_LOADING) &&
+						 !(e->flags & SHCACHE_FLAG_INVALIDATED))
+				{
+					found_loading = true;
+					loader_proc = e->loader_proc;
+					break;
+				}
+			}
+			cur_dp = e->next;
+		}
+
+		LWLockRelease(&part->lock);
+
+		if (!found_loading)
+			break;
+
+		/*
+		 * Another backend is currently loading this exact key.  Only sleep if
+		 * we cannot participate in any lock/loader cycle: we hold no LOADING
+		 * stub of our own, hold no strong relation locks or LWLocks, and have
+		 * not exceeded our short 10 ms wait budget.
+		 */
+		if (shcache_loading_depth > 0 ||
+			loader_proc == MyProcNumber ||
+			HaveStrongLocksHeld() ||
+			LWLockHoldingAny())
+		{
+			if (sleeping)
+				ConditionVariableCancelSleep();
+			ShCacheRecordMiss(part, kind);
+			return SHCACHE_MISS_BYPASS;
+		}
+
+		if (!sleeping)
+		{
+			INSTR_TIME_SET_CURRENT(wait_start);
+			ConditionVariablePrepareToSleep(&part->wait_cv);
+			sleeping = true;
+		}
+		else
+		{
+			instr_time	now;
+			int64		elapsed_ms;
+
+			INSTR_TIME_SET_CURRENT(now);
+			INSTR_TIME_SUBTRACT(now, wait_start);
+			elapsed_ms = INSTR_TIME_GET_MILLISEC(now);
+			if (elapsed_ms >= SHCACHE_LOAD_WAIT_MS)
+			{
+				ConditionVariableCancelSleep();
+				ShCacheRecordMiss(part, kind);
+				return SHCACHE_MISS_BYPASS;
+			}
+		}
+
+		ConditionVariableTimedSleep(&part->wait_cv, SHCACHE_LOAD_WAIT_MS,
+									WAIT_EVENT_SHARED_CACHE_LOAD);
+	}
+
+	if (sleeping)
+		ConditionVariableCancelSleep();
+
+	ShCacheRecordMiss(part, kind);
+
+	/*
+	 * Once a partition is past 75% of its quota (below the 87.5% eviction
+	 * floor), use probationary sampled admission for non-PARTDESC misses so
+	 * uniform working sets larger than shared_cache_max_size keep serving L2
+	 * hits at full speed without churning partition locks or DSA pools.
+	 * Frequently accessed keys still enter L2 within a few accesses and are
+	 * retained via weighted clock_ref counts.
+	 */
+	if (kind != SHCACHE_KIND_PARTDESC)
+	{
+		uint64		part_quota = ((uint64) shared_cache_max_size * 1024) / SHCACHE_NUM_PARTITIONS;
+
+		if (part_quota >= SHCACHE_MIN_PART_QUOTA &&
+			pg_atomic_read_u64(&part->bytes) >= (part_quota * 3) / 4)
+		{
+			uint32		mask = (kind == SHCACHE_KIND_CATTUP) ? 15U :
+				(kind == SHCACHE_KIND_RELCACHE) ? 7U : 3U;
+			uint32		s = (++shcache_admit_sample) + (uint32) MyProcNumber;
+
+			if ((s & mask) != 0)
+				return SHCACHE_MISS_BYPASS;
+		}
+	}
+
+	/* Prepare handle so caller can publish the entry once loaded */
+	handle->can_store = true;
+	handle->kind = kind;
+	handle->db_id = db_id;
+	handle->cache_id = cache_id;
+	handle->obj_hash = obj_hash;
+	handle->bucket_hash = bucket_hash;
+	handle->start_seq = start_seq;
+	handle->global_epoch = global_epoch;
+	handle->kind_epoch = kind_epoch;
+	handle->key_len = key_len;
+	if (key_len > sizeof(handle->key_inline))
+	{
+		handle->key_alloc = (char *)
+			MemoryContextAllocExtended(TopMemoryContext, key_len, MCXT_ALLOC_NO_OOM);
+		if (handle->key_alloc == NULL)
+		{
+			handle->can_store = false;
+			return SHCACHE_MISS_BYPASS;
+		}
+		memcpy(handle->key_alloc, key_bytes, key_len);
+	}
+	else if (key_len > 0)
+	{
+		memcpy(handle->key_inline, key_bytes, key_len);
+	}
+
+	/*
+	 * Insert a singleflight LOADING stub for multi-catalog / list builds
+	 * (RELCACHE, PARTDESC, CATLIST) at top-level loading depth so concurrent
+	 * backends wait rather than stampeding the system catalogs, while nested
+	 * misses never create loader-to-loader wait chains.  Skip LOADING stubs
+	 * for single-tuple CATTUP lookups to halve DSA/LWLock traffic on misses.
+	 */
+	if (shcache_loading_depth == 0 && kind != SHCACHE_KIND_CATTUP)
+	{
+		Size		stub_sz = SHCACHE_ENTRY_KEY_OFFSET + MAXALIGN((Size) key_len);
+		dsa_pointer stub_dp;
+
+		stub_dp = dsa_allocate_extended(shcache_dsa, stub_sz, DSA_ALLOC_NO_OOM);
+		if (DsaPointerIsValid(stub_dp))
+		{
+			ShCacheEntry *stub = (ShCacheEntry *) dsa_get_address(shcache_dsa, stub_dp);
+			dsa_pointer cur_dp;
+			bool		race_lost = false;
+
+			memset(stub, 0, sizeof(ShCacheEntry));
+			stub->bucket_hash = bucket_hash;
+			stub->kind = (uint8) kind;
+			stub->flags = SHCACHE_FLAG_LOADING;
+			stub->cache_id = cache_id;
+			stub->key_len = key_len;
+			stub->db_id = db_id;
+			stub->obj_hash = obj_hash;
+			stub->loader_proc = MyProcNumber;
+			stub->global_epoch = global_epoch;
+			stub->kind_epoch = kind_epoch;
+			if (key_len > 0)
+				memcpy(SHCACHE_ENTRY_KEY_PTR(stub), key_bytes, key_len);
+
+			LWLockAcquire(&part->lock, LW_EXCLUSIVE);
+
+			cur_dp = shcache_ctl->buckets[part_idx][bucket_idx];
+			while (DsaPointerIsValid(cur_dp))
+			{
+				ShCacheEntry *e = (ShCacheEntry *) dsa_get_address(shcache_dsa, cur_dp);
+
+				if (ShCacheEntryMatches(e, kind, db_id, cache_id, obj_hash,
+										key_bytes, key_len, global_epoch, kind_epoch))
+				{
+					if (e->flags & SHCACHE_FLAG_VALID)
+					{
+						void	   *buf;
+						uint32		dlen = e->data_len;
+
+						buf = MemoryContextAllocExtended(CurrentMemoryContext,
+														 dlen, MCXT_ALLOC_NO_OOM);
+						if (buf != NULL)
+						{
+							uint8		hit_ref = ShCacheHitClockRef(kind);
+
+							memcpy(buf, SHCACHE_ENTRY_DATA_PTR(e), dlen);
+							if (e->clock_ref < hit_ref)
+								e->clock_ref = hit_ref;
+							LWLockRelease(&part->lock);
+							dsa_free(shcache_dsa, stub_dp);
+							ShCacheFreeHandleKey(handle);
+							handle->can_store = false;
+							ShCacheRecordHit(part, kind);
+							*data_out = buf;
+							*len_out = dlen;
+							return SHCACHE_FOUND;
+						}
+					}
+					race_lost = true;
+					break;
+				}
+				cur_dp = e->next;
+			}
+
+			if (!race_lost)
+			{
+				stub->next = shcache_ctl->buckets[part_idx][bucket_idx];
+				shcache_ctl->buckets[part_idx][bucket_idx] = stub_dp;
+				handle->active = true;
+				handle->stub_dp = stub_dp;
+				shcache_proc_stub.active = true;
+				shcache_proc_stub.bucket_hash = bucket_hash;
+				shcache_proc_stub.stub_dp = stub_dp;
+				shcache_loading_depth = 1;
+			}
+
+			LWLockRelease(&part->lock);
+
+			if (race_lost)
+				dsa_free(shcache_dsa, stub_dp);
+		}
+	}
+
+	return SHCACHE_MISS_LOAD;
+}
+
+/*
+ * Complete a load started by SharedCacheLookupOrBeginLoad(), optionally
+ * publishing the serialized payload into L2 and waking any waiters.
+ */
+void
+SharedCacheFinishLoad(ShCacheLoadHandle *handle,
+					  const void *payload,
+					  Size payload_len,
+					  bool publish_ok)
+{
+	uint32		part_idx;
+	uint32		bucket_idx;
+	ShCachePartition *part;
+	uint64		limit_bytes;
+	Size		alloc_sz = 0;
+	int			alloc_cls = -1;
+	dsa_pointer new_dp = InvalidDsaPointer;
+	bool		do_publish;
+	bool		was_active;
+	bool		stub_invalidated = false;
+	const char *key_ptr;
+
+	if (!handle->active && !handle->can_store)
+		return;
+
+	part_idx = ShCachePartIdx(handle->bucket_hash);
+	bucket_idx = ShCacheBucketIdx(handle->bucket_hash);
+	part = &shcache_ctl->parts[part_idx];
+	limit_bytes = (uint64) shared_cache_max_size * 1024;
+	key_ptr = ShCacheHandleKeyPtr(handle);
+	was_active = handle->active;
+
+	do_publish = publish_ok &&
+		handle->can_store &&
+		payload != NULL &&
+		payload_len > 0 &&
+		payload_len <= PG_UINT32_MAX / 2 &&
+		SharedCacheCanUse() &&
+		!SharedInvalidNeedsShCacheDrain() &&
+		SharedInvalidGetTotalSeq() == handle->start_seq;
+
+	if (do_publish)
+	{
+		Size		raw_sz = SHCACHE_ENTRY_DATA_OFFSET(handle->key_len) + MAXALIGN(payload_len);
+
+		alloc_cls = ShCacheRoundSizeClass(raw_sz, &alloc_sz);
+		/* Avoid displacing the entire L2 cache with a single oversized entry */
+		if (alloc_sz > limit_bytes)
+			do_publish = false;
+	}
+
+	/*
+	 * Pre-allocate outside part->lock only for oversized (> 32 kB) entries;
+	 * standard size-class entries pop directly from part->freelist[alloc_cls]
+	 * under part->lock with zero dsa.c lock traffic once L2 is warm.
+	 */
+	if (do_publish && alloc_cls < 0)
+	{
+		new_dp = dsa_allocate_extended(shcache_dsa, alloc_sz, DSA_ALLOC_NO_OOM);
+		if (!DsaPointerIsValid(new_dp))
+		{
+			LWLockAcquire(&part->lock, LW_EXCLUSIVE);
+			ShCacheDrainFreelistLocked(part);
+			ShCacheEvictPartitionLocked(part_idx, pg_atomic_read_u64(&part->bytes) / 2);
+			ShCacheDrainFreelistLocked(part);
+			LWLockRelease(&part->lock);
+			new_dp = dsa_allocate_extended(shcache_dsa, alloc_sz, DSA_ALLOC_NO_OOM);
+		}
+		if (!DsaPointerIsValid(new_dp))
+			do_publish = false;
+	}
+
+	if (was_active || do_publish)
+	{
+		dsa_pointer *prev_ptr;
+		dsa_pointer cur_dp;
+		uint64		removed_bytes = 0;
+		uint64		removed_entries = 0;
+		uint64		part_quota = limit_bytes / SHCACHE_NUM_PARTITIONS;
+		uint32		max_free_bytes = ShCacheMaxPartFreeBytes();
+		bool		inserted = false;
+		bool		check_global_limit = false;
+
+		LWLockAcquire(&part->lock, LW_EXCLUSIVE);
+
+		prev_ptr = &shcache_ctl->buckets[part_idx][bucket_idx];
+		cur_dp = *prev_ptr;
+		while (DsaPointerIsValid(cur_dp))
+		{
+			ShCacheEntry *e = (ShCacheEntry *) dsa_get_address(shcache_dsa, cur_dp);
+			dsa_pointer next_dp = e->next;
+
+			if (was_active && cur_dp == handle->stub_dp)
+			{
+				stub_invalidated = (e->flags & SHCACHE_FLAG_INVALIDATED) != 0;
+				*prev_ptr = next_dp;
+				dsa_free(shcache_dsa, cur_dp);
+				cur_dp = next_dp;
+				continue;
+			}
+
+			/* Remove any duplicate/older VALID entry for the exact same key */
+			if (do_publish &&
+				!(e->flags & SHCACHE_FLAG_LOADING) &&
+				e->kind == (uint8) handle->kind &&
+				e->db_id == handle->db_id &&
+				e->cache_id == handle->cache_id &&
+				e->obj_hash == handle->obj_hash &&
+				e->key_len == handle->key_len &&
+				(handle->key_len == 0 ||
+				 memcmp(SHCACHE_ENTRY_KEY_PTR(e), key_ptr, handle->key_len) == 0))
+			{
+				*prev_ptr = next_dp;
+				removed_bytes += e->alloc_size;
+				removed_entries++;
+				ShCacheFreeBlockLocked(part, cur_dp, e->alloc_size, max_free_bytes);
+				cur_dp = next_dp;
+				continue;
+			}
+
+			prev_ptr = &e->next;
+			cur_dp = next_dp;
+		}
+
+		if (removed_entries > 0)
+			ShCachePartSubUsageLocked(part, removed_bytes, removed_entries);
+
+		if (do_publish &&
+			!stub_invalidated &&
+			!SharedInvalidNeedsShCacheDrain() &&
+			SharedInvalidGetTotalSeq() == handle->start_seq &&
+			pg_atomic_read_u64(&shcache_ctl->global_epoch) == handle->global_epoch &&
+			ShCacheCurrentKindEpoch(handle->kind, handle->cache_id) == handle->kind_epoch)
+		{
+			if (alloc_cls >= 0)
+			{
+				/*
+				 * If the partition is already at quota and our size-class
+				 * freelist is empty, sweep first so evicted blocks populate
+				 * part->freelist before we touch dsa_allocate_extended().
+				 */
+				if (!DsaPointerIsValid(part->freelist[alloc_cls]) &&
+					part_quota >= SHCACHE_MIN_PART_QUOTA &&
+					alloc_sz <= part_quota / 2 &&
+					pg_atomic_read_u64(&part->bytes) + alloc_sz > part_quota)
+				{
+					uint64		headroom = Min(part_quota / 8, (uint64) SHCACHE_EVICT_MAX_HEADROOM);
+
+					ShCacheEvictPartitionLocked(part_idx, part_quota - headroom);
+				}
+
+				if (DsaPointerIsValid(part->freelist[alloc_cls]))
+				{
+					new_dp = part->freelist[alloc_cls];
+					part->freelist[alloc_cls] =
+						*(dsa_pointer *) dsa_get_address(shcache_dsa, new_dp);
+					part->free_bytes -= (uint32) alloc_sz;
+				}
+				else
+				{
+					new_dp = dsa_allocate_extended(shcache_dsa, alloc_sz, DSA_ALLOC_NO_OOM);
+					if (!DsaPointerIsValid(new_dp))
+					{
+						ShCacheDrainFreelistLocked(part);
+						ShCacheEvictPartitionLocked(part_idx, pg_atomic_read_u64(&part->bytes) / 2);
+						ShCacheDrainFreelistLocked(part);
+						new_dp = dsa_allocate_extended(shcache_dsa, alloc_sz, DSA_ALLOC_NO_OOM);
+					}
+				}
+			}
+
+			if (DsaPointerIsValid(new_dp))
+			{
+				ShCacheEntry *ne = (ShCacheEntry *) dsa_get_address(shcache_dsa, new_dp);
+
+				memset(ne, 0, sizeof(ShCacheEntry));
+				ne->bucket_hash = handle->bucket_hash;
+				ne->kind = (uint8) handle->kind;
+				ne->flags = SHCACHE_FLAG_VALID;
+				ne->clock_ref = ShCacheInitialClockRef(handle->kind);
+				ne->cache_id = handle->cache_id;
+				ne->key_len = handle->key_len;
+				ne->db_id = handle->db_id;
+				ne->obj_hash = handle->obj_hash;
+				ne->loader_proc = INVALID_PROC_NUMBER;
+				ne->alloc_size = (uint32) alloc_sz;
+				ne->data_len = (uint32) payload_len;
+				ne->global_epoch = handle->global_epoch;
+				ne->kind_epoch = handle->kind_epoch;
+				if (handle->key_len > 0)
+					memcpy(SHCACHE_ENTRY_KEY_PTR(ne), key_ptr, handle->key_len);
+				memcpy(SHCACHE_ENTRY_DATA_PTR(ne), payload, payload_len);
+
+				ne->next = shcache_ctl->buckets[part_idx][bucket_idx];
+				shcache_ctl->buckets[part_idx][bucket_idx] = new_dp;
+				ShCachePartAddUsageLocked(part, alloc_sz, 1);
+				inserted = true;
+
+				if (part_quota >= SHCACHE_MIN_PART_QUOTA && alloc_sz <= part_quota / 2)
+				{
+					if (pg_atomic_read_u64(&part->bytes) > part_quota)
+					{
+						uint64		headroom = Min(part_quota / 8, (uint64) SHCACHE_EVICT_MAX_HEADROOM);
+
+						ShCacheEvictPartitionLocked(part_idx, part_quota - headroom);
+					}
+				}
+				else
+				{
+					uint64		local_cap = Max(part_quota, (uint64) alloc_sz);
+
+					if (pg_atomic_read_u64(&part->bytes) > local_cap)
+						ShCacheEvictPartitionLocked(part_idx, local_cap);
+					check_global_limit = true;
+				}
+			}
+		}
+
+		if (was_active)
+		{
+			shcache_proc_stub.active = false;
+			shcache_proc_stub.stub_dp = InvalidDsaPointer;
+			shcache_loading_depth = 0;
+		}
+
+		LWLockRelease(&part->lock);
+
+		if (DsaPointerIsValid(new_dp) && !inserted)
+			dsa_free(shcache_dsa, new_dp);
+
+		if (was_active)
+			ConditionVariableBroadcast(&part->wait_cv);
+
+		/*
+		 * Fallback for very small shared_cache_max_size (< 4 MB, e.g. test
+		 * configs) or oversized PartitionDesc entries exceeding half a
+		 * partition quota: sweep neighboring partitions in small increments
+		 * until global usage fits within limit_bytes.
+		 */
+		if (inserted && check_global_limit && ShCacheTotalBytes() > limit_bytes)
+		{
+			uint64		step_free = Max(limit_bytes / 16, (uint64) 4096);
+
+			for (uint32 k = 0;
+				 k < SHCACHE_NUM_PARTITIONS && ShCacheTotalBytes() > limit_bytes;
+				 k++)
+			{
+				uint32		other_idx = (part_idx + k) & (SHCACHE_NUM_PARTITIONS - 1);
+				ShCachePartition *other_part = &shcache_ctl->parts[other_idx];
+				uint64		other_cur = pg_atomic_read_u64(&other_part->bytes);
+
+				if (other_cur == 0)
+					continue;
+				if (other_idx == part_idx && other_cur <= alloc_sz)
+					continue;
+
+				if (LWLockConditionalAcquire(&other_part->lock, LW_EXCLUSIVE))
+				{
+					uint64		cur = pg_atomic_read_u64(&other_part->bytes);
+					uint64		target = cur > step_free ? cur - step_free : 0;
+
+					if (other_idx == part_idx && target < alloc_sz)
+						target = alloc_sz;
+					ShCacheEvictPartitionLocked(other_idx, target);
+					LWLockRelease(&other_part->lock);
+				}
+			}
+		}
+	}
+
+	handle->active = false;
+	handle->can_store = false;
+	handle->stub_dp = InvalidDsaPointer;
+	ShCacheFreeHandleKey(handle);
+}
+
+void
+SharedCacheAbortLoad(ShCacheLoadHandle *handle)
+{
+	SharedCacheFinishLoad(handle, NULL, 0, false);
+}
+
+/*
+ * Replace or insert a VALID L2 entry when lazy relation metadata (such as
+ * rd_indexlist, rd_statlist, or rd_fkeylist) has been computed cleanly
+ * without any intervening sinvals since start_seq.
+ */
+void
+SharedCacheUpsert(ShCacheKind kind,
+				  Oid db_id,
+				  int16 cache_id,
+				  uint32 obj_hash,
+				  const void *key_bytes,
+				  uint16 key_len,
+				  const void *payload,
+				  Size payload_len,
+				  uint64 start_seq)
+{
+	ShCacheLoadHandle handle;
+
+	if (!SharedCacheCanUse() ||
+		SharedInvalidNeedsShCacheDrain() ||
+		SharedInvalidGetTotalSeq() != start_seq ||
+		!ShCacheEnsureAttached())
+		return;
+
+	memset(&handle, 0, sizeof(handle));
+	handle.active = false;
+	handle.can_store = true;
+	handle.kind = kind;
+	handle.db_id = db_id;
+	handle.cache_id = cache_id;
+	handle.obj_hash = obj_hash;
+	handle.bucket_hash = ShCacheComputeBucketHash(kind, db_id, cache_id, obj_hash);
+	handle.start_seq = start_seq;
+	handle.global_epoch = pg_atomic_read_u64(&shcache_ctl->global_epoch);
+	handle.kind_epoch = ShCacheCurrentKindEpoch(kind, cache_id);
+	handle.stub_dp = InvalidDsaPointer;
+	handle.key_len = key_len;
+
+	if (key_len > sizeof(handle.key_inline))
+	{
+		handle.key_alloc = (char *)
+			MemoryContextAllocExtended(TopMemoryContext, key_len, MCXT_ALLOC_NO_OOM);
+		if (handle.key_alloc == NULL)
+			return;
+		memcpy(handle.key_alloc, key_bytes, key_len);
+	}
+	else if (key_len > 0)
+	{
+		memcpy(handle.key_inline, key_bytes, key_len);
+	}
+
+	SharedCacheFinishLoad(&handle, payload, payload_len, true);
+}
+
+void
+SharedCacheGetStats(ShCacheStats *stats)
+{
+	memset(stats, 0, sizeof(ShCacheStats));
+	if (shcache_ctl == NULL)
+		return;
+
+	stats->invals = pg_atomic_read_u64(&shcache_ctl->invals);
+
+	if (shcache_dsa != NULL || (shared_cache_max_size > 0 && ShCacheEnsureAttached()))
+		stats->dsa_bytes = dsa_get_total_size(shcache_dsa);
+
+	for (int i = 0; i < SHCACHE_NUM_PARTITIONS; i++)
+	{
+		ShCachePartition *part = &shcache_ctl->parts[i];
+
+		stats->bytes += pg_atomic_read_u64(&part->bytes);
+		stats->entries += (int64) pg_atomic_read_u64(&part->entries);
+		stats->cat_hits += pg_atomic_read_u64(&part->cat_hits);
+		stats->cat_misses += pg_atomic_read_u64(&part->cat_misses);
+		stats->rel_hits += pg_atomic_read_u64(&part->rel_hits);
+		stats->rel_misses += pg_atomic_read_u64(&part->rel_misses);
+		stats->evictions += pg_atomic_read_u64(&part->evictions);
+	}
+}

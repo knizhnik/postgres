@@ -330,6 +330,7 @@ static HTAB *LockMethodLocalHash;
 
 /* private state for error cleanup */
 static LOCALLOCK *StrongLockInProgress;
+static int	MyStrongLockCount = 0;
 static LOCALLOCK *awaitedLock;
 static ResourceOwner awaitedOwner;
 
@@ -1542,6 +1543,8 @@ RemoveLocalLock(LOCALLOCK *locallock)
 		Assert(pg_atomic_read_u32(&FastPathStrongRelationLocks[fasthashcode]) > 0);
 		pg_atomic_fetch_sub_u32(&FastPathStrongRelationLocks[fasthashcode], 1);
 		locallock->holdsStrongLockCount = false;
+		Assert(MyStrongLockCount > 0);
+		MyStrongLockCount--;
 	}
 
 	if (!hash_search(LockMethodLocalHash,
@@ -1872,6 +1875,7 @@ BeginStrongLockAcquire(LOCALLOCK *locallock, uint32 fasthashcode)
 
 	pg_atomic_fetch_add_u32(&FastPathStrongRelationLocks[fasthashcode], 1);
 	locallock->holdsStrongLockCount = true;
+	MyStrongLockCount++;
 	StrongLockInProgress = locallock;
 }
 
@@ -1903,6 +1907,8 @@ AbortStrongLockAcquire(void)
 	Assert(pg_atomic_read_u32(&FastPathStrongRelationLocks[fasthashcode]) > 0);
 	pg_atomic_fetch_sub_u32(&FastPathStrongRelationLocks[fasthashcode], 1);
 	locallock->holdsStrongLockCount = false;
+	Assert(MyStrongLockCount > 0);
+	MyStrongLockCount--;
 	StrongLockInProgress = NULL;
 }
 
@@ -3569,7 +3575,12 @@ AtPrepare_Locks(void)
 		 * entry.  We must retain the count until the prepared transaction is
 		 * committed or rolled back.
 		 */
-		locallock->holdsStrongLockCount = false;
+		if (locallock->holdsStrongLockCount)
+		{
+			Assert(MyStrongLockCount > 0);
+			MyStrongLockCount--;
+			locallock->holdsStrongLockCount = false;
+		}
 
 		/*
 		 * Create a 2PC record.
@@ -4875,4 +4886,10 @@ LockWaiterCount(const LOCKTAG *locktag)
 	LWLockRelease(partitionLock);
 
 	return waiters;
+}
+
+bool
+HaveStrongLocksHeld(void)
+{
+	return MyStrongLockCount > 0;
 }

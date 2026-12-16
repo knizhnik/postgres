@@ -2762,6 +2762,16 @@
   max => 'INT_MAX / 2',
 },
 
+{ name => 'shared_cache_max_size', type => 'int', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
+  short_desc => 'Sets a soft limit on the size of the shared L2 catalog and relation cache.',
+  long_desc => '0 disables the shared L2 cache.',
+  flags => 'GUC_UNIT_KB | GUC_NOT_IN_SAMPLE',
+  variable => 'shared_cache_max_size',
+  boot_val => '0',
+  min => '0',
+  max => 'MAX_KILOBYTES',
+},
+
 { name => 'shared_memory_size', type => 'int', context => 'PGC_INTERNAL', group => 'PRESET_OPTIONS',
   short_desc => 'Shows the size of the server\'s main shared memory area (rounded up to the nearest MB).',
   flags => 'GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE | GUC_UNIT_MB | GUC_RUNTIME_COMPUTED',

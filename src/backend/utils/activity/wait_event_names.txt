@@ -159,6 +159,7 @@ REPLICATION_ORIGIN_DROP	"Waiting for a replication origin to become inactive so 
 REPLICATION_SLOT_DROP	"Waiting for a replication slot to become inactive so it can be dropped."
 RESTORE_COMMAND	"Waiting for <xref linkend="guc-restore-command"/> to complete."
 SAFE_SNAPSHOT	"Waiting to obtain a valid snapshot for a <literal>READ ONLY DEFERRABLE</literal> transaction."
+SHARED_CACHE_LOAD	"Waiting for another backend to populate a shared L2 cache entry."
 SYNC_REP	"Waiting for confirmation from a remote server during synchronous replication."
 WAIT_FOR_WAL_FLUSH	"Waiting for WAL flush to reach a target LSN on a primary or standby."
 WAIT_FOR_WAL_REPLAY	"Waiting for WAL replay to reach a target LSN on a standby."
@@ -420,6 +421,9 @@ XactSLRU	"Waiting to access the transaction status SLRU cache."
 ParallelVacuumDSA	"Waiting for parallel vacuum dynamic shared memory allocation."
 AioUringCompletion	"Waiting for another process to complete IO via io_uring."
 ShmemIndex	"Waiting to find or allocate space in shared memory."
+SharedCacheDSA	"Waiting for shared catalog/relation cache dynamic shared memory allocator access."
+SharedCacheHash	"Waiting for shared catalog/relation cache hash partition access."
+SharedCacheInval	"Waiting to apply invalidation messages to the shared catalog/relation cache."
 
 # No "ABI_compatibility" region here as WaitEventLWLock has its own C code.
 

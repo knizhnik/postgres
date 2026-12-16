@@ -456,4 +456,6 @@ extern void VirtualXactLockTableInsert(VirtualTransactionId vxid);
 extern void VirtualXactLockTableCleanup(void);
 extern bool VirtualXactLock(VirtualTransactionId vxid, bool wait);
 
+extern bool HaveStrongLocksHeld(void);
+
 #endif							/* LOCK_H_ */

@@ -99,6 +99,7 @@
 #include "utils/bytea.h"
 #include "utils/float.h"
 #include "utils/guc_hooks.h"
+#include "utils/shcache.h"
 #include "utils/guc_tables.h"
 #include "utils/inval.h"
 #include "utils/memutils.h"

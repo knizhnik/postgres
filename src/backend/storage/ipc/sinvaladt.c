@@ -164,6 +164,9 @@ typedef struct SISeg
 	uint32		minMsgNum;		/* oldest message still needed */
 	pg_atomic_uint32 maxMsgNum; /* next message number to be assigned */
 	uint32		nextThreshold;	/* # of messages to call SICleanupQueue */
+	uint32		shcacheNextMsgNum;	/* next message for shared L2 cache */
+	bool		shcacheResetState;	/* shared L2 cache needs epoch reset */
+	pg_atomic_uint64 totalMsgSeq;	/* monotonic count of inserted messages */
 
 	/*
 	 * Circular buffer holding shared-inval messages
@@ -239,6 +242,9 @@ SharedInvalShmemInit(void *arg)
 	shmInvalBuffer->minMsgNum = 0;
 	pg_atomic_init_u32(&shmInvalBuffer->maxMsgNum, 0);
 	shmInvalBuffer->nextThreshold = CLEANUP_MIN;
+	shmInvalBuffer->shcacheNextMsgNum = 0;
+	shmInvalBuffer->shcacheResetState = false;
+	pg_atomic_init_u64(&shmInvalBuffer->totalMsgSeq, 0);
 
 	/* The buffer[] array is initially all unused, so we need not fill it */
 
@@ -403,28 +409,39 @@ SIInsertDataEntries(const SharedInvalidationMessage *data, int n)
 		/*
 		 * Insert new message(s) into proper slot of circular buffer
 		 */
-		max = pg_atomic_read_u32(&segP->maxMsgNum);
-		while (nthistime-- > 0)
 		{
-			segP->buffer[max % MAXNUMMESSAGES] = *data++;
-			max++;
-		}
+			int			inserted = nthistime;
 
-		/* Update current value of maxMsgNum using barrier */
-		pg_atomic_write_membarrier_u32(&segP->maxMsgNum, max);
+			max = pg_atomic_read_u32(&segP->maxMsgNum);
+			while (nthistime-- > 0)
+			{
+				segP->buffer[max % MAXNUMMESSAGES] = *data++;
+				max++;
+			}
 
-		/*
-		 * Now that the maxMsgNum change is globally visible, we give everyone
-		 * a swift kick to make sure they read the newly added messages.
-		 * Releasing SInvalWriteLock will enforce a full memory barrier, so
-		 * these (unlocked) changes will be committed to memory before we exit
-		 * the function.
-		 */
-		for (i = 0; i < segP->numProcs; i++)
-		{
-			ProcState  *stateP = &segP->procState[segP->pgprocnos[i]];
+			/* Update current value of maxMsgNum using barrier */
+			pg_atomic_write_membarrier_u32(&segP->maxMsgNum, max);
 
-			stateP->hasMessages = true;
+			/*
+			 * Now that the maxMsgNum change is globally visible, we give
+			 * everyone a swift kick to make sure they read the newly added
+			 * messages.  Releasing SInvalWriteLock will enforce a full memory
+			 * barrier, so these (unlocked) changes will be committed to
+			 * memory before we exit the function.
+			 */
+			for (i = 0; i < segP->numProcs; i++)
+			{
+				ProcState  *stateP = &segP->procState[segP->pgprocnos[i]];
+
+				stateP->hasMessages = true;
+			}
+
+			/*
+			 * Advance totalMsgSeq last (with full barrier) so any reader
+			 * observing the new totalMsgSeq is guaranteed to also observe the
+			 * updated maxMsgNum and ProcState->hasMessages.
+			 */
+			pg_atomic_fetch_add_u64(&segP->totalMsgSeq, (uint64) inserted);
 		}
 
 		LWLockRelease(SInvalWriteLock);
@@ -632,6 +649,20 @@ SICleanupQueue(bool callerHasWriteLock, int minFree)
 			needSig = stateP;
 		}
 	}
+
+	/*
+	 * Account for the shared L2 cache's virtual consumer cursor without ever
+	 * signaling or blocking writers: if the queue needs space past
+	 * shcacheNextMsgNum, mark shcacheResetState so L2 bumps its epoch lazily.
+	 */
+	if (!segP->shcacheResetState)
+	{
+		if (segP->shcacheNextMsgNum < lowbound)
+			segP->shcacheResetState = true;
+		else if (segP->shcacheNextMsgNum < min)
+			min = segP->shcacheNextMsgNum;
+	}
+
 	segP->minMsgNum = min;
 
 	/*
@@ -645,6 +676,8 @@ SICleanupQueue(bool callerHasWriteLock, int minFree)
 		pg_atomic_fetch_sub_u32(&segP->maxMsgNum, MSGNUMWRAPAROUND);
 		for (i = 0; i < segP->numProcs; i++)
 			segP->procState[segP->pgprocnos[i]].nextMsgNum -= MSGNUMWRAPAROUND;
+		if (!segP->shcacheResetState)
+			segP->shcacheNextMsgNum -= MSGNUMWRAPAROUND;
 	}
 
 	/*
@@ -723,4 +756,126 @@ GetNextLocalTransactionId(void)
 	} while (!LocalTransactionIdIsValid(result));
 
 	return result;
+}
+
+/*
+ * SharedInvalidHasPendingMessages
+ *		Lockless check whether the current backend has unread sinval messages.
+ */
+bool
+SharedInvalidHasPendingMessages(void)
+{
+	SISeg	   *segP = shmInvalBuffer;
+	ProcState  *stateP;
+
+	if (segP == NULL || MyProcNumber == INVALID_PROC_NUMBER)
+		return false;
+
+	stateP = &segP->procState[MyProcNumber];
+	if (stateP->procPid == 0 || stateP->sendOnly)
+		return false;
+
+	return stateP->hasMessages || stateP->resetState ||
+		stateP->nextMsgNum != pg_atomic_read_u32(&segP->maxMsgNum);
+}
+
+/*
+ * SharedInvalidGetTotalSeq
+ *		Monotonic sequence counter of all sinval messages ever inserted.
+ */
+uint64
+SharedInvalidGetTotalSeq(void)
+{
+	if (shmInvalBuffer == NULL)
+		return 0;
+	return pg_atomic_read_u64(&shmInvalBuffer->totalMsgSeq);
+}
+
+/*
+ * SharedInvalidNeedsShCacheDrain
+ *		Quick unlocked check whether L2 cache has unapplied sinval messages.
+ */
+bool
+SharedInvalidNeedsShCacheDrain(void)
+{
+	SISeg	   *segP = shmInvalBuffer;
+
+	if (segP == NULL)
+		return false;
+
+	return segP->shcacheResetState ||
+		segP->shcacheNextMsgNum != pg_atomic_read_u32(&segP->maxMsgNum);
+}
+
+/*
+ * SIGetSharedCacheEntries
+ *		Peek next batch of sinval messages for the shared L2 cache without
+ *		advancing shcacheNextMsgNum yet (SIAdvanceSharedCacheEntries advances
+ *		the cursor only after L2 has finished applying all invalidations, so
+ *		concurrent backends never observe a caught-up cursor prematurely).
+ *
+ * Caller MUST serialize calls with its own exclusive LWLock.
+ *
+ * Returns 0 if caught up, >0 count of messages copied to data[], or -1 if
+ * the queue wrapped past shcacheNextMsgNum and L2 must bump its reset epoch.
+ */
+int
+SIGetSharedCacheEntries(SharedInvalidationMessage *data, int datasize)
+{
+	SISeg	   *segP = shmInvalBuffer;
+	uint32		max;
+	uint32		cur;
+	int			n;
+
+	if (segP == NULL)
+		return 0;
+
+	LWLockAcquire(SInvalReadLock, LW_SHARED);
+
+	max = pg_atomic_read_membarrier_u32(&segP->maxMsgNum);
+
+	if (segP->shcacheResetState)
+	{
+		LWLockRelease(SInvalReadLock);
+		return -1;
+	}
+
+	cur = segP->shcacheNextMsgNum;
+	n = 0;
+	while (n < datasize && cur < max)
+	{
+		data[n++] = segP->buffer[cur % MAXNUMMESSAGES];
+		cur++;
+	}
+
+	LWLockRelease(SInvalReadLock);
+	return n;
+}
+
+/*
+ * SIAdvanceSharedCacheEntries
+ *		Advance shcacheNextMsgNum (or clear shcacheResetState when n < 0)
+ *		after SharedCacheSyncInvalidations has applied the batch to L2.
+ */
+void
+SIAdvanceSharedCacheEntries(int n)
+{
+	SISeg	   *segP = shmInvalBuffer;
+
+	if (segP == NULL)
+		return;
+
+	LWLockAcquire(SInvalReadLock, LW_SHARED);
+
+	if (n < 0)
+	{
+		segP->shcacheNextMsgNum = pg_atomic_read_membarrier_u32(&segP->maxMsgNum);
+		segP->shcacheResetState = false;
+	}
+	else if (!segP->shcacheResetState && n > 0)
+	{
+		segP->shcacheNextMsgNum += (uint32) n;
+	}
+
+	LWLockRelease(SInvalReadLock);
 }

@@ -1937,3 +1937,9 @@ LWLockHeldByMeInMode(LWLock *lock, LWLockMode mode)
 	}
 	return false;
 }
+
+bool
+LWLockHoldingAny(void)
+{
+	return num_held_lwlocks > 0;
+}

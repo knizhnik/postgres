@@ -1929,6 +1929,12 @@ CallRelSyncCallbacks(Oid relid)
  * This is currently only used for logging invalidations at the command end
  * or at commit time if any invalidations are pending.
  */
+bool
+TransactionHasPendingInvalidations(void)
+{
+	return transInvalInfo != NULL || inplaceInvalInfo != NULL;
+}
+
 void
 LogLogicalInvalidations(void)
 {
