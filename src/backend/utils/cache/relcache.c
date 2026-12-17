@@ -1724,8 +1724,9 @@ IndexSupportInitialize(oidvector *indclass,
 
 /*
  * Mark all operator class entries for reloading, so that relation caches
- * built from now on see changed support procedures.  Entries already loaded
- * keep their values; their supportProcs array is reused by the reload.
+ * built from now on see changed support procedures.  Index relcache entries
+ * already built keep their rd_support values.  The next load of an opclass
+ * entry overwrites its supportProcs array (zeroing it first).
  */
 static void
 InvalidateOpClassCache(Datum arg, int cacheid, uint32 hashvalue)
@@ -1833,6 +1834,15 @@ LookupOpclassInfo(Oid operatorClassOid,
 		opcentry->supportProcs = (RegProcedure *)
 			MemoryContextAllocZero(CacheMemoryContext,
 								   numSupport * sizeof(RegProcedure));
+	else if (numSupport > 0)
+	{
+		/*
+		 * Reloading after InvalidateOpClassCache(): clear the old values,
+		 * since a support procedure that was dropped from pg_amproc has no
+		 * row to overwrite its slot.
+		 */
+		MemSet(opcentry->supportProcs, 0, numSupport * sizeof(RegProcedure));
+	}
 
 	/*
 	 * To avoid infinite recursion during startup, force heap scans if we're
@@ -8244,6 +8254,15 @@ fail:
 static bool
 RelCacheBeginShare(Relation relation, ShCacheStamp *start)
 {
+	/*
+	 * Publishing a list stamps the whole image with the current
+	 * relcache_epoch.  An index entry built before an AMPROCNUM change may
+	 * still hold the old rd_support[], so never publish an index image from
+	 * here.  Indexes have no FK, index, or statistics lists of their own.
+	 */
+	if (relation->rd_rel->relkind == RELKIND_INDEX ||
+		relation->rd_rel->relkind == RELKIND_PARTITIONED_INDEX)
+		return false;
 	if (!RelCacheIsShareable(relation) || !SharedCacheCanUse())
 		return false;
 	SharedCacheTakeStamp(start);
