@@ -1754,14 +1754,11 @@ InvalidateOpClassCache(Datum arg, int cacheid, uint32 hashvalue)
  * numbers is passed in, rather than being looked up, mainly because the
  * caller will have it already.
  *
- * Apart from InvalidateOpClassCache(), which handles pg_amproc changes, there
- * is no provision for flushing the cache.  This is OK at the
- * moment because there is no way to ALTER any interesting properties of an
- * existing opclass --- all you can do is drop it, which will result in
- * a useless but harmless dead entry in the cache.  To support altering
- * opclass membership (not the same as opfamily membership!), we'd need to
- * be able to flush this cache as well as the contents of relcache entries
- * for indexes.
+ * Changes to the support procedures of an opclass (pg_amproc rows, added or
+ * dropped by ALTER OPERATOR FAMILY) are handled by InvalidateOpClassCache().
+ * Index relcache entries already built keep their rd_support values.  No
+ * command alters the pg_opclass fields cached here; dropping an opclass
+ * leaves a useless but harmless dead entry in the cache.
  */
 static OpClassCacheEnt *
 LookupOpclassInfo(Oid operatorClassOid,
@@ -1804,9 +1801,17 @@ LookupOpclassInfo(Oid operatorClassOid,
 		opcentry->numSupport = numSupport;
 		opcentry->supportProcs = NULL;	/* filled below */
 	}
-	else
+	else if (opcentry->numSupport != numSupport)
 	{
-		Assert(numSupport == opcentry->numSupport);
+		/*
+		 * The OID was reused, after a wraparound, by an opclass of an access
+		 * method with a different amsupport.  Start over with a new array.
+		 */
+		opcentry->valid = false;
+		if (opcentry->supportProcs != NULL)
+			pfree(opcentry->supportProcs);
+		opcentry->supportProcs = NULL;
+		opcentry->numSupport = numSupport;
 	}
 
 	/*

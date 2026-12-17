@@ -92,3 +92,34 @@ DROP TABLE cachelim_part;
 DROP TABLE cachelim_temp;
 RESET catalog_cache_max_size;
 RESET relation_cache_max_size;
+-- An optional GiST support procedure that is dropped must not be used by an
+-- index built later in the same session, even though the operator class
+-- entry was loaded before the drop.
+CREATE FUNCTION cachelim_point_fetch(internal) RETURNS internal
+    LANGUAGE internal IMMUTABLE STRICT AS 'gist_point_fetch';
+CREATE OPERATOR FAMILY cachelim_gist_opf USING gist;
+CREATE OPERATOR CLASS cachelim_gist_ops FOR TYPE point USING gist FAMILY cachelim_gist_opf AS
+    FUNCTION 1 gist_point_consistent(internal, point, smallint, oid, internal),
+    FUNCTION 2 gist_box_union(internal, internal),
+    FUNCTION 3 gist_point_compress(internal),
+    FUNCTION 5 gist_box_penalty(internal, internal, internal),
+    FUNCTION 6 gist_box_picksplit(internal, internal),
+    FUNCTION 7 gist_box_same(box, box, internal);
+CREATE TABLE cachelim_gist_t (p point);
+INSERT INTO cachelim_gist_t SELECT point(g, g) FROM generate_series(1, 50) g;
+ALTER OPERATOR FAMILY cachelim_gist_opf USING gist
+    ADD FUNCTION 9 (point, point) cachelim_point_fetch(internal);
+CREATE INDEX cachelim_gist_idx1 ON cachelim_gist_t USING gist (p cachelim_gist_ops);
+ALTER OPERATOR FAMILY cachelim_gist_opf USING gist
+    DROP FUNCTION 9 (point, point);
+DROP FUNCTION cachelim_point_fetch(internal);
+CREATE INDEX cachelim_gist_idx2 ON cachelim_gist_t USING gist (p cachelim_gist_ops);
+SELECT count(*) FROM cachelim_gist_t;
+ count 
+-------
+    50
+(1 row)
+
+DROP TABLE cachelim_gist_t;
+DROP OPERATOR CLASS cachelim_gist_ops USING gist;
+DROP OPERATOR FAMILY cachelim_gist_opf USING gist;
