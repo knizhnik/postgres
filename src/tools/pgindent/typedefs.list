@@ -2858,6 +2858,7 @@ ShCacheKind
 ShCacheLoadHandle
 ShCacheLookupResult
 ShCachePartition
+ShCacheProcStub
 ShCacheStamp
 ShCacheStats
 ShDependObjectInfo

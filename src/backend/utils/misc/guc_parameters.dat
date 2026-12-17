@@ -2770,6 +2770,7 @@
   boot_val => '0',
   min => '0',
   max => 'MAX_KILOBYTES',
+  assign_hook => 'assign_shared_cache_max_size',
 },
 
 { name => 'shared_memory_size', type => 'int', context => 'PGC_INTERNAL', group => 'PRESET_OPTIONS',

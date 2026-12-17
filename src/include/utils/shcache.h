@@ -18,7 +18,7 @@
 typedef enum ShCacheKind
 {
 	SHCACHE_KIND_CATTUP = 1,	/* single positive CatCTup */
-	SHCACHE_KIND_CATLIST = 2,	/* positive CatCList + member tuples */
+	SHCACHE_KIND_CATLIST = 2,	/* non-empty ordered CatCList + members */
 	SHCACHE_KIND_RELCACHE = 3,	/* serialized Relation descriptor image */
 	SHCACHE_KIND_PARTDESC = 4,	/* serialized PartitionDesc image */
 } ShCacheKind;

@@ -1603,7 +1603,7 @@ SearchCatCacheMiss(CatCache *cache,
 	/*
 	 * Probe the shared L2 cache before opening the catalog relation.
 	 */
-	if (unlikely(shared_cache_max_size > 0) && SharedCacheCanUse() &&
+	if (SharedCacheCanUse() &&
 		CatCacheEncodeSharedKey(cache, nkeys, arguments,
 								key_stack, sizeof(key_stack),
 								&key_ptr, &key_len))
@@ -2028,10 +2028,10 @@ SearchCatCacheList(CatCache *cache,
 	}
 
 	/*
-	 * Probe the shared L2 cache for a positive ordered list before opening the
-	 * catalog relation.
+	 * Probe the shared L2 cache for a non-empty ordered list before opening
+	 * the catalog relation.
 	 */
-	if (unlikely(shared_cache_max_size > 0) && SharedCacheCanUse() &&
+	if (SharedCacheCanUse() &&
 		IndexScanOK(cache) &&
 		CatCacheEncodeSharedKey(cache, nkeys, arguments,
 								key_stack, sizeof(key_stack),
@@ -2258,13 +2258,13 @@ SearchCatCacheList(CatCache *cache,
 			Assert(ct->c_list == NULL);
 			Assert(ct->refcount > 0);
 			ct->refcount--;
-				if (
+			if (
 #ifndef CATCACHE_FORCE_RELEASE
-					ct->dead &&
+				ct->dead &&
 #endif
-					ct->refcount == 0 &&
-					(ct->c_list == NULL || ct->c_list->refcount == 0))
-					CatCacheRemoveCTup(cache, ct);
+				ct->refcount == 0 &&
+				(ct->c_list == NULL || ct->c_list->refcount == 0))
+				CatCacheRemoveCTup(cache, ct);
 		}
 
 		if (use_shcache)
@@ -2617,9 +2617,9 @@ CatCacheClockVisit(CatCache *cache)
 			}
 
 			/*
-			 * Evict the list together with its members: mark the members
-			 * dead so that CatCacheRemoveCList frees the unpinned ones (a
-			 * pinned one is freed when it is released).
+			 * Evict the list together with its members: mark the members dead
+			 * so that CatCacheRemoveCList frees the unpinned ones (a pinned
+			 * one is freed when it is released).
 			 */
 			for (int i = 0; i < cl->n_members; i++)
 				cl->members[i]->dead = true;
@@ -2790,6 +2790,7 @@ CatCacheEncodeSharedKey(CatCache *cache, int nkeys, const Datum *arguments,
 			case OIDVECTOROID:
 				{
 					struct varlena *raw = (struct varlena *) DatumGetPointer(arguments[k]);
+
 					/* oidvector needs a 4-byte header, so don't use _packed */
 					struct varlena *dt = pg_detoast_datum(raw);
 					oidvector  *vec = (oidvector *) dt;
@@ -2914,6 +2915,13 @@ CatCacheEncodeSharedKey(CatCache *cache, int nkeys, const Datum *arguments,
 	return true;
 }
 
+/*
+ * Keep temporary relations and temporary namespaces out of L2: they are
+ * private to one session, and other sessions must not find another
+ * backend's pg_temp_N through the cache.  Committed rows of other catalogs
+ * describing temporary objects are harmless, and the ordinary catalog
+ * invalidations remove them when the objects are dropped.
+ */
 static bool
 CatCacheTupleIsShareable(CatCache *cache, HeapTuple tup)
 {
