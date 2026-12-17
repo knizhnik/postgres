@@ -80,6 +80,7 @@
 #include "storage/lwlock.h"
 #include "storage/procnumber.h"
 #include "storage/shmem.h"
+#include "storage/sinval.h"
 #include "storage/sinvaladt.h"
 #include "storage/subsystems.h"
 #include "utils/dsa.h"
@@ -308,9 +309,18 @@ ShCacheEnsureAttached(void)
 		proc_exit_inprogress || shmem_exit_inprogress)
 		return false;
 
-	/* Before attaching: once shcache_dsa is set, we don't come back here */
+	/*
+	 * Register everything that can fail before attaching.  Attaching bumps
+	 * the refcount of the shared DSA control block, and only
+	 * ShCacheDetachOnExit releases it, so nothing may fail between the attach
+	 * and shcache_dsa being set.  The exit callbacks do nothing until then.
+	 * They are registered in this order, so ShCacheReleaseStubOnExit runs
+	 * first.
+	 */
 	if (!callbacks_registered)
 	{
+		before_shmem_exit(ShCacheDetachOnExit, (Datum) 0);
+		before_shmem_exit(ShCacheReleaseStubOnExit, (Datum) 0);
 		RegisterXactCallback(ShCacheXactCallback, NULL);
 		RegisterSubXactCallback(ShCacheSubXactCallback, NULL);
 		callbacks_registered = true;
@@ -318,12 +328,9 @@ ShCacheEnsureAttached(void)
 
 	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	dsa = dsa_attach_in_place(shcache_ctl->raw_dsa_area, NULL);
-	dsa_pin_mapping(dsa);
 	MemoryContextSwitchTo(oldcxt);
-
-	before_shmem_exit(ShCacheDetachOnExit, (Datum) 0);
-	before_shmem_exit(ShCacheReleaseStubOnExit, (Datum) 0);
 	shcache_dsa = dsa;
+	dsa_pin_mapping(dsa);
 
 	return true;
 }
@@ -586,14 +593,16 @@ ShCacheFreeEntryLocked(ShCachePartition *part, dsa_pointer dp, ShCacheEntry *e)
 }
 
 /*
- * After an error or at exit, give up this backend's LOADING stub and any DSA
- * block it allocated but has not linked into the hash table yet.
+ * After an error or at exit, give up this backend's LOADING stub.  The stub
+ * is marked dead (neither VALID nor LOADING) and waiters are woken, so later
+ * lookups ignore it.  The next scan of its bucket that unlinks dead stubs
+ * frees it.
  *
  * This runs during abort and exit, so it does not walk the bucket chain:
  * mapping a segment another backend created could fail.  The stub itself is
- * in a segment this backend allocated from, so it is mapped.  It is turned
- * into a dead entry (neither VALID nor LOADING) that the next scan of its
- * bucket unlinks and frees.  Waiters are woken up.
+ * in a segment this backend allocated from, so it is mapped.  The stub is
+ * marked dead before anything else is freed, so a failure below still leaves
+ * the stub released.
  */
 static void
 ShCacheReleaseProcStub(void)
@@ -603,18 +612,7 @@ ShCacheReleaseProcStub(void)
 	dsa_pointer stub_dp;
 
 	shcache_loading_depth = 0;
-	if (shcache_dsa == NULL || shcache_ctl == NULL)
-		return;
-
-	if (DsaPointerIsValid(shcache_pending_alloc))
-	{
-		dsa_pointer dp = shcache_pending_alloc;
-
-		shcache_pending_alloc = InvalidDsaPointer;
-		dsa_free(shcache_dsa, dp);
-	}
-
-	if (!shcache_proc_stub.active)
+	if (!shcache_proc_stub.active || shcache_dsa == NULL || shcache_ctl == NULL)
 		return;
 
 	part = &shcache_ctl->parts[ShCachePartIdx(shcache_proc_stub.bucket_hash)];
@@ -632,9 +630,34 @@ ShCacheReleaseProcStub(void)
 }
 
 /*
+ * Free a DSA block that was allocated but not linked into a bucket yet.  This
+ * runs after ShCacheReleaseProcStub(), so waiters are already released when
+ * dsa_free() runs; it may need to map a segment another backend created.
+ */
+static void
+ShCacheFreePendingAlloc(void)
+{
+	if (DsaPointerIsValid(shcache_pending_alloc) && shcache_dsa != NULL)
+	{
+		dsa_pointer dp = shcache_pending_alloc;
+
+		shcache_pending_alloc = InvalidDsaPointer;
+		dsa_free(shcache_dsa, dp);
+	}
+}
+
+/* Give up everything this backend has in flight after an abort or at exit */
+static void
+ShCacheAbandonLoads(void)
+{
+	ShCacheReleaseProcStub();
+	ShCacheFreePendingAlloc();
+}
+
+/*
  * AbortTransaction() and AbortSubTransaction() release all LWLocks before
  * calling these, so taking the partition lock is safe.  Loads never span a
- * commit, so at commit there is nothing to release.
+ * commit, so at commit there is nothing left to release.
  */
 static void
 ShCacheXactCallback(XactEvent event, void *arg)
@@ -643,14 +666,14 @@ ShCacheXactCallback(XactEvent event, void *arg)
 	{
 		case XACT_EVENT_ABORT:
 		case XACT_EVENT_PARALLEL_ABORT:
-			ShCacheReleaseProcStub();
+			ShCacheAbandonLoads();
 			break;
 		case XACT_EVENT_COMMIT:
 		case XACT_EVENT_PARALLEL_COMMIT:
 		case XACT_EVENT_PREPARE:
 			Assert(!shcache_proc_stub.active &&
 				   !DsaPointerIsValid(shcache_pending_alloc));
-			ShCacheReleaseProcStub();
+			ShCacheAbandonLoads();
 			break;
 		default:
 			break;
@@ -663,9 +686,10 @@ ShCacheSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 {
 	if (event == SUBXACT_EVENT_ABORT_SUB)
 	{
-		if (DsaPointerIsValid(shcache_pending_alloc) ||
-			(shcache_proc_stub.active && shcache_proc_stub.subid == mySubid))
+		/* An outer subtransaction's stub stays, as its load is still running */
+		if (shcache_proc_stub.active && shcache_proc_stub.subid == mySubid)
 			ShCacheReleaseProcStub();
+		ShCacheFreePendingAlloc();
 	}
 	else if (event == SUBXACT_EVENT_COMMIT_SUB &&
 			 shcache_proc_stub.active && shcache_proc_stub.subid == mySubid)
@@ -673,15 +697,17 @@ ShCacheSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 }
 
 /*
- * Registered after ShCacheDetachOnExit, so it runs first.  Our callbacks may
- * run before ShutdownPostgres() has released LWLocks after a FATAL error.
+ * shmem_exit() releases LWLocks before running this, but this runs before
+ * ShutdownPostgres() aborts the transaction, so AbortTransaction() has not
+ * yet cancelled a pending condition variable sleep.  Cancel it here, before
+ * taking part->lock.
  */
 static void
 ShCacheReleaseStubOnExit(int code, Datum arg)
 {
 	ConditionVariableCancelSleep();
 	LWLockReleaseAll();
-	ShCacheReleaseProcStub();
+	ShCacheAbandonLoads();
 }
 
 /* Separate from ShCacheReleaseStubOnExit, so that it runs even if that fails */
@@ -729,10 +755,39 @@ SharedCacheCanUse(void)
 		IsInParallelMode() ||
 		IsParallelWorker() ||
 		TransactionHasPendingInvalidations() ||
-		SharedInvalidHasPendingMessages())
+		SharedInvalidHasPendingMessages() ||
+		SharedInvalidHasBufferedMessages())
 		return false;
 
 	return true;
+}
+
+/*
+ * Unlink and free the dead stubs of one bucket, left by
+ * ShCacheReleaseProcStub().  Called with part->lock held exclusively.  No
+ * backend refers to a dead stub, so it is only freed, never woken.
+ */
+static void
+ShCacheUnlinkDeadStubsLocked(ShCachePartition *part, uint32 part_idx,
+							 uint32 bucket_idx)
+{
+	dsa_pointer *prev_ptr = &shcache_ctl->buckets[part_idx][bucket_idx];
+	dsa_pointer cur_dp = *prev_ptr;
+
+	while (DsaPointerIsValid(cur_dp))
+	{
+		ShCacheEntry *e = (ShCacheEntry *) dsa_get_address(shcache_dsa, cur_dp);
+		dsa_pointer next_dp = e->next;
+
+		if (!(e->flags & (SHCACHE_FLAG_VALID | SHCACHE_FLAG_LOADING)))
+		{
+			*prev_ptr = next_dp;
+			ShCacheFreeEntryLocked(part, cur_dp, e);
+		}
+		else
+			prev_ptr = &e->next;
+		cur_dp = next_dp;
+	}
 }
 
 /*
@@ -751,6 +806,8 @@ ShCacheInvalidateBucketKey(ShCacheKind kind, Oid db_id, int16 cache_id, uint32 o
 	uint64		freed_entries = 0;
 
 	LWLockAcquire(&part->lock, LW_EXCLUSIVE);
+
+	ShCacheUnlinkDeadStubsLocked(part, part_idx, bucket_idx);
 
 	prev_ptr = &shcache_ctl->buckets[part_idx][bucket_idx];
 	cur_dp = *prev_ptr;
@@ -838,6 +895,12 @@ SharedCacheSyncInvalidations(void)
 			{
 				if (msg->cc.id < SysCacheSize)
 					pg_atomic_fetch_add_u64(&shcache_ctl->catlist_epoch[msg->cc.id], 1);
+				if (msg->cc.id == AMPROCNUM)
+				{
+					/* Cached index images hold rd_support[] from pg_amproc */
+					pg_atomic_fetch_add_u64(&shcache_ctl->relcache_epoch, 1);
+					pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
+				}
 
 				ShCacheInvalidateBucketKey(SHCACHE_KIND_CATTUP,
 										   msg->cc.dbId,
@@ -957,6 +1020,11 @@ ShCacheEnforceLimit(void)
 
 			LWLockAcquire(&part->lock, LW_EXCLUSIVE);
 			ShCacheEvictPartitionLocked(i, part_target);
+			if (target == 0)
+			{
+				for (uint32 b = 0; b < SHCACHE_BUCKETS_PER_PART; b++)
+					ShCacheUnlinkDeadStubsLocked(part, i, b);
+			}
 			ShCacheDrainFreelistLocked(part);
 			LWLockRelease(&part->lock);
 		}
@@ -1328,6 +1396,8 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 
 			LWLockAcquire(&part->lock, LW_EXCLUSIVE);
 
+			ShCacheUnlinkDeadStubsLocked(part, part_idx, bucket_idx);
+
 			cur_dp = shcache_ctl->buckets[part_idx][bucket_idx];
 			while (DsaPointerIsValid(cur_dp))
 			{
@@ -1445,7 +1515,7 @@ SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 
 		alloc_cls = ShCacheRoundSizeClass(raw_sz, &alloc_sz);
 		/* Avoid displacing the entire L2 cache with a single oversized entry */
-		if (alloc_sz > limit_bytes)
+		if (!AllocSizeIsValid(alloc_sz) || alloc_sz > limit_bytes)
 			do_publish = false;
 	}
 

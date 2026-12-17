@@ -128,7 +128,7 @@ test: rowtypes_alter
 # The stats test resets stats, so nothing else needing stats access can be in
 # this group.
 # ----------
-test: partition_join partition_prune reloptions hash_part indexing partition_aggregate partition_info tuplesort explain memoize stats predicate numa eager_aggregate planner_est attribute_version
+test: partition_join partition_prune reloptions hash_part indexing partition_aggregate partition_info tuplesort explain memoize stats predicate numa eager_aggregate planner_est attribute_version cache_limits
 
 # ----------
 # Another group of parallel tests (compression)
@@ -147,9 +147,6 @@ test: event_trigger_login
 
 # this test also uses event triggers, so likewise run it by itself
 test: fast_default
-
-# cache_limits uses ALTER SYSTEM + pg_reload_conf() to test shared L2 cache
-test: cache_limits
 
 # run tablespace test at the end because it drops the tablespace created during
 # setup that other tests may use.

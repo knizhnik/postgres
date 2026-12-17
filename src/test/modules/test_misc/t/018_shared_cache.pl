@@ -15,6 +15,7 @@ my $node = PostgreSQL::Test::Cluster->new('main');
 $node->init;
 $node->append_conf(
 	'postgresql.conf', q{
+autovacuum = off
 shared_cache_max_size = 64MB
 catalog_cache_max_size = 128kB
 relation_cache_max_size = 128kB

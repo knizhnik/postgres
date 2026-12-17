@@ -50,6 +50,26 @@ SendSharedInvalidMessages(const SharedInvalidationMessage *msgs, int n)
 }
 
 /*
+ * Counters for messages copied out of sinvaladt.c into messages[] that are
+ * not dispatched yet.  They are file-scope so that
+ * SharedInvalidHasBufferedMessages() can see them.  We use volatile to
+ * prevent bugs if a compiler doesn't realize that recursion is a possibility.
+ */
+static volatile int nextmsg = 0;
+static volatile int nummsgs = 0;
+
+/*
+ * True if some messages already copied out of the shared queue have not been
+ * dispatched yet.  Their catalog invalidations are not applied, so a backend
+ * with such messages must not read or publish catalog data.
+ */
+bool
+SharedInvalidHasBufferedMessages(void)
+{
+	return nextmsg < nummsgs;
+}
+
+/*
  * ReceiveSharedInvalidMessages
  *		Process shared-cache-invalidation messages waiting for this backend
  *
@@ -71,13 +91,6 @@ ReceiveSharedInvalidMessages(void (*invalFunction) (SharedInvalidationMessage *m
 {
 #define MAXINVALMSGS 32
 	static SharedInvalidationMessage messages[MAXINVALMSGS];
-
-	/*
-	 * We use volatile here to prevent bugs if a compiler doesn't realize that
-	 * recursion is a possibility ...
-	 */
-	static volatile int nextmsg = 0;
-	static volatile int nummsgs = 0;
 
 	/* Deal with any messages still pending from an outer recursion */
 	while (nextmsg < nummsgs)

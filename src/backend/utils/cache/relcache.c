@@ -30,7 +30,6 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include "access/heaptoast.h"
 #include "access/htup_details.h"
 #include "access/multixact.h"
 #include "access/parallel.h"
@@ -83,7 +82,6 @@
 #include "storage/fd.h"
 #include "storage/lmgr.h"
 #include "storage/lock.h"
-#include "storage/sinvaladt.h"
 #include "storage/smgr.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
