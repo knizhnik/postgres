@@ -1817,8 +1817,8 @@ LookupOpclassInfo(Oid operatorClassOid,
 	/*
 	 * When aggressively testing cache-flush hazards, we disable the operator
 	 * class cache and force reloading of the info on each call.  This models
-	 * no real-world behavior, since the cache entries are never invalidated
-	 * otherwise.  However it can be helpful for detecting bugs in the cache
+	 * no real-world behavior, since apart from pg_amproc changes the cache
+	 * entries are never invalidated.  However it can be helpful for detecting bugs in the cache
 	 * loading logic itself, such as reliance on a non-nailed index.  Given
 	 * the limited use-case and the fact that this adds a great deal of
 	 * expense, we enable it only for high values of debug_discard_caches.

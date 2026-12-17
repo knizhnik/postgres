@@ -59,9 +59,11 @@ static volatile int nextmsg = 0;
 static volatile int nummsgs = 0;
 
 /*
- * True if some messages already copied out of the shared queue have not been
- * dispatched yet.  Their catalog invalidations are not applied, so a backend
- * with such messages must not read or publish catalog data.
+ * True while some messages copied out of the shared queue have not been
+ * dispatched yet.  SharedCacheCanUse() uses this to keep the shared L2 cache
+ * out of use until they are.  nextmsg is advanced before a message is
+ * dispatched, so the flag clears once the last message has been taken, while
+ * its dispatch is still running.  That window is not covered here.
  */
 bool
 SharedInvalidHasBufferedMessages(void)

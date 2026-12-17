@@ -73,7 +73,7 @@ FROM pg_cache_stats();
 is($node->safe_psql('postgres', $hits_query),
 	"40\nt|t", 'new session builds partitions and indexes from L2');
 
-# Temporary tables are kept out of L2
+# Temporary tables work with L2 enabled
 is( $node->safe_psql(
 		'postgres', q{
 CREATE TEMP TABLE shcache_temp (x int PRIMARY KEY, y text DEFAULT 'tmp');

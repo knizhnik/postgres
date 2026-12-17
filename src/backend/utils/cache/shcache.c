@@ -708,10 +708,13 @@ ShCacheSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 }
 
 /*
- * shmem_exit() releases LWLocks before running this, but this runs before
- * ShutdownPostgres() aborts the transaction, so AbortTransaction() has not
- * yet cancelled a pending condition variable sleep.  Cancel it here, before
- * taking part->lock.
+ * Runs before ShutdownPostgres() aborts the transaction (see
+ * SharedCacheInitBackend()).  shmem_exit() has already released LWLocks held
+ * at that point, but callbacks registered after ours run first, and an
+ * ensure block may still hold some, so release any remaining ones here.  A
+ * condition variable sleep may also still be queued on part->wait_cv; cancel
+ * it so that this backend is removed from the wait list before we abandon the
+ * load.
  */
 static void
 ShCacheReleaseStubOnExit(int code, Datum arg)
@@ -1556,11 +1559,22 @@ SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 	{
 		dsa_pointer *prev_ptr;
 		dsa_pointer cur_dp;
-		uint64		part_quota = limit_bytes / SHCACHE_NUM_PARTITIONS;
+		uint64		part_quota;
 		bool		inserted = false;
 		bool		check_global_limit = false;
 
 		LWLockAcquire(&part->lock, LW_EXCLUSIVE);
+
+		/*
+		 * shared_cache_max_size may have been lowered since limit_bytes was
+		 * read above.  Read it again under part->lock, so that the quota and
+		 * the size check use the value a concurrent ShCacheEnforceLimit()
+		 * sees.  A limit of 0 means the cache is being disabled.
+		 */
+		limit_bytes = ShCacheLimitBytes();
+		part_quota = limit_bytes / SHCACHE_NUM_PARTITIONS;
+		if (limit_bytes == 0 || alloc_sz > limit_bytes)
+			do_publish = false;
 
 		prev_ptr = &shcache_ctl->buckets[part_idx][bucket_idx];
 		cur_dp = *prev_ptr;
