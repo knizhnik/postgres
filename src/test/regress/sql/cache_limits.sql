@@ -11,7 +11,7 @@ SELECT catcache_bytes >= 0 AS ok_cbytes,
 FROM pg_cache_stats();
 
 -- Enable shared L2 cache and tight per-backend L1 limits
-ALTER SYSTEM SET shared_cache_max_size = '8MB';
+ALTER SYSTEM SET shared_cache_max_size = '64MB';
 ALTER SYSTEM SET catalog_cache_max_size = '128kB';
 ALTER SYSTEM SET relation_cache_max_size = '128kB';
 SELECT pg_reload_conf();
