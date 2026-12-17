@@ -8796,7 +8796,7 @@
   prorettype => 'bool', proargtypes => 'int4',
   prosrc => 'pg_log_backend_memory_contexts', proacl => '{POSTGRES=X}' },
 
-{ oid => '8528', descr => 'catcache, relcache, and shared L2 cache size and eviction counters',
+{ oid => '8528', descr => 'size and eviction counters of this backend\'s catcache and relcache, and of the cache shared by all backends',
   proname => 'pg_cache_stats', provolatile => 'v', proparallel => 'r',
   prorettype => 'record', proargtypes => '',
   proallargtypes => '{int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8}',

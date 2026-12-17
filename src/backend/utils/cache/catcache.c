@@ -1781,6 +1781,8 @@ SearchCatCacheMiss(CatCache *cache,
 		if (IsBootstrapProcessingMode())
 			return NULL;
 
+		/* The catalog scan above may have rehashed the cache */
+		hashIndex = HASH_INDEX(hashValue, cache->cc_nbuckets);
 		ct = CatalogCacheCreateEntry(cache, NULL, arguments,
 									 hashValue, hashIndex);
 
@@ -2308,6 +2310,11 @@ SearchCatCacheList(CatCache *cache,
 
 	cache->cc_nlist++;
 
+	/* Finally, bump the list's refcount and return it */
+	cl->refcount++;
+	ResourceOwnerRememberCatCacheListRef(CurrentResourceOwner, cl);
+
+	/* Publish only once the list is pinned and owned by the resowner */
 	if (use_shcache)
 	{
 		bool		shareable = (!cl->dead && cl->ordered && cl->n_members > 0);
@@ -2338,10 +2345,6 @@ SearchCatCacheList(CatCache *cache,
 			SharedCacheAbortLoad(&sh_handle);
 		}
 	}
-
-	/* Finally, bump the list's refcount and return it */
-	cl->refcount++;
-	ResourceOwnerRememberCatCacheListRef(CurrentResourceOwner, cl);
 
 	CACHE_elog(DEBUG2, "SearchCatCacheList(%s): made list of %d members",
 			   cache->cc_relname, nmembers);
@@ -2787,7 +2790,8 @@ CatCacheEncodeSharedKey(CatCache *cache, int nkeys, const Datum *arguments,
 			case OIDVECTOROID:
 				{
 					struct varlena *raw = (struct varlena *) DatumGetPointer(arguments[k]);
-					struct varlena *dt = pg_detoast_datum_packed(raw);
+					/* oidvector needs a 4-byte header, so don't use _packed */
+					struct varlena *dt = pg_detoast_datum(raw);
 					oidvector  *vec = (oidvector *) dt;
 
 					detoasted[k] = dt;
@@ -2992,6 +2996,8 @@ CatCacheSerializeList(CatCList *cl, Size *len_out)
 	for (int i = 0; i < cl->n_members; i++)
 		total += mhdr_sz + MAXALIGN(cl->members[i]->tuple.t_len);
 
+	if (!AllocSizeIsValid(total))
+		return NULL;
 	buf = (char *) MemoryContextAllocExtended(CurrentMemoryContext,
 											  total, MCXT_ALLOC_NO_OOM);
 	if (buf == NULL)

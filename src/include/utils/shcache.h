@@ -31,38 +31,60 @@ typedef enum ShCacheLookupResult
 } ShCacheLookupResult;
 
 /*
+ * Invalidation state sampled before a backend starts reading the catalogs to
+ * build an entry.  The entry may be published only if neither value has
+ * moved by then: msg_seq counts sinval messages inserted into the queue, and
+ * drain_seq counts batches of messages applied to L2 by any backend.
+ */
+typedef struct ShCacheStamp
+{
+	uint64		msg_seq;
+	uint64		drain_seq;
+} ShCacheStamp;
+
+/*
+ * Identifies one L2 entry:
+ *	 CATTUP, CATLIST: cache_id is the syscache ID, obj_hash the CatCache hash
+ *		value, and key_bytes the encoded lookup keys (exact match).
+ *	 RELCACHE, PARTDESC: cache_id is 0, obj_hash the relation OID, and there
+ *		are no key bytes.
+ * db_id is the database OID, or InvalidOid for shared catalogs.
+ */
+
+/*
  * Stack-allocated handle tracking an in-progress L2 miss so that singleflight
  * LOADING stubs and invalidation sequence checks are paired cleanly.
  */
 typedef struct ShCacheLoadHandle
 {
-	bool		active;			/* true while a LOADING stub is in L2 */
+	bool		active;			/* true if this handle owns a LOADING stub */
 	bool		can_store;		/* true if FinishLoad may store into L2 */
 	ShCacheKind kind;
 	Oid			db_id;
 	int16		cache_id;
 	uint32		obj_hash;
 	uint32		bucket_hash;
-	uint64		start_seq;
+	ShCacheStamp start;
 	uint64		global_epoch;
 	uint64		kind_epoch;
 	dsa_pointer stub_dp;
 	uint16		key_len;
-	char	   *key_alloc;
+	char	   *key_alloc;		/* CurTransactionContext copy of long keys */
 	char		key_inline[128];
 } ShCacheLoadHandle;
 
+/* Counters reported by pg_cache_stats() */
 typedef struct ShCacheStats
 {
-	uint64		bytes;
-	uint64		dsa_bytes;
-	int64		entries;
-	uint64		cat_hits;
+	uint64		bytes;			/* allocation size of valid entries */
+	uint64		dsa_bytes;		/* DSA segments, including free space */
+	int64		entries;		/* number of valid entries */
+	uint64		cat_hits;		/* CATTUP and CATLIST lookups */
 	uint64		cat_misses;
-	uint64		rel_hits;
+	uint64		rel_hits;		/* RELCACHE and PARTDESC lookups */
 	uint64		rel_misses;
-	uint64		evictions;
-	uint64		invals;
+	uint64		evictions;		/* live entries evicted for space */
+	uint64		invals;			/* entries deleted plus epoch bumps */
 } ShCacheStats;
 
 /* GUC: soft limit on shared L2 cache size, in kB (0 = disabled) */
@@ -70,6 +92,7 @@ extern PGDLLIMPORT int shared_cache_max_size;
 
 extern bool SharedCacheCanUse(void);
 extern void SharedCacheSyncInvalidations(void);
+extern void SharedCacheTakeStamp(ShCacheStamp *stamp);
 
 extern ShCacheLookupResult SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 														Oid db_id,
@@ -96,7 +119,7 @@ extern void SharedCacheUpsert(ShCacheKind kind,
 							  uint16 key_len,
 							  const void *payload,
 							  Size payload_len,
-							  uint64 start_seq);
+							  const ShCacheStamp *start);
 
 extern void SharedCacheGetStats(ShCacheStats *stats);
 

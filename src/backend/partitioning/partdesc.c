@@ -187,6 +187,26 @@ RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 				partdesc = RelationBuildPartitionDescInternal(rel, partkey,
 															  omit_detached,
 															  &is_omit);
+
+				if (partdesc != NULL &&
+					!partdesc->detached_exist &&
+					!is_omit &&
+					PartDescIsShareable(rel) &&
+					SharedCacheCanUse())
+				{
+					Size		img_len = 0;
+					char	   *img_buf = PartDescSerializeImage(RelationGetRelid(rel),
+																 partkey,
+																 partdesc,
+																 &img_len);
+
+					if (img_buf != NULL)
+					{
+						SharedCacheFinishLoad(&sh_handle, img_buf, img_len, true);
+						pfree(img_buf);
+					}
+				}
+				SharedCacheAbortLoad(&sh_handle);
 			}
 			PG_CATCH();
 			{
@@ -194,31 +214,6 @@ RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 				PG_RE_THROW();
 			}
 			PG_END_TRY();
-
-			if (partdesc != NULL &&
-				!partdesc->detached_exist &&
-				!is_omit &&
-				PartDescIsShareable(rel) &&
-				SharedCacheCanUse())
-			{
-				Size		img_len = 0;
-				char	   *img_buf = PartDescSerializeImage(RelationGetRelid(rel),
-															 partkey,
-															 partdesc,
-															 &img_len);
-
-				if (img_buf != NULL)
-				{
-					SharedCacheFinishLoad(&sh_handle, img_buf, img_len, true);
-					pfree(img_buf);
-				}
-				else
-					SharedCacheAbortLoad(&sh_handle);
-			}
-			else
-			{
-				SharedCacheAbortLoad(&sh_handle);
-			}
 
 			RelationRefreshMemSize(rel);
 			return partdesc;
@@ -666,6 +661,16 @@ pdimg_read_u32(const char **cur, const char *end, uint32 *val_out)
 	return pdimg_read_bytes(cur, end, val_out, sizeof(uint32));
 }
 
+/* Failing to publish must not fail the query */
+static char *
+pdimg_alloc(Size len)
+{
+	if (!AllocSizeIsValid(len))
+		return NULL;
+	return (char *) MemoryContextAllocExtended(CurrentMemoryContext, len,
+											   MCXT_ALLOC_NO_OOM);
+}
+
 static bool
 PartDescIsShareable(Relation rel)
 {
@@ -755,7 +760,9 @@ PartDescSerializeImage(Oid relid, PartitionKey partkey,
 			}
 		}
 
-		buf = (char *) palloc(total_len);
+		buf = pdimg_alloc(total_len);
+		if (buf == NULL)
+			return NULL;
 		cur = buf;
 		pdimg_write_bytes(&cur, &hdr, sizeof(hdr));
 		pdimg_write_bytes(&cur, partdesc->oids,
@@ -809,7 +816,9 @@ PartDescSerializeImage(Oid relid, PartitionKey partkey,
 	}
 	else
 	{
-		buf = (char *) palloc(total_len);
+		buf = pdimg_alloc(total_len);
+		if (buf == NULL)
+			return NULL;
 		cur = buf;
 		pdimg_write_bytes(&cur, &hdr, sizeof(hdr));
 	}

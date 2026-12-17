@@ -4888,6 +4888,15 @@ LockWaiterCount(const LOCKTAG *locktag)
 	return waiters;
 }
 
+/*
+ * HaveStrongLocksHeld -- does this backend hold a relation lock that
+ * conflicts with the fast-path lock modes (see ConflictsWithRelationFastPath)?
+ *
+ * Used by the shared cache to avoid waiting for another backend's load while
+ * we might block it.  Locks on shared relations and modes up to
+ * ShareUpdateExclusiveLock are not counted; that only costs latency, as such
+ * waits are bounded by a short timeout.
+ */
 bool
 HaveStrongLocksHeld(void)
 {

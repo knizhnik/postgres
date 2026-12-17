@@ -243,7 +243,8 @@ SharedInvalShmemInit(void *arg)
 	pg_atomic_init_u32(&shmInvalBuffer->maxMsgNum, 0);
 	shmInvalBuffer->nextThreshold = CLEANUP_MIN;
 	shmInvalBuffer->shcacheNextMsgNum = 0;
-	shmInvalBuffer->shcacheResetState = false;
+	/* Don't hold back minMsgNum until the shared L2 cache is first used */
+	shmInvalBuffer->shcacheResetState = true;
 	pg_atomic_init_u64(&shmInvalBuffer->totalMsgSeq, 0);
 
 	/* The buffer[] array is initially all unused, so we need not fill it */
@@ -788,7 +789,7 @@ SharedInvalidGetTotalSeq(void)
 {
 	if (shmInvalBuffer == NULL)
 		return 0;
-	return pg_atomic_read_u64(&shmInvalBuffer->totalMsgSeq);
+	return pg_atomic_read_membarrier_u64(&shmInvalBuffer->totalMsgSeq);
 }
 
 /*
@@ -799,12 +800,17 @@ bool
 SharedInvalidNeedsShCacheDrain(void)
 {
 	SISeg	   *segP = shmInvalBuffer;
+	bool		needs_drain;
 
 	if (segP == NULL)
 		return false;
 
-	return segP->shcacheResetState ||
-		segP->shcacheNextMsgNum != pg_atomic_read_u32(&segP->maxMsgNum);
+	needs_drain = segP->shcacheResetState ||
+		segP->shcacheNextMsgNum != pg_atomic_read_membarrier_u32(&segP->maxMsgNum);
+
+	/* Seeing the cursor caught up implies seeing what L2 did to get there */
+	pg_read_barrier();
+	return needs_drain;
 }
 
 /*
@@ -877,5 +883,25 @@ SIAdvanceSharedCacheEntries(int n)
 		segP->shcacheNextMsgNum += (uint32) n;
 	}
 
+	LWLockRelease(SInvalReadLock);
+}
+
+/*
+ * SIResetSharedCacheCursor
+ *		Stop holding back minMsgNum for the shared L2 cache after it has been
+ *		disabled.  The next drain bumps the L2 global epoch.
+ *
+ * Caller MUST hold the same exclusive LWLock as for SIGetSharedCacheEntries.
+ */
+void
+SIResetSharedCacheCursor(void)
+{
+	SISeg	   *segP = shmInvalBuffer;
+
+	if (segP == NULL)
+		return;
+
+	LWLockAcquire(SInvalReadLock, LW_SHARED);
+	segP->shcacheResetState = true;
 	LWLockRelease(SInvalReadLock);
 }

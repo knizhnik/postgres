@@ -3,27 +3,51 @@
  * shcache.c
  *	  Shared L2 catalog and relation metadata cache backed by DSA.
  *
- * Architecture:
- *	  - L1 (catcache.c / relcache.c) remains completely backend-local and
- *		lock-free on hits.  Callers outside the cache modules continue to see
- *		ordinary backend-local HeapTuple and Relation pointers.
- *	  - L2 lives in a dynamic shared memory area (DSA) rooted in a small
- *		256 kB in-place shared-memory header (so postmaster can initialize it
- *		and backends attach lazily on first L2 access).
- *	  - Entries are organized into 128 cacheline-aligned lock partitions, each
- *		owning 512 hash buckets (65,536 buckets total in fixed shmem) and a
- *		CLOCK hand for low-overhead per-partition eviction under the partition
- *		LWLock already held on insert.
- *	  - L2 invalidation never touches DSA inside SIInsertDataEntries() (which
- *		runs inside critical sections during inplace catalog updates).  Instead
- *		SISeg tracks a non-blocking virtual cursor (shcacheNextMsgNum), and
- *		backends entering L2 drain pending sinvals under SharedCacheInvalLock.
- *		Bulk invalidations (CatCList per-cache flushes, catalog flushes, whole
- *		relcache flushes, and sinval queue resets) are O(1) atomic epoch bumps.
- *	  - Singleflight loading uses a short-lived LOADING stub + ConditionVariable
- *		per partition, guarded against deadlocks by refusing to sleep whenever
- *		the backend already owns a LOADING stub, holds any strong relation lock
- *		or LWLock, or exceeds a 10 ms wait budget.
+ * The backend-local caches (catcache.c, relcache.c and the PartitionDesc
+ * built by partdesc.c) are the first level ("L1").  This module is a second
+ * level ("L2") shared by all backends of the cluster: on an L1 miss, a
+ * backend may copy a serialized image of the object out of L2 instead of
+ * scanning the system catalogs, and after scanning it publishes the image
+ * for other backends.  L1 stays backend-local and lock-free on hits; callers
+ * outside the cache modules still see ordinary HeapTuple and Relation
+ * pointers.
+ *
+ * Cached kinds: positive catcache tuples (CATTUP), catcache lists (CATLIST),
+ * relation descriptors of tables, partitioned tables and indexes (RELCACHE)
+ * and PartitionDescs (PARTDESC).  Shared catalogs, temporary and nailed
+ * relations, relations created or rewritten in the current transaction, and
+ * relations with rules, triggers, row security or non-built-in AMs stay in
+ * L1 only (see RelCacheIsShareable()).
+ *
+ * Visibility.  ROLLBACK sends no invalidations, so L2 must never contain
+ * anything another backend could see as uncommitted.  SharedCacheCanUse()
+ * therefore bypasses L2 while the backend has pending local invalidations
+ * (uncommitted catalog changes), unread shared invalidations, a historic
+ * snapshot, or is in parallel mode.  A loader samples an ShCacheStamp before
+ * reading the catalogs and publishes only if no invalidation was queued or
+ * applied to L2 in between, and the cache epochs did not move.
+ *
+ * Invalidation.  SIInsertDataEntries() runs in critical sections, so it never
+ * touches L2.  Instead SISeg keeps a non-blocking virtual cursor
+ * (shcacheNextMsgNum), and backends entering L2 drain pending messages under
+ * shcache_ctl->inval_lock.  Point invalidations delete entries; catalog-wide
+ * flushes, whole-relcache flushes, CatCList flushes and sinval queue resets
+ * are O(1) bumps of global_epoch, relcache_epoch or catlist_epoch.
+ *
+ * Memory.  Entries live in a DSA area rooted in a 256 kB in-place header in
+ * fixed shared memory, so the postmaster can create it and
+ * shared_cache_max_size can be raised from 0 at reload.  The hash table has
+ * 128 cacheline-aligned partitions of 512 buckets, each with its own LWLock,
+ * CLOCK hand, quota (limit / 128) and size-class freelists that recycle freed
+ * blocks without going back to dsa.c.  Past 75% of its quota a partition
+ * admits only a sample of new entries, so a working set larger than the
+ * limit does not churn the cache.
+ *
+ * Loading.  For multi-catalog builds (CATLIST, RELCACHE, PARTDESC) the first
+ * backend to miss inserts a LOADING stub; others wait on the partition's
+ * ConditionVariable for at most 10 ms, and never while they own a stub
+ * themselves or hold a strong relation lock or any LWLock.  Stubs left by an
+ * error are removed at (sub)transaction abort and at backend exit.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -94,10 +118,10 @@ typedef struct ShCacheEntry
 	uint8		flags;			/* SHCACHE_FLAG_* */
 	uint8		clock_ref;		/* separate byte: written under LW_SHARED */
 	uint8		pad;
-	int16		cache_id;		/* syscache ID, or 0 */
+	int16		cache_id;		/* syscache ID (CATTUP/CATLIST) or 0 */
 	uint16		key_len;		/* exact key bytes length */
 	Oid			db_id;			/* database OID, or InvalidOid if shared */
-	uint32		obj_hash;		/* CatCache hashValue, or relId */
+	uint32		obj_hash;		/* CatCache hashValue, or relation OID */
 	ProcNumber	loader_proc;	/* backend owning SHCACHE_FLAG_LOADING */
 	uint32		alloc_size;		/* bytes charged against shared_cache_max_size */
 	uint32		data_len;		/* serialized payload length */
@@ -134,6 +158,8 @@ typedef struct SharedCacheShmemControl
 {
 	LWLock		inval_lock;
 	void	   *raw_dsa_area;
+	pg_atomic_uint32 applied_limit; /* shared_cache_max_size last enforced */
+	pg_atomic_uint64 drain_seq;	/* bumped before each batch is applied */
 	pg_atomic_uint64 invals;
 	pg_atomic_uint64 global_epoch;
 	pg_atomic_uint64 relcache_epoch;
@@ -151,19 +177,25 @@ static const uint32 shcache_size_classes[SHCACHE_NUM_SIZE_CLASSES] = {
 	64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 24576, 32768
 };
 
-/* Active LOADING stub owned by this backend, for FATAL/shmem-exit cleanup */
+/* LOADING stub owned by this backend, removed on (sub)abort and at exit */
 static struct
 {
 	bool		active;
+	SubTransactionId subid;		/* subtransaction that created the stub */
 	uint32		bucket_hash;
 	dsa_pointer stub_dp;
-} shcache_proc_stub = {false, 0, InvalidDsaPointer};
+} shcache_proc_stub = {false, InvalidSubTransactionId, 0, InvalidDsaPointer};
 
 static void SharedCacheShmemRequest(void *arg);
 static void SharedCacheShmemInit(void *arg);
 static bool ShCacheEnsureAttached(void);
 static void ShCacheShmemExit(int code, Datum arg);
-static void ShCacheRemoveStubOnExit(void);
+static void ShCacheReleaseProcStub(void);
+static void ShCacheXactCallback(XactEvent event, void *arg);
+static void ShCacheSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
+								   SubTransactionId parentSubid, void *arg);
+static void ShCacheEnforceLimit(void);
+static void ShCacheEvictPartitionLocked(uint32 part_idx, uint64 part_target_bytes);
 
 const ShmemCallbacks SharedCacheShmemCallbacks = {
 	.request_fn = SharedCacheShmemRequest,
@@ -217,6 +249,8 @@ SharedCacheShmemInit(void *arg)
 	dsa_pin(dsa);
 	dsa_detach(dsa);
 
+	pg_atomic_init_u32(&ctl->applied_limit, (uint32) Max(shared_cache_max_size, 0));
+	pg_atomic_init_u64(&ctl->drain_seq, 0);
 	pg_atomic_init_u64(&ctl->invals, 0);
 	pg_atomic_init_u64(&ctl->global_epoch, 1);
 	pg_atomic_init_u64(&ctl->relcache_epoch, 1);
@@ -257,6 +291,8 @@ ShCacheEnsureAttached(void)
 	shcache_dsa = dsa_attach_in_place(shcache_ctl->raw_dsa_area, NULL);
 	dsa_pin_mapping(shcache_dsa);
 	before_shmem_exit(ShCacheShmemExit, (Datum) 0);
+	RegisterXactCallback(ShCacheXactCallback, NULL);
+	RegisterSubXactCallback(ShCacheSubXactCallback, NULL);
 	MemoryContextSwitchTo(oldcxt);
 
 	return true;
@@ -400,9 +436,11 @@ ShCacheTotalBytes(void)
 }
 
 /*
- * Map an entry allocation size (<= 32 kB) to one of dsa.c's exact block size
- * classes so evicted entries can be recycled inside their owning partition
- * under part->lock without acquiring dsa.c's global size-class pool locks.
+ * Round an entry allocation size up to one of the freelist size classes, so
+ * blocks freed in a partition can be reused for any entry of the same class
+ * under part->lock, without going back to dsa.c.  Classes up to 8 kB match
+ * dsa.c's own size classes; 16, 24 and 32 kB blocks are dsa.c "large"
+ * allocations, which this rounding keeps reusable as well.
  */
 static inline int
 ShCacheRoundSizeClass(Size raw_sz, Size *rounded_out)
@@ -459,27 +497,30 @@ ShCacheFreeBlockLocked(ShCachePartition *part, dsa_pointer dp, uint32 alloc_sz,
 static void
 ShCacheDrainFreelistLocked(ShCachePartition *part)
 {
+	/*
+	 * dsa_get_address() can fail to map a segment, so keep the list
+	 * consistent after every node.
+	 */
 	for (int c = 0; c < SHCACHE_NUM_SIZE_CLASSES; c++)
 	{
-		dsa_pointer dp = part->freelist[c];
-
-		part->freelist[c] = InvalidDsaPointer;
-		while (DsaPointerIsValid(dp))
+		while (DsaPointerIsValid(part->freelist[c]))
 		{
-			dsa_pointer next_dp = *(dsa_pointer *) dsa_get_address(shcache_dsa, dp);
+			dsa_pointer dp = part->freelist[c];
 
+			part->freelist[c] = *(dsa_pointer *) dsa_get_address(shcache_dsa, dp);
+			part->free_bytes -= shcache_size_classes[c];
 			dsa_free(shcache_dsa, dp);
-			dp = next_dp;
 		}
 	}
-	part->free_bytes = 0;
+	Assert(part->free_bytes == 0);
 }
 
 /*
- * Remove any dangling LOADING stub on process exit (e.g., FATAL).
+ * Remove this backend's LOADING stub, if any, after an error or at exit.
+ * Waiters on the stub's partition are woken up.
  */
 static void
-ShCacheRemoveStubOnExit(void)
+ShCacheReleaseProcStub(void)
 {
 	uint32		part_idx;
 	uint32		bucket_idx;
@@ -487,6 +528,7 @@ ShCacheRemoveStubOnExit(void)
 	dsa_pointer *prev_ptr;
 	dsa_pointer cur_dp;
 
+	shcache_loading_depth = 0;
 	if (!shcache_proc_stub.active || shcache_dsa == NULL || shcache_ctl == NULL)
 		return;
 
@@ -512,17 +554,40 @@ ShCacheRemoveStubOnExit(void)
 	}
 	shcache_proc_stub.active = false;
 	shcache_proc_stub.stub_dp = InvalidDsaPointer;
-	shcache_loading_depth = 0;
 	LWLockRelease(&part->lock);
 
 	ConditionVariableBroadcast(&part->wait_cv);
+}
+
+/*
+ * AbortTransaction() and AbortSubTransaction() release all LWLocks before
+ * calling these, so taking the partition lock is safe.
+ */
+static void
+ShCacheXactCallback(XactEvent event, void *arg)
+{
+	if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT)
+		ShCacheReleaseProcStub();
+}
+
+static void
+ShCacheSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
+					   SubTransactionId parentSubid, void *arg)
+{
+	if (!shcache_proc_stub.active || shcache_proc_stub.subid != mySubid)
+		return;
+
+	if (event == SUBXACT_EVENT_ABORT_SUB)
+		ShCacheReleaseProcStub();
+	else if (event == SUBXACT_EVENT_COMMIT_SUB)
+		shcache_proc_stub.subid = parentSubid;
 }
 
 static void
 ShCacheShmemExit(int code, Datum arg)
 {
 	ConditionVariableCancelSleep();
-	ShCacheRemoveStubOnExit();
+	ShCacheReleaseProcStub();
 
 	if (shcache_dsa != NULL)
 	{
@@ -538,6 +603,11 @@ ShCacheShmemExit(int code, Datum arg)
 bool
 SharedCacheCanUse(void)
 {
+	if (shcache_ctl != NULL &&
+		unlikely(pg_atomic_read_u32(&shcache_ctl->applied_limit) !=
+				 (uint32) Max(shared_cache_max_size, 0)))
+		ShCacheEnforceLimit();
+
 	if (shared_cache_max_size <= 0 ||
 		shcache_ctl == NULL ||
 		!IsUnderPostmaster ||
@@ -573,7 +643,6 @@ ShCacheInvalidateBucketKey(ShCacheKind kind, Oid db_id, int16 cache_id, uint32 o
 	uint64		freed_bytes = 0;
 	uint64		freed_entries = 0;
 
-	/* Fast unlocked check: empty bucket needs no lock if no concurrent writer */
 	LWLockAcquire(&part->lock, LW_EXCLUSIVE);
 
 	prev_ptr = &shcache_ctl->buckets[part_idx][bucket_idx];
@@ -639,6 +708,17 @@ SharedCacheSyncInvalidations(void)
 	{
 		int			n = SIGetSharedCacheEntries(msgs, SHCACHE_INVAL_BATCH);
 
+		if (n == 0)
+			break;
+
+		/*
+		 * Bump drain_seq before applying anything.  A loader that started
+		 * before this point then either publishes before we take its
+		 * partition lock (and we delete the entry) or sees the new drain_seq
+		 * and does not publish.
+		 */
+		pg_atomic_fetch_add_u64(&shcache_ctl->drain_seq, 1);
+
 		if (n < 0)
 		{
 			/* Queue wrapped past L2's cursor: O(1) global epoch reset */
@@ -647,8 +727,6 @@ SharedCacheSyncInvalidations(void)
 			SIAdvanceSharedCacheEntries(-1);
 			break;
 		}
-		if (n == 0)
-			break;
 
 		for (int i = 0; i < n; i++)
 		{
@@ -671,18 +749,19 @@ SharedCacheSyncInvalidations(void)
 			}
 			else if (msg->id == SHAREDINVALRELCACHE_ID)
 			{
-				if (!OidIsValid(msg->rc.relId) || !OidIsValid(msg->rc.dbId))
+				if (!OidIsValid(msg->rc.relId))
 				{
 					pg_atomic_fetch_add_u64(&shcache_ctl->relcache_epoch, 1);
 					pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
 				}
-				else
+				else if (OidIsValid(msg->rc.dbId))
 				{
 					ShCacheInvalidateBucketKey(SHCACHE_KIND_RELCACHE,
 											   msg->rc.dbId, 0, msg->rc.relId);
 					ShCacheInvalidateBucketKey(SHCACHE_KIND_PARTDESC,
 											   msg->rc.dbId, 0, msg->rc.relId);
 				}
+				/* else a shared relation, which is never cached in L2 */
 			}
 			else if (msg->id == SHAREDINVALRELMAP_ID)
 			{
@@ -695,6 +774,91 @@ SharedCacheSyncInvalidations(void)
 	}
 
 	LWLockRelease(&shcache_ctl->inval_lock);
+}
+
+/*
+ * Sample the invalidation state before reading the catalogs to build an
+ * entry for SharedCacheUpsert().  msg_seq is read before draining, so a
+ * message queued while we drain also prevents publication; drain_seq is read
+ * after, so our own drain does not.
+ */
+void
+SharedCacheTakeStamp(ShCacheStamp *stamp)
+{
+	if (shared_cache_max_size <= 0 || shcache_ctl == NULL)
+	{
+		stamp->msg_seq = 0;
+		stamp->drain_seq = 0;
+		return;
+	}
+
+	stamp->msg_seq = SharedInvalidGetTotalSeq();
+	SharedCacheSyncInvalidations();
+	stamp->drain_seq = shcache_ctl != NULL ?
+		pg_atomic_read_membarrier_u64(&shcache_ctl->drain_seq) : 0;
+}
+
+/*
+ * True if no invalidation was queued or applied to L2 since the stamp was
+ * taken.  To be checked under the entry's partition lock before publishing.
+ */
+static inline bool
+ShCacheStampIsCurrent(const ShCacheStamp *stamp)
+{
+	return !SharedInvalidNeedsShCacheDrain() &&
+		SharedInvalidGetTotalSeq() == stamp->msg_seq &&
+		pg_atomic_read_membarrier_u64(&shcache_ctl->drain_seq) == stamp->drain_seq;
+}
+
+/*
+ * Apply a changed shared_cache_max_size.  Backends notice the change at
+ * different times after a reload, so whichever one first sees a value that
+ * differs from the last applied one does the work.  When the limit is
+ * lowered, entries are evicted down to the new partition quotas; when it is
+ * set to 0, everything is freed and the queue stops waiting for L2's cursor.
+ * In both cases the freelists and empty DSA segments are released.
+ */
+static void
+ShCacheEnforceLimit(void)
+{
+	uint32		applied = pg_atomic_read_u32(&shcache_ctl->applied_limit);
+	uint32		target = (uint32) Max(shared_cache_max_size, 0);
+	uint64		part_target;
+
+	if (applied == target ||
+		!IsUnderPostmaster ||
+		CritSectionCount > 0 ||
+		LWLockHoldingAny())
+		return;
+
+	if (!pg_atomic_compare_exchange_u32(&shcache_ctl->applied_limit,
+										&applied, target))
+		return;
+	if (target > applied || !ShCacheEnsureAttached())
+		return;
+
+	if (target == 0)
+	{
+		/* Expire everything, so each partition is freed in one sweep */
+		LWLockAcquire(&shcache_ctl->inval_lock, LW_EXCLUSIVE);
+		pg_atomic_fetch_add_u64(&shcache_ctl->drain_seq, 1);
+		pg_atomic_fetch_add_u64(&shcache_ctl->global_epoch, 1);
+		SIResetSharedCacheCursor();
+		LWLockRelease(&shcache_ctl->inval_lock);
+	}
+
+	part_target = ((uint64) target * 1024) / SHCACHE_NUM_PARTITIONS;
+	for (uint32 i = 0; i < SHCACHE_NUM_PARTITIONS; i++)
+	{
+		ShCachePartition *part = &shcache_ctl->parts[i];
+
+		LWLockAcquire(&part->lock, LW_EXCLUSIVE);
+		ShCacheEvictPartitionLocked(i, part_target);
+		ShCacheDrainFreelistLocked(part);
+		LWLockRelease(&part->lock);
+	}
+
+	dsa_trim(shcache_dsa);
 }
 
 /*
@@ -826,7 +990,7 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 	uint32		part_idx;
 	uint32		bucket_idx;
 	ShCachePartition *part;
-	uint64		start_seq;
+	ShCacheStamp start;
 	uint64		global_epoch;
 	uint64		kind_epoch;
 	bool		sleeping = false;
@@ -851,9 +1015,9 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 		ProcNumber	loader_proc = INVALID_PROC_NUMBER;
 		bool		found_loading = false;
 
-		start_seq = SharedInvalidGetTotalSeq();
-		SharedCacheSyncInvalidations();
+		SharedCacheTakeStamp(&start);
 
+		/* Checks for unread messages, so after drain_seq was read */
 		if (!SharedCacheCanUse())
 		{
 			if (sleeping)
@@ -861,10 +1025,14 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 			return SHCACHE_MISS_BYPASS;
 		}
 
+		LWLockAcquire(&part->lock, LW_SHARED);
+
+		/*
+		 * Read after the drain above, so that the epoch bumps of all messages
+		 * this backend has already consumed are visible.
+		 */
 		global_epoch = pg_atomic_read_u64(&shcache_ctl->global_epoch);
 		kind_epoch = ShCacheCurrentKindEpoch(kind, cache_id);
-
-		LWLockAcquire(&part->lock, LW_SHARED);
 
 		cur_dp = shcache_ctl->buckets[part_idx][bucket_idx];
 		while (DsaPointerIsValid(cur_dp))
@@ -937,10 +1105,14 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 			return SHCACHE_MISS_BYPASS;
 		}
 
+		/*
+		 * The first ConditionVariableTimedSleep() call only joins the wait
+		 * list and returns, so we rescan the bucket once more before
+		 * sleeping and cannot miss a broadcast sent after the scan above.
+		 */
 		if (!sleeping)
 		{
 			INSTR_TIME_SET_CURRENT(wait_start);
-			ConditionVariablePrepareToSleep(&part->wait_cv);
 			sleeping = true;
 		}
 		else
@@ -969,12 +1141,11 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 	ShCacheRecordMiss(part, kind);
 
 	/*
-	 * Once a partition is past 75% of its quota (below the 87.5% eviction
-	 * floor), use probationary sampled admission for non-PARTDESC misses so
-	 * uniform working sets larger than shared_cache_max_size keep serving L2
-	 * hits at full speed without churning partition locks or DSA pools.
-	 * Frequently accessed keys still enter L2 within a few accesses and are
-	 * retained via weighted clock_ref counts.
+	 * Eviction brings a full partition back to about 87.5% of its quota.
+	 * Past 75%, admit only one in 4 (CATLIST), 8 (RELCACHE) or 16 (CATTUP)
+	 * misses, so that a working set larger than shared_cache_max_size does
+	 * not keep replacing entries that are still hit.  A frequently used key
+	 * still gets in after a few misses.  PartitionDescs are always admitted.
 	 */
 	if (kind != SHCACHE_KIND_PARTDESC)
 	{
@@ -999,14 +1170,16 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 	handle->cache_id = cache_id;
 	handle->obj_hash = obj_hash;
 	handle->bucket_hash = bucket_hash;
-	handle->start_seq = start_seq;
+	handle->start = start;
 	handle->global_epoch = global_epoch;
 	handle->kind_epoch = kind_epoch;
 	handle->key_len = key_len;
 	if (key_len > sizeof(handle->key_inline))
 	{
+		/* Freed by FinishLoad, or at abort if the load fails */
 		handle->key_alloc = (char *)
-			MemoryContextAllocExtended(TopMemoryContext, key_len, MCXT_ALLOC_NO_OOM);
+			MemoryContextAllocExtended(CurTransactionContext, key_len,
+									   MCXT_ALLOC_NO_OOM);
 		if (handle->key_alloc == NULL)
 		{
 			handle->can_store = false;
@@ -1099,6 +1272,7 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 				handle->active = true;
 				handle->stub_dp = stub_dp;
 				shcache_proc_stub.active = true;
+				shcache_proc_stub.subid = GetCurrentSubTransactionId();
 				shcache_proc_stub.bucket_hash = bucket_hash;
 				shcache_proc_stub.stub_dp = stub_dp;
 				shcache_loading_depth = 1;
@@ -1150,10 +1324,9 @@ SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 		handle->can_store &&
 		payload != NULL &&
 		payload_len > 0 &&
-		payload_len <= PG_UINT32_MAX / 2 &&
+		AllocSizeIsValid(payload_len) &&
 		SharedCacheCanUse() &&
-		!SharedInvalidNeedsShCacheDrain() &&
-		SharedInvalidGetTotalSeq() == handle->start_seq;
+		ShCacheStampIsCurrent(&handle->start);
 
 	if (do_publish)
 	{
@@ -1210,6 +1383,9 @@ SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 			{
 				stub_invalidated = (e->flags & SHCACHE_FLAG_INVALIDATED) != 0;
 				*prev_ptr = next_dp;
+				shcache_proc_stub.active = false;
+				shcache_proc_stub.stub_dp = InvalidDsaPointer;
+				shcache_loading_depth = 0;
 				dsa_free(shcache_dsa, cur_dp);
 				cur_dp = next_dp;
 				continue;
@@ -1243,8 +1419,7 @@ SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 
 		if (do_publish &&
 			!stub_invalidated &&
-			!SharedInvalidNeedsShCacheDrain() &&
-			SharedInvalidGetTotalSeq() == handle->start_seq &&
+			ShCacheStampIsCurrent(&handle->start) &&
 			pg_atomic_read_u64(&shcache_ctl->global_epoch) == handle->global_epoch &&
 			ShCacheCurrentKindEpoch(handle->kind, handle->cache_id) == handle->kind_epoch)
 		{
@@ -1332,13 +1507,7 @@ SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 			}
 		}
 
-		if (was_active)
-		{
-			shcache_proc_stub.active = false;
-			shcache_proc_stub.stub_dp = InvalidDsaPointer;
-			shcache_loading_depth = 0;
-		}
-
+		Assert(!was_active || !shcache_proc_stub.active);
 		LWLockRelease(&part->lock);
 
 		if (DsaPointerIsValid(new_dp) && !inserted)
@@ -1390,16 +1559,29 @@ SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 	ShCacheFreeHandleKey(handle);
 }
 
+/*
+ * Give up a load without publishing.  Also called from PG_CATCH blocks; if
+ * the error was raised while a partition lock was held, the stub is left
+ * for ShCacheXactCallback/ShCacheSubXactCallback to remove after
+ * LWLockReleaseAll().
+ */
 void
 SharedCacheAbortLoad(ShCacheLoadHandle *handle)
 {
+	if (LWLockHoldingAny())
+	{
+		handle->active = false;
+		handle->can_store = false;
+		return;
+	}
 	SharedCacheFinishLoad(handle, NULL, 0, false);
 }
 
 /*
  * Replace or insert a VALID L2 entry when lazy relation metadata (such as
- * rd_indexlist, rd_statlist, or rd_fkeylist) has been computed cleanly
- * without any intervening sinvals since start_seq.
+ * rd_indexlist, rd_statlist, or rd_fkeylist) has been computed cleanly,
+ * without any invalidation since SharedCacheTakeStamp() returned *start.
+ * The epochs are sampled here; a bump since *start also moved drain_seq.
  */
 void
 SharedCacheUpsert(ShCacheKind kind,
@@ -1410,14 +1592,13 @@ SharedCacheUpsert(ShCacheKind kind,
 				  uint16 key_len,
 				  const void *payload,
 				  Size payload_len,
-				  uint64 start_seq)
+				  const ShCacheStamp *start)
 {
 	ShCacheLoadHandle handle;
 
 	if (!SharedCacheCanUse() ||
-		SharedInvalidNeedsShCacheDrain() ||
-		SharedInvalidGetTotalSeq() != start_seq ||
-		!ShCacheEnsureAttached())
+		!ShCacheEnsureAttached() ||
+		!ShCacheStampIsCurrent(start))
 		return;
 
 	memset(&handle, 0, sizeof(handle));
@@ -1428,7 +1609,7 @@ SharedCacheUpsert(ShCacheKind kind,
 	handle.cache_id = cache_id;
 	handle.obj_hash = obj_hash;
 	handle.bucket_hash = ShCacheComputeBucketHash(kind, db_id, cache_id, obj_hash);
-	handle.start_seq = start_seq;
+	handle.start = *start;
 	handle.global_epoch = pg_atomic_read_u64(&shcache_ctl->global_epoch);
 	handle.kind_epoch = ShCacheCurrentKindEpoch(kind, cache_id);
 	handle.stub_dp = InvalidDsaPointer;
@@ -1437,7 +1618,8 @@ SharedCacheUpsert(ShCacheKind kind,
 	if (key_len > sizeof(handle.key_inline))
 	{
 		handle.key_alloc = (char *)
-			MemoryContextAllocExtended(TopMemoryContext, key_len, MCXT_ALLOC_NO_OOM);
+			MemoryContextAllocExtended(CurTransactionContext, key_len,
+									   MCXT_ALLOC_NO_OOM);
 		if (handle.key_alloc == NULL)
 			return;
 		memcpy(handle.key_alloc, key_bytes, key_len);

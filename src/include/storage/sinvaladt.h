@@ -38,6 +38,7 @@ extern uint64 SharedInvalidGetTotalSeq(void);
 extern bool SharedInvalidNeedsShCacheDrain(void);
 extern int	SIGetSharedCacheEntries(SharedInvalidationMessage *data, int datasize);
 extern void SIAdvanceSharedCacheEntries(int n);
+extern void SIResetSharedCacheCursor(void);
 
 extern LocalTransactionId GetNextLocalTransactionId(void);
 

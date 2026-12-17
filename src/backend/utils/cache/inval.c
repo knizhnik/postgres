@@ -1922,12 +1922,11 @@ CallRelSyncCallbacks(Oid relid)
 }
 
 /*
- * LogLogicalInvalidations
+ * TransactionHasPendingInvalidations
  *
- * Emit WAL for invalidations caused by the current command.
- *
- * This is currently only used for logging invalidations at the command end
- * or at commit time if any invalidations are pending.
+ * True if the current transaction has queued invalidations that are not yet
+ * sent, i.e. it has changed catalogs.  Its catalog snapshot can then see
+ * uncommitted rows, which must not be published to the shared cache.
  */
 bool
 TransactionHasPendingInvalidations(void)
@@ -1935,6 +1934,14 @@ TransactionHasPendingInvalidations(void)
 	return transInvalInfo != NULL || inplaceInvalInfo != NULL;
 }
 
+/*
+ * LogLogicalInvalidations
+ *
+ * Emit WAL for invalidations caused by the current command.
+ *
+ * This is currently only used for logging invalidations at the command end
+ * or at commit time if any invalidations are pending.
+ */
 void
 LogLogicalInvalidations(void)
 {

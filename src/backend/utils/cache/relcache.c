@@ -139,7 +139,6 @@ typedef struct relidcacheent
 {
 	Oid			reloid;
 	Relation	reldesc;
-	uint32		decay_tick;		/* tick at which rd_cache_count was last aged */
 	dlist_node	clock_node;		/* link in RelCacheClockList */
 } RelIdCacheEnt;
 
@@ -239,7 +238,8 @@ static void RelationCacheEvictSome(bool at_eoxact);
 static bool RelCacheIsShareable(Relation relation);
 static char *RelCacheSerializeImage(Relation relation, Size *len_out);
 static Relation RelCacheMaterializeImage(Oid relationId, const char *data, Size len);
-static void RelCacheUpsertShared(Relation relation, uint64 start_seq);
+static bool RelCacheBeginShare(Relation relation, ShCacheStamp *start);
+static void RelCacheUpsertShared(Relation relation, const ShCacheStamp *start);
 
 /*
  *		macros to manipulate the lookup hashtable
@@ -256,7 +256,6 @@ do { \
 	(RELATION)->rd_cache_tick = relcache_tick; \
 	(RELATION)->rd_memsize = RelationEstimateSize(RELATION); \
 	RelCacheTotalBytes += (RELATION)->rd_memsize; \
-	hentry->decay_tick = relcache_tick; \
 	if (found) \
 	{ \
 		/* see comments in RelationBuildDesc and RelationBuildLocalRelation */ \
@@ -2272,6 +2271,25 @@ RelationIdGetRelation(Oid relationId)
 			PG_TRY();
 			{
 				rd = RelationBuildDesc(relationId, true);
+
+				/* Pin first: anything below may process invalidations */
+				if (RelationIsValid(rd))
+					RelationIncrementReferenceCount(rd);
+
+				if (RelationIsValid(rd) &&
+					RelCacheIsShareable(rd) &&
+					SharedCacheCanUse())
+				{
+					Size		img_len = 0;
+					char	   *img_buf = RelCacheSerializeImage(rd, &img_len);
+
+					if (img_buf != NULL)
+					{
+						SharedCacheFinishLoad(&sh_handle, img_buf, img_len, true);
+						pfree(img_buf);
+					}
+				}
+				SharedCacheAbortLoad(&sh_handle);
 			}
 			PG_CATCH();
 			{
@@ -2280,28 +2298,6 @@ RelationIdGetRelation(Oid relationId)
 			}
 			PG_END_TRY();
 
-			if (RelationIsValid(rd) &&
-				RelCacheIsShareable(rd) &&
-				SharedCacheCanUse())
-			{
-				Size		img_len = 0;
-				char	   *img_buf = RelCacheSerializeImage(rd, &img_len);
-
-				if (img_buf != NULL)
-				{
-					SharedCacheFinishLoad(&sh_handle, img_buf, img_len, true);
-					pfree(img_buf);
-				}
-				else
-					SharedCacheAbortLoad(&sh_handle);
-			}
-			else
-			{
-				SharedCacheAbortLoad(&sh_handle);
-			}
-
-			if (RelationIsValid(rd))
-				RelationIncrementReferenceCount(rd);
 			return rd;
 		}
 	}
@@ -2403,13 +2399,24 @@ RelationCloseCleanup(Relation relation)
 	 */
 	if (RelationHasReferenceCountZero(relation))
 	{
+		bool		freed = false;
+
 		if (relation->rd_pdcxt != NULL &&
 			relation->rd_pdcxt->firstchild != NULL)
+		{
 			MemoryContextDeleteChildren(relation->rd_pdcxt);
+			freed = true;
+		}
 
 		if (relation->rd_pddcxt != NULL &&
 			relation->rd_pddcxt->firstchild != NULL)
+		{
 			MemoryContextDeleteChildren(relation->rd_pddcxt);
+			freed = true;
+		}
+
+		if (freed)
+			RelationRefreshMemSize(relation);
 	}
 
 #ifdef RELCACHE_FORCE_RELEASE
@@ -3068,10 +3075,12 @@ RelationFlushRelation(Relation relation)
 
 /*
  * RelationEstimateSize
- *		Estimate the memory held by a relcache entry, including the
- *		subsidiary structures that exist when it is inserted.  Structures
- *		built lazily later (index lists, partition descriptors, ...) are not
- *		included, so this is a lower bound.
+ *		Estimate the memory held by a relcache entry and the subsidiary
+ *		structures it currently owns.  Code that builds more of them lazily
+ *		(index lists, partition descriptors, ...) calls
+ *		RelationRefreshMemSize() afterwards.  Small allocations hanging off
+ *		counted structures, such as default expression strings and list
+ *		cells, are not counted, so this is a lower bound.
  */
 static Size
 RelationEstimateSize(Relation relation)
@@ -3203,16 +3212,9 @@ RelationCacheEvictSome(bool at_eoxact)
 
 		if (rel->rd_cache_count > 0)
 		{
-			if (idhentry->decay_tick != relcache_tick)
-			{
-				rel->rd_cache_count--;
-				idhentry->decay_tick = relcache_tick;
-			}
-			if (rel->rd_cache_count > 0)
-			{
-				dlist_push_tail(&RelCacheClockList, &idhentry->clock_node);
-				continue;
-			}
+			rel->rd_cache_count--;
+			dlist_push_tail(&RelCacheClockList, &idhentry->clock_node);
+			continue;
 		}
 
 		/* RelationClearRelation -> RelationCacheDelete would unlink node; push first */
@@ -5160,7 +5162,7 @@ RelationGetFKeyList(Relation relation)
 	HeapTuple	htup;
 	List	   *oldlist;
 	MemoryContext oldcxt;
-	uint64		sh_start_seq = 0;
+	ShCacheStamp sh_start;
 	bool		can_share;
 
 	/* Quick exit if we already computed the list. */
@@ -5182,12 +5184,7 @@ RelationGetFKeyList(Relation relation)
 				ObjectIdGetDatum(RelationGetRelid(relation)));
 
 	conrel = table_open(ConstraintRelationId, AccessShareLock);
-	can_share = SharedCacheCanUse() && RelCacheIsShareable(relation);
-	if (can_share)
-	{
-		sh_start_seq = SharedInvalidGetTotalSeq();
-		SharedCacheSyncInvalidations();
-	}
+	can_share = RelCacheBeginShare(relation, &sh_start);
 	conscan = systable_beginscan(conrel, ConstraintRelidTypidNameIndexId, true,
 								 NULL, 1, &skey);
 
@@ -5230,7 +5227,7 @@ RelationGetFKeyList(Relation relation)
 	list_free_deep(oldlist);
 	RelationRefreshMemSize(relation);
 	if (can_share)
-		RelCacheUpsertShared(relation, sh_start_seq);
+		RelCacheUpsertShared(relation, &sh_start);
 
 	return result;
 }
@@ -5275,12 +5272,12 @@ RelationGetIndexList(Relation relation)
 	HeapTuple	htup;
 	List	   *result;
 	List	   *oldlist;
-	char		replident = relation->rd_rel->relreplident;
+	char		replident;
 	Oid			pkeyIndex = InvalidOid;
 	Oid			candidateIndex = InvalidOid;
 	bool		pkdeferrable = false;
 	MemoryContext oldcxt;
-	uint64		sh_start_seq = 0;
+	ShCacheStamp sh_start;
 	bool		can_share;
 
 	/* Quick exit if we already computed the list. */
@@ -5302,12 +5299,10 @@ RelationGetIndexList(Relation relation)
 				ObjectIdGetDatum(RelationGetRelid(relation)));
 
 	indrel = table_open(IndexRelationId, AccessShareLock);
-	can_share = SharedCacheCanUse() && RelCacheIsShareable(relation);
-	if (can_share)
-	{
-		sh_start_seq = SharedInvalidGetTotalSeq();
-		SharedCacheSyncInvalidations();
-	}
+	can_share = RelCacheBeginShare(relation, &sh_start);
+
+	/* After table_open(), which may have rebuilt the relation */
+	replident = relation->rd_rel->relreplident;
 	indscan = systable_beginscan(indrel, IndexIndrelidIndexId, true,
 								 NULL, 1, &skey);
 
@@ -5392,7 +5387,7 @@ RelationGetIndexList(Relation relation)
 	list_free(oldlist);
 	RelationRefreshMemSize(relation);
 	if (can_share)
-		RelCacheUpsertShared(relation, sh_start_seq);
+		RelCacheUpsertShared(relation, &sh_start);
 
 	return result;
 }
@@ -5428,7 +5423,7 @@ RelationGetStatExtList(Relation relation)
 	List	   *result;
 	List	   *oldlist;
 	MemoryContext oldcxt;
-	uint64		sh_start_seq = 0;
+	ShCacheStamp sh_start;
 	bool		can_share;
 
 	/* Quick exit if we already computed the list. */
@@ -5453,12 +5448,7 @@ RelationGetStatExtList(Relation relation)
 				ObjectIdGetDatum(RelationGetRelid(relation)));
 
 	indrel = table_open(StatisticExtRelationId, AccessShareLock);
-	can_share = SharedCacheCanUse() && RelCacheIsShareable(relation);
-	if (can_share)
-	{
-		sh_start_seq = SharedInvalidGetTotalSeq();
-		SharedCacheSyncInvalidations();
-	}
+	can_share = RelCacheBeginShare(relation, &sh_start);
 	indscan = systable_beginscan(indrel, StatisticExtRelidIndexId, true,
 								 NULL, 1, &skey);
 
@@ -5488,7 +5478,7 @@ RelationGetStatExtList(Relation relation)
 	list_free(oldlist);
 	RelationRefreshMemSize(relation);
 	if (can_share)
-		RelCacheUpsertShared(relation, sh_start_seq);
+		RelCacheUpsertShared(relation, &sh_start);
 
 	return result;
 }
@@ -7635,7 +7625,7 @@ RelCacheIsShareable(Relation relation)
 		return false;
 
 	/* Only built-in AM handlers avoid catalog lookups on materialization */
-	if (relation->rd_amhandler >= FirstNormalObjectId)
+	if (relation->rd_amhandler >= FirstGenbkiObjectId)
 		return false;
 
 	return true;
@@ -7647,8 +7637,6 @@ RelCacheSerializeImage(Relation relation, Size *len_out)
 	RelCacheImageHeader hdr;
 	TupleDesc	tupdesc = relation->rd_att;
 	TupleConstr *constr = tupdesc->constr;
-	HeapTuple	flat_indextup = NULL;
-	HeapTuple	indextup_to_write = NULL;
 	bool		is_index;
 	Size		total_len = 0;
 	char	   *buf;
@@ -7733,20 +7721,18 @@ RelCacheSerializeImage(Relation relation, Size *len_out)
 			relation->rd_opcoptions == NULL)
 			return NULL;
 
-		hdr.flags |= RELCACHE_IMG_IS_INDEX;
+		/*
+		 * Flattening would read TOAST, which can process invalidations and
+		 * rebuild this relation under us.  Such indexes stay in L1 only.
+		 */
 		if (HeapTupleHasExternal(relation->rd_indextuple))
-		{
-			flat_indextup = toast_flatten_tuple(relation->rd_indextuple,
-												GetPgIndexDescriptor());
-			indextup_to_write = flat_indextup;
-		}
-		else
-			indextup_to_write = relation->rd_indextuple;
+			return NULL;
 
+		hdr.flags |= RELCACHE_IMG_IS_INDEX;
 		hdr.indnatts = (uint16) RelationGetNumberOfAttributes(relation);
 		hdr.indnkeyatts = (uint16) IndexRelationGetNumberOfKeyAttributes(relation);
 		hdr.amsupport = relation->rd_indam->amsupport;
-		hdr.indextuple_len = indextup_to_write->t_len;
+		hdr.indextuple_len = relation->rd_indextuple->t_len;
 		hdr.indextuple_self = relation->rd_indextuple->t_self;
 		hdr.indextuple_tableOid = relation->rd_indextuple->t_tableOid;
 
@@ -7789,7 +7775,13 @@ RelCacheSerializeImage(Relation relation, Size *len_out)
 		total_len += (Size) hdr.num_fkeys * sizeof(ForeignKeyCacheInfo);
 	}
 
-	buf = (char *) palloc(total_len);
+	/* Failing to publish must not fail the query */
+	if (!AllocSizeIsValid(total_len))
+		return NULL;
+	buf = (char *) MemoryContextAllocExtended(CurrentMemoryContext, total_len,
+											  MCXT_ALLOC_NO_OOM);
+	if (buf == NULL)
+		return NULL;
 	cur = buf;
 
 	rcimg_write_bytes(&cur, &hdr, sizeof(hdr));
@@ -7859,7 +7851,8 @@ RelCacheSerializeImage(Relation relation, Size *len_out)
 
 	if (is_index)
 	{
-		rcimg_write_bytes(&cur, indextup_to_write->t_data, hdr.indextuple_len);
+		rcimg_write_bytes(&cur, relation->rd_indextuple->t_data,
+						  hdr.indextuple_len);
 		rcimg_write_bytes(&cur, relation->rd_opfamily,
 						  (Size) hdr.indnkeyatts * sizeof(Oid));
 		rcimg_write_bytes(&cur, relation->rd_opcintype,
@@ -7878,9 +7871,6 @@ RelCacheSerializeImage(Relation relation, Size *len_out)
 			rcimg_write_u32(&cur, olen);
 			rcimg_write_bytes(&cur, opt, olen);
 		}
-
-		if (flat_indextup != NULL)
-			heap_freetuple(flat_indextup);
 	}
 
 	if (hdr.flags & RELCACHE_IMG_INDEX_VALID)
@@ -7953,9 +7943,17 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len)
 	relation->rd_backend = INVALID_PROC_NUMBER;
 	relation->rd_islocaltemp = false;
 
+	/*
+	 * From here on, anything that "fail" passes to RelationDestroyRelation()
+	 * must be safe to free.
+	 */
 	relation->rd_att = (TupleDesc) palloc(hdr.tupdesc_len);
 	if (!rcimg_read_bytes(&cur, end, relation->rd_att, hdr.tupdesc_len))
+	{
+		relation->rd_att->tdrefcount = 1;
+		relation->rd_att->constr = NULL;
 		goto fail;
+	}
 	relation->rd_att->tdrefcount = 1;
 	relation->rd_att->constr = NULL;
 
@@ -7967,8 +7965,8 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len)
 		constr->has_not_null = (hdr.flags & RELCACHE_IMG_CONSTR_NOTNULL) != 0;
 		constr->has_generated_stored = (hdr.flags & RELCACHE_IMG_CONSTR_GEN_ST) != 0;
 		constr->has_generated_virtual = (hdr.flags & RELCACHE_IMG_CONSTR_GEN_VR) != 0;
-		constr->num_defval = hdr.num_defval;
-		constr->num_check = hdr.num_check;
+		constr->num_defval = 0;
+		constr->num_check = 0;
 
 		if (hdr.num_defval > 0)
 		{
@@ -7981,6 +7979,7 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len)
 					!rcimg_read_u32(&cur, end, &slen) || slen == 0)
 					goto fail;
 				constr->defval[i].adbin = (char *) palloc(slen);
+				constr->num_defval = i + 1;
 				if (!rcimg_read_bytes(&cur, end, constr->defval[i].adbin, slen))
 					goto fail;
 			}
@@ -7997,7 +7996,6 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len)
 
 				if (!rcimg_read_bytes(&cur, end, &present, sizeof(uint8)))
 					goto fail;
-				constr->missing[i].am_present = (present != 0);
 				if (present)
 				{
 					CompactAttribute *cattr = TupleDescCompactAttr(relation->rd_att, i);
@@ -8007,6 +8005,7 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len)
 						if (!rcimg_read_bytes(&cur, end, &constr->missing[i].am_value,
 											  sizeof(Datum)))
 							goto fail;
+						constr->missing[i].am_present = true;
 					}
 					else
 					{
@@ -8016,9 +8015,10 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len)
 						if (!rcimg_read_u32(&cur, end, &dsz))
 							goto fail;
 						dptr = palloc(Max(dsz, 1));
+						constr->missing[i].am_value = PointerGetDatum(dptr);
+						constr->missing[i].am_present = true;
 						if (!rcimg_read_bytes(&cur, end, dptr, dsz))
 							goto fail;
-						constr->missing[i].am_value = PointerGetDatum(dptr);
 					}
 				}
 			}
@@ -8032,6 +8032,7 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len)
 				uint8		flags3[3];
 				uint32		nlen,
 							blen;
+				char	   *ccname;
 
 				if (!rcimg_read_bytes(&cur, end, flags3, sizeof(flags3)))
 					goto fail;
@@ -8040,12 +8041,16 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len)
 				constr->check[i].ccnoinherit = (flags3[2] != 0);
 				if (!rcimg_read_u32(&cur, end, &nlen) || nlen == 0)
 					goto fail;
-				constr->check[i].ccname = (char *) palloc(nlen);
-				if (!rcimg_read_bytes(&cur, end, constr->check[i].ccname, nlen))
+				ccname = (char *) palloc(nlen);
+				if (!rcimg_read_bytes(&cur, end, ccname, nlen) ||
+					!rcimg_read_u32(&cur, end, &blen) || blen == 0)
+				{
+					pfree(ccname);
 					goto fail;
-				if (!rcimg_read_u32(&cur, end, &blen) || blen == 0)
-					goto fail;
+				}
+				constr->check[i].ccname = ccname;
 				constr->check[i].ccbin = (char *) palloc(blen);
+				constr->num_check = i + 1;
 				if (!rcimg_read_bytes(&cur, end, constr->check[i].ccbin, blen))
 					goto fail;
 			}
@@ -8199,12 +8204,33 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len)
 
 fail:
 	MemoryContextSwitchTo(oldcxt);
+	if (relation->rd_att == NULL)
+	{
+		pfree(relation->rd_rel);
+		pfree(relation);
+		return NULL;
+	}
 	RelationDestroyRelation(relation, false);
 	return NULL;
 }
 
+/*
+ * Before scanning a catalog for one of the lazily built lists, decide
+ * whether the updated relation image may be published to L2 afterwards.
+ * The stamp must be taken before SharedCacheCanUse() checks for unread
+ * messages, so that a message queued in between is caught by one of them.
+ */
+static bool
+RelCacheBeginShare(Relation relation, ShCacheStamp *start)
+{
+	if (!RelCacheIsShareable(relation) || !SharedCacheCanUse())
+		return false;
+	SharedCacheTakeStamp(start);
+	return SharedCacheCanUse();
+}
+
 static void
-RelCacheUpsertShared(Relation relation, uint64 start_seq)
+RelCacheUpsertShared(Relation relation, const ShCacheStamp *start)
 {
 	Size		img_len = 0;
 	char	   *img_buf;
@@ -8223,7 +8249,7 @@ RelCacheUpsertShared(Relation relation, uint64 start_seq)
 						  0,
 						  img_buf,
 						  img_len,
-						  start_seq);
+						  start);
 		pfree(img_buf);
 	}
 }
