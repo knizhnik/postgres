@@ -67,6 +67,7 @@
 #include "utils/pg_locale.h"
 #include "utils/portal.h"
 #include "utils/ps_status.h"
+#include "utils/shcache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/timeout.h"
@@ -876,6 +877,9 @@ InitPostgres(const char *in_dbname, Oid dboid,
 	 * AbortTransaction call to clean up.
 	 */
 	before_shmem_exit(ShutdownPostgres, 0);
+
+	/* Must follow ShutdownPostgres, so that it runs first at exit */
+	SharedCacheInitBackend();
 
 	/* The autovacuum launcher is done here */
 	if (AmAutoVacuumLauncherProcess())

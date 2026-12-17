@@ -182,6 +182,7 @@ typedef struct SharedCacheShmemControl
 
 static SharedCacheShmemControl *shcache_ctl = NULL;
 static dsa_area *shcache_dsa = NULL;
+static bool shcache_callbacks_registered = false;
 static int	shcache_loading_depth = 0;
 static uint32 shcache_admit_sample = 0;
 
@@ -298,7 +299,6 @@ SharedCacheShmemInit(void *arg)
 static bool
 ShCacheEnsureAttached(void)
 {
-	static bool callbacks_registered = false;
 	MemoryContext oldcxt;
 	dsa_area   *dsa;
 
@@ -306,26 +306,15 @@ ShCacheEnsureAttached(void)
 		return true;
 
 	if (shcache_ctl == NULL || !IsUnderPostmaster ||
+		!shcache_callbacks_registered ||
 		proc_exit_inprogress || shmem_exit_inprogress)
 		return false;
 
 	/*
-	 * Register everything that can fail before attaching.  Attaching bumps
-	 * the refcount of the shared DSA control block, and only
-	 * ShCacheDetachOnExit releases it, so nothing may fail between the attach
-	 * and shcache_dsa being set.  The exit callbacks do nothing until then.
-	 * They are registered in this order, so ShCacheReleaseStubOnExit runs
-	 * first.
+	 * Nothing may fail between the attach, which bumps the refcount of the
+	 * shared DSA control block, and setting shcache_dsa: ShCacheDetachOnExit
+	 * releases the refcount only when shcache_dsa is set.
 	 */
-	if (!callbacks_registered)
-	{
-		before_shmem_exit(ShCacheDetachOnExit, (Datum) 0);
-		before_shmem_exit(ShCacheReleaseStubOnExit, (Datum) 0);
-		RegisterXactCallback(ShCacheXactCallback, NULL);
-		RegisterSubXactCallback(ShCacheSubXactCallback, NULL);
-		callbacks_registered = true;
-	}
-
 	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	dsa = dsa_attach_in_place(shcache_ctl->raw_dsa_area, NULL);
 	MemoryContextSwitchTo(oldcxt);
@@ -333,6 +322,28 @@ ShCacheEnsureAttached(void)
 	dsa_pin_mapping(dsa);
 
 	return true;
+}
+
+/*
+ * Register the backend's exit and transaction callbacks.  Called once from
+ * InitPostgres(), right after ShutdownPostgres is registered, so that these
+ * run first at exit, before the transaction is aborted.
+ *
+ * They must not be registered lazily from a lookup: a cache miss can happen
+ * inside a PG_ENSURE_ERROR_CLEANUP block, and cancel_before_shmem_exit() then
+ * fails because our callbacks are no longer the most recent entries.
+ */
+void
+SharedCacheInitBackend(void)
+{
+	if (shcache_callbacks_registered || shcache_ctl == NULL)
+		return;
+
+	before_shmem_exit(ShCacheDetachOnExit, (Datum) 0);
+	before_shmem_exit(ShCacheReleaseStubOnExit, (Datum) 0);
+	RegisterXactCallback(ShCacheXactCallback, NULL);
+	RegisterSubXactCallback(ShCacheSubXactCallback, NULL);
+	shcache_callbacks_registered = true;
 }
 
 static inline uint32

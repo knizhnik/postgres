@@ -1742,6 +1742,25 @@ IndexSupportInitialize(oidvector *indclass,
  * be able to flush this cache as well as the contents of relcache entries
  * for indexes.
  */
+/*
+ * Mark all operator class entries for reloading, so that relation caches
+ * built from now on see changed support procedures.  Entries already loaded
+ * keep their values; their supportProcs array is reused by the reload.
+ */
+static void
+InvalidateOpClassCache(Datum arg, int cacheid, uint32 hashvalue)
+{
+	HASH_SEQ_STATUS status;
+	OpClassCacheEnt *opcentry;
+
+	if (OpClassCache == NULL)
+		return;
+
+	hash_seq_init(&status, OpClassCache);
+	while ((opcentry = (OpClassCacheEnt *) hash_seq_search(&status)) != NULL)
+		opcentry->valid = false;
+}
+
 static OpClassCacheEnt *
 LookupOpclassInfo(Oid operatorClassOid,
 				  StrategyNumber numSupport)
@@ -1767,6 +1786,9 @@ LookupOpclassInfo(Oid operatorClassOid,
 		ctl.entrysize = sizeof(OpClassCacheEnt);
 		OpClassCache = hash_create("Operator class cache", 64,
 								   &ctl, HASH_ELEM | HASH_BLOBS);
+
+		/* The support procedures of an opclass come from pg_amproc */
+		CacheRegisterSyscacheCallback(AMPROCNUM, InvalidateOpClassCache, (Datum) 0);
 	}
 
 	opcentry = (OpClassCacheEnt *) hash_search(OpClassCache,

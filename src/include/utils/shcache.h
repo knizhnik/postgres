@@ -90,6 +90,7 @@ typedef struct ShCacheStats
 /* GUC: soft limit on shared L2 cache size, in kB (0 = disabled) */
 extern PGDLLIMPORT int shared_cache_max_size;
 
+extern void SharedCacheInitBackend(void);
 extern bool SharedCacheCanUse(void);
 extern void SharedCacheSyncInvalidations(void);
 extern void SharedCacheTakeStamp(ShCacheStamp *stamp);
