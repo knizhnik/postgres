@@ -1723,26 +1723,6 @@ IndexSupportInitialize(oidvector *indclass,
 }
 
 /*
- * LookupOpclassInfo
- *
- * This routine maintains a per-opclass cache of the information needed
- * by IndexSupportInitialize().  This is more efficient than relying on
- * the catalog cache, because we can load all the info about a particular
- * opclass in a single indexscan of pg_amproc.
- *
- * The information from pg_am about expected range of support function
- * numbers is passed in, rather than being looked up, mainly because the
- * caller will have it already.
- *
- * Note there is no provision for flushing the cache.  This is OK at the
- * moment because there is no way to ALTER any interesting properties of an
- * existing opclass --- all you can do is drop it, which will result in
- * a useless but harmless dead entry in the cache.  To support altering
- * opclass membership (not the same as opfamily membership!), we'd need to
- * be able to flush this cache as well as the contents of relcache entries
- * for indexes.
- */
-/*
  * Mark all operator class entries for reloading, so that relation caches
  * built from now on see changed support procedures.  Entries already loaded
  * keep their values; their supportProcs array is reused by the reload.
@@ -1761,6 +1741,27 @@ InvalidateOpClassCache(Datum arg, int cacheid, uint32 hashvalue)
 		opcentry->valid = false;
 }
 
+/*
+ * LookupOpclassInfo
+ *
+ * This routine maintains a per-opclass cache of the information needed
+ * by IndexSupportInitialize().  This is more efficient than relying on
+ * the catalog cache, because we can load all the info about a particular
+ * opclass in a single indexscan of pg_amproc.
+ *
+ * The information from pg_am about expected range of support function
+ * numbers is passed in, rather than being looked up, mainly because the
+ * caller will have it already.
+ *
+ * Apart from InvalidateOpClassCache(), which handles pg_amproc changes, there
+ * is no provision for flushing the cache.  This is OK at the
+ * moment because there is no way to ALTER any interesting properties of an
+ * existing opclass --- all you can do is drop it, which will result in
+ * a useless but harmless dead entry in the cache.  To support altering
+ * opclass membership (not the same as opfamily membership!), we'd need to
+ * be able to flush this cache as well as the contents of relcache entries
+ * for indexes.
+ */
 static OpClassCacheEnt *
 LookupOpclassInfo(Oid operatorClassOid,
 				  StrategyNumber numSupport)
