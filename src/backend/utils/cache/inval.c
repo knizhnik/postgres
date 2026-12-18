@@ -1922,6 +1922,19 @@ CallRelSyncCallbacks(Oid relid)
 }
 
 /*
+ * TransactionHasPendingInvalidations
+ *
+ * True if the current transaction has queued invalidations that are not yet
+ * sent, i.e. it has changed catalogs.  Its catalog snapshot can then see
+ * uncommitted rows, which must not be published to the shared cache.
+ */
+bool
+TransactionHasPendingInvalidations(void)
+{
+	return transInvalInfo != NULL || inplaceInvalInfo != NULL;
+}
+
+/*
  * LogLogicalInvalidations
  *
  * Emit WAL for invalidations caused by the current command.

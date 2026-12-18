@@ -163,6 +163,7 @@ extern PGDLLIMPORT int relation_cache_max_size;
 
 extern void RelCacheGetLimitStats(uint64 *bytes, int64 *nentries,
 								  uint64 *builds, uint64 *evictions);
+extern void RelationRefreshMemSize(Relation relation);
 
 /* should be used only by relcache.c and postinit.c */
 extern PGDLLIMPORT bool criticalSharedRelcachesBuilt;

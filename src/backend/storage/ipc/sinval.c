@@ -50,6 +50,31 @@ SendSharedInvalidMessages(const SharedInvalidationMessage *msgs, int n)
 }
 
 /*
+ * Counters for messages copied out of sinvaladt.c into messages[] that are
+ * not dispatched yet.  They are file-scope so that
+ * SharedInvalidHasBufferedMessages() can see them.  We use volatile to
+ * prevent bugs if a compiler doesn't realize that recursion is a possibility.
+ */
+static volatile int nextmsg = 0;
+static volatile int nummsgs = 0;
+
+/*
+ * True while some messages copied out of the shared queue have not been
+ * dispatched yet.  SharedCacheCanUse() uses this to keep the shared L2 cache
+ * out of use until they are.  nextmsg is advanced before a message is
+ * dispatched, so the flag clears while the last message is being dispatched.
+ * That is safe: the earlier catalog and snapshot messages of the batch have
+ * already invalidated the catalog snapshot and the local syscaches, and the
+ * next shared cache lookup drains the whole batch into L2 before it reads or
+ * stamps anything, so nothing older than the batch can be read or published.
+ */
+bool
+SharedInvalidHasBufferedMessages(void)
+{
+	return nextmsg < nummsgs;
+}
+
+/*
  * ReceiveSharedInvalidMessages
  *		Process shared-cache-invalidation messages waiting for this backend
  *
@@ -71,13 +96,6 @@ ReceiveSharedInvalidMessages(void (*invalFunction) (SharedInvalidationMessage *m
 {
 #define MAXINVALMSGS 32
 	static SharedInvalidationMessage messages[MAXINVALMSGS];
-
-	/*
-	 * We use volatile here to prevent bugs if a compiler doesn't realize that
-	 * recursion is a possibility ...
-	 */
-	static volatile int nextmsg = 0;
-	static volatile int nummsgs = 0;
 
 	/* Deal with any messages still pending from an outer recursion */
 	while (nextmsg < nummsgs)
