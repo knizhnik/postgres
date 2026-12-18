@@ -78,7 +78,12 @@
  * Access to the shared sinval array is protected by two locks, SInvalReadLock
  * and SInvalWriteLock.  Readers take SInvalReadLock in shared mode; this
  * authorizes them to modify their own ProcState but not to modify or even
- * look at anyone else's.  When we need to perform array-wide updates,
+ * look at anyone else's.  Likewise, the shared L2 cache acts as one virtual
+ * consumer whose cursor (shcacheNextMsgNum, shcacheResetState) may be read or
+ * modified under SInvalReadLock in shared mode only by the holder of
+ * shcache_ctl->inval_lock (aside from the lockless precheck in
+ * SharedInvalidNeedsShCacheDrain); other shared-mode holders must not touch
+ * it.  When we need to perform array-wide updates,
  * such as in SICleanupQueue, we take SInvalReadLock in exclusive mode to
  * lock out all readers.  Writers take SInvalWriteLock (always in exclusive
  * mode) to serialize adding messages to the queue.  Note that a writer
@@ -466,9 +471,13 @@ SIInsertDataEntries(const SharedInvalidationMessage *data, int n)
  * executing on behalf of other backends, since each instance will modify only
  * fields of its own backend's ProcState, and no instance will look at fields
  * of other backends' ProcStates.  We express this by grabbing SInvalReadLock
- * in shared mode.  Note that this is not exactly the normal (read-only)
- * interpretation of a shared lock! Look closely at the interactions before
- * allowing SInvalReadLock to be grabbed in shared mode for any other reason!
+ * in shared mode.  (SIGetSharedCacheEntries, SIAdvanceSharedCacheEntries, and
+ * SIResetSharedCacheCursor likewise take SInvalReadLock in shared mode to
+ * access the shared L2 cache's cursor, serialized among themselves by the
+ * caller's exclusive inval_lock.)  Note that this is not exactly the normal
+ * (read-only) interpretation of a shared lock! Look closely at the
+ * interactions before allowing SInvalReadLock to be grabbed in shared mode
+ * for any other reason!
  *
  * NB: this can also run in parallel with SIInsertDataEntries.  It is not
  * guaranteed that we will return any messages added after the routine is
@@ -862,6 +871,9 @@ SIGetSharedCacheEntries(SharedInvalidationMessage *data, int datasize)
  * SIAdvanceSharedCacheEntries
  *		Advance shcacheNextMsgNum (or clear shcacheResetState when n < 0)
  *		after SharedCacheSyncInvalidations has applied the batch to L2.
+ *
+ * Caller MUST hold the same exclusive LWLock as for SIGetSharedCacheEntries,
+ * since SInvalReadLock is only taken in shared mode against SICleanupQueue.
  */
 void
 SIAdvanceSharedCacheEntries(int n)
