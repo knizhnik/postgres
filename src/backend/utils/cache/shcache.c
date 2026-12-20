@@ -85,6 +85,7 @@
 #include "storage/subsystems.h"
 #include "utils/dsa.h"
 #include "utils/guc_hooks.h"
+#include "utils/injection_point.h"
 #include "utils/inval.h"
 #include "utils/memutils.h"
 #include "utils/relcache.h"
@@ -1478,6 +1479,10 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 		}
 	}
 
+	/* No locks are held here; tests pause the loader with its stub visible */
+	if (handle->active)
+		INJECTION_POINT("shcache-load-started", NULL);
+
 	return SHCACHE_MISS_LOAD;
 }
 
@@ -1505,6 +1510,9 @@ SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 
 	if (!handle->active && !handle->can_store)
 		return;
+
+	/* No locks are held here; tests widen the window before publication */
+	INJECTION_POINT("shcache-before-publish", NULL);
 
 	part_idx = ShCachePartIdx(handle->bucket_hash);
 	bucket_idx = ShCacheBucketIdx(handle->bucket_hash);
