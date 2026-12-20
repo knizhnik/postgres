@@ -11,9 +11,11 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
 
-my $conf = q{
+# SHCACHE_TEST_LIMIT overrides the L2 size, e.g. to run under a tiny evicting L2.
+my $l2_limit = $ENV{SHCACHE_TEST_LIMIT} || '64MB';
+my $conf = qq{
 autovacuum = off
-shared_cache_max_size = 64MB
+shared_cache_max_size = $l2_limit
 catalog_cache_max_size = 128kB
 relation_cache_max_size = 128kB
 };

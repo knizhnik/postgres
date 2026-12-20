@@ -21,12 +21,15 @@ if ($ENV{enable_injection_points} ne 'yes')
 	plan skip_all => 'Injection points not supported by this build';
 }
 
+# SHCACHE_TEST_LIMIT overrides the L2 size, e.g. to run under a tiny evicting L2.
+my $l2_limit = $ENV{SHCACHE_TEST_LIMIT} || '64MB';
+
 my $node = PostgreSQL::Test::Cluster->new('main');
 $node->init;
 $node->append_conf(
-	'postgresql.conf', q{
+	'postgresql.conf', qq{
 autovacuum = off
-shared_cache_max_size = 64MB
+shared_cache_max_size = $l2_limit
 catalog_cache_max_size = 128kB
 relation_cache_max_size = 128kB
 restart_after_crash = on
@@ -90,7 +93,7 @@ sub flush_l2
 	$node->poll_query_until('postgres',
 		'SELECT shcache_entries = 0 FROM pg_cache_stats()')
 	  or die 'L2 was not emptied';
-	set_shared_cache_max_size('64MB');
+	set_shared_cache_max_size($l2_limit);
 }
 
 # Start a session that pauses at the given injection point.
