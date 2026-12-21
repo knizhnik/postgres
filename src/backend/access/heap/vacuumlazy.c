@@ -138,6 +138,7 @@
 #include "access/visibilitymap.h"
 #include "access/xloginsert.h"
 #include "catalog/catalog.h"
+#include "catalog/pg_index.h"
 #include "catalog/storage.h"
 #include "commands/progress.h"
 #include "commands/vacuum.h"
@@ -962,8 +963,14 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 	 * new_live_tuples can be -1 when VACUUM skipped nearly all initialized
 	 * pages and had no prior tuple-density estimate.
 	 */
-	if (vacrel->tuples_frozen > 0 && IsCatalogRelation(rel))
-		SharedCacheInvalidateAll();
+
+	/*
+	 * All L2 tuples already carry HEAP_XMIN_COMMITTED, and CLOG truncation
+	 * bumps global_epoch directly; only pg_index tuples have raw t_xmin
+	 * inspected after HEAP_XMIN_COMMITTED is set (for indcheckxmin).
+	 */
+	if (vacrel->tuples_frozen > 0 && RelationGetRelid(rel) == IndexRelationId)
+		SharedCacheInvalidateDatabase(MyDatabaseId);
 
 	vac_update_relstats(rel, new_rel_pages, vacrel->new_live_tuples,
 						new_rel_allvisible, new_rel_allfrozen,

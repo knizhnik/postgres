@@ -53,6 +53,7 @@
 #include "storage/standby.h"
 #include "storage/subsystems.h"
 #include "utils/injection_point.h"
+#include "utils/shcache.h"
 #include "utils/timeout.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
@@ -482,6 +483,7 @@ InitProcess(void)
 	/* databaseId and roleId will be filled in later */
 	MyProc->databaseId = InvalidOid;
 	MyProc->roleId = InvalidOid;
+	MyProc->shcacheInvalGapDepth = 0;
 	MyProc->tempNamespaceId = InvalidOid;
 	MyProc->backendType = MyBackendType;
 	MyProc->delayChkptFlags = 0;
@@ -690,6 +692,7 @@ InitAuxiliaryProcess(void)
 	MyProc->delayChkptFlags = 0;
 	MyProc->statusFlags = 0;
 	MyProc->lwWaiting = LW_WS_NOT_WAITING;
+	MyProc->shcacheInvalGapDepth = 0;
 	MyProc->lwWaitMode = 0;
 	MyProc->waitLock = NULL;
 	dlist_node_init(&MyProc->waitLink);
@@ -964,6 +967,9 @@ ProcKill(int code, Datum arg)
 	/* Cancel any pending condition variable sleep, too */
 	ConditionVariableCancelSleep();
 
+	/* Release any shared-cache commit-to-invalidation gap owned by MyProc */
+	SharedCacheProcExitCleanup();
+
 	/*
 	 * Reset MyLatch to the process local one and disown the shared latch, so
 	 * that signal handlers et al can continue using the latch after the
@@ -1104,6 +1110,9 @@ AuxiliaryProcKill(int code, Datum arg)
 
 	/* Cancel any pending condition variable sleep, too */
 	ConditionVariableCancelSleep();
+
+	/* Release any shared-cache commit-to-invalidation gap owned by MyProc */
+	SharedCacheProcExitCleanup();
 
 	/* look at the equivalent ProcKill() code for comments */
 	SwitchBackToLocalLatch();

@@ -383,6 +383,9 @@ typedef struct PGPROC
 	 ************************************************************************/
 
 	uint32		wait_event_info;	/* proc's wait information */
+
+	/* Visibility-to-invalidation gap depth owned by this PGPROC */
+	uint32		shcacheInvalGapDepth;
 }
 PGPROC;
 

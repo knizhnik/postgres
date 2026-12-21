@@ -29,24 +29,31 @@
  * L1), or is in parallel mode.  Because commits, 2PC commits, inplace heap
  * updates and Hot Standby WAL replay expose catalog changes in ProcArray or
  * shared buffers before sinval messages finish entering SISeg, writers
- * bracket that window with shcache_ctl->inval_gap_count so concurrent readers
- * bypass L2 and neither read stale entries nor publish pre-commit snapshots
- * during the gap.  A loader samples an ShCacheStamp before reading the
- * catalogs and publishes only if inval_gap_count is zero, no invalidation was
- * queued or applied to L2 in between, and the cache epochs did not move.
+ * bracket that window with shcache_ctl->inval_gap_count (with per-process
+ * ownership tracked on PGPROC->shcacheInvalGapDepth and unwound on top-level
+ * abort or ProcKill/AuxiliaryProcKill) so concurrent readers bypass L2 and
+ * neither read stale entries nor publish pre-commit snapshots during the gap.
+ * Hits re-verify the stamp, epochs, gap and pending-sinval state after
+ * copying the payload and releasing the partition lock, discarding the copy
+ * if an invalidation overlapped it.  A loader samples an ShCacheStamp before
+ * reading the catalogs and publishes only if inval_gap_count is zero, no
+ * invalidation was queued or applied to L2 in between, and the cache epochs
+ * did not move.
  *
  * Invalidation.  SIInsertDataEntries() runs in critical sections, so it never
  * touches L2.  Instead SISeg keeps a non-blocking virtual cursor
  * (shcacheNextMsgNum), and backends entering L2 drain pending messages under
- * shcache_ctl->inval_lock.  Point invalidations delete entries; catalog-wide
- * flushes, whole-relcache flushes, CatCList flushes and sinval queue resets
- * are O(1) bumps of global_epoch, relcache_epoch or catlist_epoch.
+ * shcache_ctl->inval_lock.  Point invalidations delete entries; database-wide
+ * flushes (DROP DATABASE, non-shared catalog rewrites, pg_index freeze) purge
+ * only that database's entries; shared catalog flushes, CLOG truncation,
+ * CatCList flushes and sinval queue resets are O(1) bumps of global_epoch,
+ * relcache_epoch or catlist_epoch.
  *
  * Memory.  Entries live in a DSA area rooted in a 256 kB in-place header in
  * fixed shared memory, so the postmaster can create it and
  * shared_cache_max_size can be raised from 0 at reload.  The hash table has
- * 128 cacheline-aligned partitions of 512 buckets, each with its own LWLock,
- * CLOCK hand, quota (limit / 128) and size-class freelists that recycle freed
+ * 64 cacheline-aligned partitions of 512 buckets, each with its own LWLock,
+ * CLOCK hand, quota (limit / 64) and size-class freelists that recycle freed
  * blocks without going back to dsa.c.  Past 75% of its quota a partition
  * admits only a sample of new entries, so a working set larger than the
  * limit does not churn the cache.
@@ -54,9 +61,10 @@
  * Loading.  For multi-catalog builds (CATLIST, RELCACHE, PARTDESC) the first
  * backend to miss inserts a LOADING stub; others wait on the partition's
  * ConditionVariable for at most 10 ms, and never while they own a stub
- * themselves or hold a strong relation lock or any LWLock.  A stub left by
- * an error is marked dead at (sub)transaction abort or backend exit, and
- * freed by the next scan of its bucket that may unlink entries.
+ * themselves or hold any lock at or above ShareUpdateExclusiveLock or any
+ * LWLock.  A stub left by an error is marked dead at (sub)transaction abort
+ * or backend exit, and freed by the next scan of its bucket that may unlink
+ * entries.
  *
  * The limit.  The postmaster publishes shared_cache_max_size in shared
  * memory, and the first backend to use L2 after a change applies it.  The
@@ -79,6 +87,7 @@
 #include "access/xact.h"
 #include "catalog/binary_upgrade.h"
 #include "catalog/catalog.h"
+#include "catalog/pg_index.h"
 #include "common/hashfn.h"
 #include "miscadmin.h"
 #include "portability/instr_time.h"
@@ -86,6 +95,7 @@
 #include "storage/ipc.h"
 #include "storage/lock.h"
 #include "storage/lwlock.h"
+#include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/procnumber.h"
 #include "storage/shmem.h"
@@ -196,7 +206,6 @@ static SharedCacheShmemControl *shcache_ctl = NULL;
 static dsa_area *shcache_dsa = NULL;
 static bool shcache_callbacks_registered = false;
 static bool shcache_historic_tainted = false;
-static uint32 shcache_local_gap_depth = 0;
 static int	shcache_loading_depth = 0;
 static uint32 shcache_admit_sample = 0;
 
@@ -675,21 +684,28 @@ ShCacheFreePendingAlloc(void)
 }
 
 /*
- * Unwind any visibility-to-invalidation gap counts held by this process if an
+ * Unwind any visibility-to-invalidation gap counts owned by MyProc if an
  * ERROR or FATAL aborted post-visibility commit/replay cleanup before sinvals
  * finished being queued.  Because the catalog change may already be visible to
  * other backends while its sinval messages were never sent, expire all L2
  * entries and in-flight load stamps before releasing inval_gap_count.
+ *
+ * Tracked on PGPROC and cleared both on top-level abort and in ProcKill /
+ * AuxiliaryProcKill so an abnormal exit never strands inval_gap_count > 0.
  */
 static void
 ShCacheUnwindInvalGap(void)
 {
-	uint32		depth = shcache_local_gap_depth;
+	uint32		depth;
 
+	if (MyProc == NULL)
+		return;
+
+	depth = MyProc->shcacheInvalGapDepth;
 	if (depth == 0)
 		return;
 
-	shcache_local_gap_depth = 0;
+	MyProc->shcacheInvalGapDepth = 0;
 	if (shcache_ctl != NULL)
 	{
 		pg_atomic_fetch_add_u64(&shcache_ctl->drain_seq, 1);
@@ -698,6 +714,12 @@ ShCacheUnwindInvalGap(void)
 		SharedInvalidBumpTotalSeq();
 		pg_atomic_fetch_sub_u32(&shcache_ctl->inval_gap_count, depth);
 	}
+}
+
+void
+SharedCacheProcExitCleanup(void)
+{
+	ShCacheUnwindInvalGap();
 }
 
 /* Give up everything this backend has in flight after an abort or at exit */
@@ -742,7 +764,12 @@ ShCacheSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 {
 	if (event == SUBXACT_EVENT_ABORT_SUB)
 	{
-		ShCacheUnwindInvalGap();
+		/*
+		 * Do not unwind inval_gap_count on subtransaction abort: the gap is
+		 * entered only at top-level commit, prepared commit, inplace update,
+		 * DB purge, and WAL redo, so unwinding here could drop an enclosing
+		 * gap early.
+		 */
 		/* An outer subtransaction's stub stays, as its load is still running */
 		if (shcache_proc_stub.active && shcache_proc_stub.subid == mySubid)
 			ShCacheReleaseProcStub();
@@ -785,20 +812,21 @@ ShCacheDetachOnExit(int code, Datum arg)
 void
 SharedCacheEnterInvalGap(void)
 {
-	if (shcache_ctl == NULL)
+	if (shcache_ctl == NULL || MyProc == NULL)
 		return;
 
 	pg_atomic_fetch_add_u32(&shcache_ctl->inval_gap_count, 1);
-	shcache_local_gap_depth++;
+	MyProc->shcacheInvalGapDepth++;
 }
 
 void
 SharedCacheExitInvalGap(void)
 {
-	if (shcache_ctl == NULL || shcache_local_gap_depth == 0)
+	if (shcache_ctl == NULL || MyProc == NULL ||
+		MyProc->shcacheInvalGapDepth == 0)
 		return;
 
-	shcache_local_gap_depth--;
+	MyProc->shcacheInvalGapDepth--;
 	pg_atomic_fetch_sub_u32(&shcache_ctl->inval_gap_count, 1);
 }
 
@@ -1000,6 +1028,109 @@ ShCacheInvalidateBucketKey(ShCacheKind kind, Oid db_id, int16 cache_id, uint32 o
 }
 
 /*
+ * Delete all L2 entries belonging to db_id across all partitions (and mark any
+ * in-flight LOADING stubs for db_id as invalidated).  Caller must have
+ * attached shcache_dsa and fenced concurrent readers/loaders with
+ * inval_gap_count.
+ */
+static void
+ShCachePurgeDatabaseEntries(Oid db_id)
+{
+	uint64		freed_entries = 0;
+
+	Assert(OidIsValid(db_id));
+	Assert(shcache_dsa != NULL);
+
+	for (uint32 part_idx = 0; part_idx < SHCACHE_NUM_PARTITIONS; part_idx++)
+	{
+		ShCachePartition *part = &shcache_ctl->parts[part_idx];
+
+		LWLockAcquire(&part->lock, LW_EXCLUSIVE);
+		for (uint32 bucket_idx = 0; bucket_idx < SHCACHE_BUCKETS_PER_PART; bucket_idx++)
+		{
+			dsa_pointer *prev_ptr;
+			dsa_pointer cur_dp;
+
+			ShCacheUnlinkDeadStubsLocked(part, part_idx, bucket_idx);
+
+			prev_ptr = &shcache_ctl->buckets[part_idx][bucket_idx];
+			cur_dp = *prev_ptr;
+			while (DsaPointerIsValid(cur_dp))
+			{
+				ShCacheEntry *e = (ShCacheEntry *) dsa_get_address(shcache_dsa, cur_dp);
+				dsa_pointer next_dp = e->next;
+
+				if (e->db_id == db_id)
+				{
+					if (e->flags & SHCACHE_FLAG_LOADING)
+					{
+						e->flags |= SHCACHE_FLAG_INVALIDATED;
+						prev_ptr = &e->next;
+					}
+					else
+					{
+						*prev_ptr = next_dp;
+						if (ShCacheFreeEntryLocked(part, cur_dp, e))
+							freed_entries++;
+					}
+				}
+				else
+				{
+					prev_ptr = &e->next;
+				}
+				cur_dp = next_dp;
+			}
+		}
+		LWLockRelease(&part->lock);
+	}
+
+	pg_atomic_fetch_add_u64(&shcache_ctl->invals,
+							freed_entries > 0 ? freed_entries : 1);
+}
+
+static void
+ShCachePurgeDatabaseFenced(Oid db_id)
+{
+	if (!OidIsValid(db_id) || shcache_dsa == NULL)
+	{
+		pg_atomic_fetch_add_u64(&shcache_ctl->global_epoch, 1);
+		pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
+		return;
+	}
+
+	SharedCacheEnterInvalGap();
+	PG_TRY();
+	{
+		pg_atomic_fetch_add_u64(&shcache_ctl->drain_seq, 1);
+		SharedInvalidBumpTotalSeq();
+		ShCachePurgeDatabaseEntries(db_id);
+	}
+	PG_FINALLY();
+	{
+		SharedCacheExitInvalGap();
+	}
+	PG_END_TRY();
+}
+
+void
+SharedCacheInvalidateDatabase(Oid db_id)
+{
+	if (shcache_ctl == NULL)
+		return;
+
+	if (!OidIsValid(db_id) ||
+		CritSectionCount > 0 ||
+		LWLockHoldingAny() ||
+		!ShCacheEnsureAttached())
+	{
+		SharedCacheInvalidateAll();
+		return;
+	}
+
+	ShCachePurgeDatabaseFenced(db_id);
+}
+
+/*
  * Drain any pending sinval messages from SISeg and apply them to L2.
  */
 void
@@ -1048,17 +1179,7 @@ SharedCacheSyncInvalidations(void)
 			{
 				if (msg->cc.id < SysCacheSize)
 					pg_atomic_fetch_add_u64(&shcache_ctl->catlist_epoch[msg->cc.id], 1);
-				if (msg->cc.id == DATABASEOID)
-				{
-					/*
-					 * DROP DATABASE emits no per-object invalidations for the
-					 * dropped db_id; expire all entries so OID reuse (e.g.
-					 * CREATE DATABASE ... OID = N) never sees ghost metadata.
-					 */
-					pg_atomic_fetch_add_u64(&shcache_ctl->global_epoch, 1);
-					pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
-				}
-				else if (msg->cc.id == AMPROCNUM)
+				if (msg->cc.id == AMPROCNUM)
 				{
 					/* Cached index images hold rd_support[] from pg_amproc */
 					pg_atomic_fetch_add_u64(&shcache_ctl->relcache_epoch, 1);
@@ -1070,46 +1191,80 @@ SharedCacheSyncInvalidations(void)
 										   msg->cc.id,
 										   msg->cc.hashValue);
 			}
-			else if (msg->id == SHAREDINVALCATALOG_ID)
+			else
 			{
-				pg_atomic_fetch_add_u64(&shcache_ctl->global_epoch, 1);
-				pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
-			}
-			else if (msg->id == SHAREDINVALRELCACHE_ID)
-			{
-				if (!OidIsValid(msg->rc.relId))
+				switch (msg->id)
 				{
-					pg_atomic_fetch_add_u64(&shcache_ctl->relcache_epoch, 1);
-					pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
+					case SHAREDINVALCATALOG_ID:
+						ShCachePurgeDatabaseFenced(msg->cat.dbId);
+						break;
+
+					case SHAREDINVALRELCACHE_ID:
+						if (!OidIsValid(msg->rc.relId))
+						{
+							if (OidIsValid(msg->rc.dbId))
+								ShCachePurgeDatabaseFenced(msg->rc.dbId);
+							else
+							{
+								pg_atomic_fetch_add_u64(&shcache_ctl->relcache_epoch, 1);
+								pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
+							}
+						}
+						else if (msg->rc.relId == IndexRelationId)
+						{
+							/*
+							 * Freezing pg_index updates raw t_xmin inspected
+							 * for indcheckxmin without per-row sinvals.
+							 */
+							ShCachePurgeDatabaseFenced(msg->rc.dbId);
+						}
+						else if (msg->rc.relId >= FirstNormalObjectId &&
+								 OidIsValid(msg->rc.dbId))
+						{
+							ShCacheInvalidateBucketKey(SHCACHE_KIND_RELCACHE,
+													   msg->rc.dbId, 0,
+													   msg->rc.relId);
+							ShCacheInvalidateBucketKey(SHCACHE_KIND_PARTDESC,
+													   msg->rc.dbId, 0,
+													   msg->rc.relId);
+						}
+
+						/*
+						 * System catalog relcache flushes (e.g. VACUUM
+						 * pg_class) and shared relations are not cached in
+						 * RELCACHE/PARTDESC.
+						 */
+						break;
+
+					case SHAREDINVALRELMAP_ID:
+
+						/*
+						 * A mapped catalog rewrite updates pg_filenode.map
+						 * before commit; purge cached CATTUP/CATLIST t_self
+						 * TIDs as well as RELCACHE/PARTDESC entries.
+						 */
+						ShCachePurgeDatabaseFenced(msg->rm.dbId);
+						break;
+
+					case SHAREDINVALSMGR_ID:
+					case SHAREDINVALSNAPSHOT_ID:
+					case SHAREDINVALRELSYNC_ID:
+
+						/*
+						 * L2 does not store smgr handles, snapshot-only
+						 * catalogs (RelationInvalidatesSnapshotsOnly() has no
+						 * syscaches), or logical-decoding RelationSyncCache
+						 * entries.
+						 */
+						break;
+
+					default:
+						/* Fail safe if a new sinval message ID is added */
+						Assert(false);
+						pg_atomic_fetch_add_u64(&shcache_ctl->global_epoch, 1);
+						pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
+						break;
 				}
-				else if (msg->rc.relId < FirstNormalObjectId)
-				{
-					/*
-					 * VACUUM FREEZE or DDL on a system catalog (e.g. pg_index
-					 * or pg_enum) updates tuple headers in place without
-					 * per-row sinvals; expire cached HeapTupleHeader copies.
-					 */
-					pg_atomic_fetch_add_u64(&shcache_ctl->global_epoch, 1);
-					pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
-				}
-				else if (OidIsValid(msg->rc.dbId))
-				{
-					ShCacheInvalidateBucketKey(SHCACHE_KIND_RELCACHE,
-											   msg->rc.dbId, 0, msg->rc.relId);
-					ShCacheInvalidateBucketKey(SHCACHE_KIND_PARTDESC,
-											   msg->rc.dbId, 0, msg->rc.relId);
-				}
-				/* else a shared relation, which is never cached in L2 */
-			}
-			else if (msg->id == SHAREDINVALRELMAP_ID)
-			{
-				/*
-				 * A mapped catalog rewrite updates pg_filenode.map before
-				 * commit; bump global_epoch so cached CATTUP/CATLIST t_self
-				 * TIDs as well as RELCACHE/PARTDESC entries are invalidated.
-				 */
-				pg_atomic_fetch_add_u64(&shcache_ctl->global_epoch, 1);
-				pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
 			}
 		}
 
@@ -1121,11 +1276,11 @@ SharedCacheSyncInvalidations(void)
 
 /*
  * Sample the invalidation state before reading the catalogs to build an
- * entry, for SharedCacheLookupOrBeginLoad() and SharedCacheUpsert().
+ * entry, for SharedCacheLookupOrBeginLoad().
  * msg_seq is read before draining, so a message queued while we drain also
  * prevents publication; drain_seq is read after, so our own drain does not.
  */
-void
+static void
 SharedCacheTakeStamp(ShCacheStamp *stamp)
 {
 	if (shcache_ctl == NULL || ShCacheLimitBytes() == 0)
@@ -1152,6 +1307,31 @@ ShCacheStampIsCurrent(const ShCacheStamp *stamp)
 		!SharedInvalidNeedsShCacheDrain() &&
 		SharedInvalidGetTotalSeq() == stamp->msg_seq &&
 		pg_atomic_read_membarrier_u64(&shcache_ctl->drain_seq) == stamp->drain_seq;
+}
+
+/*
+ * Verify after memcpy'ing a hit payload and releasing part->lock that no
+ * epoch invalidation, commit-to-sinval gap, DB purge, or pending sinval
+ * overlapped the copy.  SharedCacheInvalidateAll() and ShCacheUnwindInvalGap()
+ * bump global_epoch without acquiring part->lock or setting hasMessages.
+ */
+static bool
+ShCacheHitIsStillValid(const ShCacheStamp *start, ShCacheKind kind,
+					   int16 cache_id, uint64 global_epoch,
+					   uint64 kind_epoch)
+{
+	pg_memory_barrier();
+
+	if (!ShCacheStampIsCurrent(start) ||
+		SharedInvalidHasPendingMessages() ||
+		SharedInvalidHasBufferedMessages())
+		return false;
+
+	if (pg_atomic_read_membarrier_u64(&shcache_ctl->global_epoch) != global_epoch ||
+		ShCacheCurrentKindEpoch(kind, cache_id) != kind_epoch)
+		return false;
+
+	return true;
 }
 
 /*
@@ -1412,6 +1592,19 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 
 					if (sleeping)
 						ConditionVariableCancelSleep();
+
+					INJECTION_POINT("shcache-after-hit-copy", NULL);
+
+					if (!ShCacheHitIsStillValid(&start, kind, cache_id,
+												global_epoch, kind_epoch))
+					{
+						pfree(buf);
+						if (!HistoricSnapshotActive())
+							InvalidateCatalogSnapshot();
+						ShCacheRecordMiss(part, kind);
+						return SHCACHE_MISS_BYPASS;
+					}
+
 					ShCacheRecordHit(part, kind);
 					*data_out = buf;
 					*len_out = dlen;
@@ -1620,6 +1813,18 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 							dsa_free(shcache_dsa, stub_dp);
 							ShCacheFreeHandleKey(handle);
 							handle->can_store = false;
+
+							INJECTION_POINT("shcache-after-hit-copy", NULL);
+
+							if (!ShCacheHitIsStillValid(&start, kind, cache_id,
+														global_epoch, kind_epoch))
+							{
+								pfree(buf);
+								if (!HistoricSnapshotActive())
+									InvalidateCatalogSnapshot();
+								return SHCACHE_MISS_BYPASS;
+							}
+
 							ShCacheRecordHit(part, kind);
 							*data_out = buf;
 							*len_out = dlen;
@@ -1993,61 +2198,6 @@ SharedCacheAbortLoad(ShCacheLoadHandle *handle)
 		return;
 	}
 	SharedCacheFinishLoad(handle, NULL, 0, false);
-}
-
-/*
- * Replace or insert a VALID L2 entry when lazy relation metadata (such as
- * rd_indexlist, rd_statlist, or rd_fkeylist) has been computed cleanly,
- * without any invalidation since SharedCacheTakeStamp() returned *start.
- * The epochs are sampled here; a bump since *start also moved drain_seq.
- */
-void
-SharedCacheUpsert(ShCacheKind kind,
-				  Oid db_id,
-				  int16 cache_id,
-				  uint32 obj_hash,
-				  const void *key_bytes,
-				  uint16 key_len,
-				  const void *payload,
-				  Size payload_len,
-				  const ShCacheStamp *start)
-{
-	ShCacheLoadHandle handle;
-
-	if (!SharedCacheCanUse() ||
-		!ShCacheEnsureAttached() ||
-		!ShCacheStampIsCurrent(start))
-		return;
-
-	memset(&handle, 0, sizeof(handle));
-	handle.active = false;
-	handle.can_store = true;
-	handle.kind = kind;
-	handle.db_id = db_id;
-	handle.cache_id = cache_id;
-	handle.obj_hash = obj_hash;
-	handle.bucket_hash = ShCacheComputeBucketHash(kind, db_id, cache_id, obj_hash);
-	handle.start = *start;
-	handle.global_epoch = pg_atomic_read_u64(&shcache_ctl->global_epoch);
-	handle.kind_epoch = ShCacheCurrentKindEpoch(kind, cache_id);
-	handle.stub_dp = InvalidDsaPointer;
-	handle.key_len = key_len;
-
-	if (key_len > sizeof(handle.key_inline))
-	{
-		handle.key_alloc = (char *)
-			MemoryContextAllocExtended(CurTransactionContext, key_len,
-									   MCXT_ALLOC_NO_OOM);
-		if (handle.key_alloc == NULL)
-			return;
-		memcpy(handle.key_alloc, key_bytes, key_len);
-	}
-	else if (key_len > 0)
-	{
-		memcpy(handle.key_inline, key_bytes, key_len);
-	}
-
-	SharedCacheFinishLoad(&handle, payload, payload_len, true);
 }
 
 void

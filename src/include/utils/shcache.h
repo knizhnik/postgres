@@ -95,10 +95,11 @@ struct HeapTupleHeaderData;
 extern void SharedCacheInitBackend(void);
 extern bool SharedCacheCanUse(void);
 extern void SharedCacheSyncInvalidations(void);
-extern void SharedCacheTakeStamp(ShCacheStamp *stamp);
 extern void SharedCacheEnterInvalGap(void);
 extern void SharedCacheExitInvalGap(void);
+extern void SharedCacheProcExitCleanup(void);
 extern void SharedCacheInvalidateAll(void);
+extern void SharedCacheInvalidateDatabase(Oid db_id);
 extern void SharedCacheMarkHistoricTaint(void);
 extern void SharedCacheClearHistoricTaint(void);
 extern bool SharedCacheEnsureTupleHintCommitted(struct HeapTupleHeaderData *tup_hdr);
@@ -119,16 +120,6 @@ extern void SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 								  bool publish_ok);
 
 extern void SharedCacheAbortLoad(ShCacheLoadHandle *handle);
-
-extern void SharedCacheUpsert(ShCacheKind kind,
-							  Oid db_id,
-							  int16 cache_id,
-							  uint32 obj_hash,
-							  const void *key_bytes,
-							  uint16 key_len,
-							  const void *payload,
-							  Size payload_len,
-							  const ShCacheStamp *start);
 
 extern void SharedCacheGetStats(ShCacheStats *stats);
 

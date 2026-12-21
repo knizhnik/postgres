@@ -20,6 +20,7 @@
 #include "access/xlog.h"
 #include "access/xlogutils.h"
 #include "catalog/catalog.h"
+#include "catalog/pg_index.h"
 #include "storage/freespace.h"
 #include "storage/standby.h"
 #include "utils/shcache.h"
@@ -267,9 +268,8 @@ heap_xlog_prune_freeze(XLogReaderState *record)
 	}
 
 	if ((xlrec.flags & XLHP_HAS_FREEZE_PLANS) &&
-		(rlocator.dbOid == InvalidOid ||
-		 rlocator.relNumber < FirstNormalObjectId))
-		SharedCacheInvalidateAll();
+		rlocator.relNumber == IndexRelationId)
+		SharedCacheInvalidateDatabase(rlocator.dbOid);
 
 	/*
 	 * Now read and update the VM block.

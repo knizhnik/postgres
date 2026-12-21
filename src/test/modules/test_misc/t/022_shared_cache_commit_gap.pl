@@ -32,6 +32,7 @@ $node->append_conf(
 	'postgresql.conf', qq{
 autovacuum = off
 max_prepared_transactions = 5
+restart_after_crash = on
 shared_cache_max_size = $l2_limit
 });
 $node->start;
@@ -226,5 +227,169 @@ run_2pc_scenario('ctl', '0');
 # With L2
 run_scenario('l2', $l2_limit);
 run_2pc_scenario('l2', $l2_limit);
+
+# ---------------------------------------------------------------------------
+# 3. CLOG truncation overlapping an L2 hit copy (shcache-after-hit-copy):
+#    TruncateCLOG() bumps global_epoch without setting hasMessages.  A reader
+#    that already memcpy'd the L2 entry must discard the buffer when the epoch
+#    changed before ShCacheHitIsStillValid().
+set_shared_cache_max_size($l2_limit);
+$node->safe_psql(
+	'postgres', q{
+CREATE TABLE clog_race_tbl (a int PRIMARY KEY, b text DEFAULT 'ok');
+INSERT INTO clog_race_tbl VALUES (1, 'v1');
+CREATE PROCEDURE burn_xids(n int) LANGUAGE plpgsql AS $$
+BEGIN
+    SET LOCAL synchronous_commit = off;
+    FOR i IN 1..n LOOP
+        PERFORM pg_current_xact_id();
+        COMMIT;
+        SET LOCAL synchronous_commit = off;
+    END LOOP;
+END;
+$$;
+CALL burn_xids(35000);
+SELECT a, b FROM clog_race_tbl;
+});
+
+my $hit_pt = 'shcache-after-hit-copy';
+
+my $clog_reader = $node->background_psql('postgres');
+# Pre-warm catalog caches in clog_reader so SELECT a, b FROM clog_race_tbl
+# pauses specifically on clog_race_tbl's RELCACHE L2 hit.
+$clog_reader->query_safe("SELECT 'public.clog_race_tbl'::regclass");
+$clog_reader->query_until(
+	qr/reader_ready/, qq{\\echo reader_ready
+SELECT injection_points_set_local();
+SELECT injection_points_attach('$hit_pt', 'wait');
+SELECT a, b FROM clog_race_tbl;
+});
+wait_paused($hit_pt);
+
+# Advance datfrozenxid across template0/template1/postgres past a 32k-XID CLOG
+# page boundary so vac_truncate_clog() -> TruncateCLOG() bumps global_epoch
+# while clog_reader holds the already-copied L2 payload.
+$node->safe_psql('postgres',
+	"UPDATE pg_database SET datallowconn = true WHERE datname = 'template0'");
+$node->safe_psql('template0', 'VACUUM FREEZE');
+$node->safe_psql('template1', 'VACUUM FREEZE');
+$node->safe_psql('postgres', 'VACUUM FREEZE');
+$node->safe_psql('postgres',
+	"UPDATE pg_database SET datallowconn = false WHERE datname = 'template0'");
+
+my $invals_post_clog = $node->safe_psql('postgres',
+	'SELECT shcache_invals FROM pg_cache_stats()');
+cmp_ok($invals_post_clog, '>', 0, 'CLOG truncation bumped L2 invalidations');
+
+my $rel_hits_pre_wake = $node->safe_psql('postgres',
+	'SELECT shcache_rel_hits FROM pg_cache_stats()');
+detach_and_wake($hit_pt);
+$clog_reader->query_safe('SELECT 1');
+my $rel_hits_post_clog = $node->safe_psql('postgres',
+	'SELECT shcache_rel_hits FROM pg_cache_stats()');
+is($rel_hits_post_clog, $rel_hits_pre_wake,
+	'reader discarded already-copied L2 hit when CLOG truncation bumped global_epoch');
+is($clog_reader->query_safe('SELECT a, b FROM clog_race_tbl'),
+	'1|v1', 'reader returns valid tuple after CLOG truncation overlapped hit copy');
+ok($clog_reader->quit, 'clog_reader quit cleanly');
+
+# ---------------------------------------------------------------------------
+# 4. Committer errors inside twophase-commit-before-invalidation while a reader
+#    has already memcpy'd an L2 hit (no per-object sinval is ever sent),
+#    followed by SIGKILL inside commit-before-invalidation.
+$node->safe_psql(
+	'postgres', q{
+CREATE FUNCTION gap_kill_fn() RETURNS int LANGUAGE sql AS 'SELECT 11';
+BEGIN;
+CREATE OR REPLACE FUNCTION gap_kill_fn() RETURNS int LANGUAGE sql AS 'SELECT 77';
+PREPARE TRANSACTION 'gxid_gap_die';
+});
+# Warm L2 with the pre-2PC-commit version (11) while gxid_gap_die is prepared.
+is($node->safe_psql('postgres', 'SELECT gap_kill_fn()'), '11',
+	'pre-commit function version cached in L2 while 2PC is prepared');
+
+my $stale_reader = $node->background_psql('postgres');
+# Pre-warm pg_namespace/search_path in stale_reader so SELECT gap_kill_fn()
+# pauses specifically on gap_kill_fn()'s L2 hit.
+$stale_reader->query_safe("SELECT 'pg_catalog.int4'::regtype");
+$stale_reader->query_until(
+	qr/stale_reader_ready/, qq{\\echo stale_reader_ready
+SELECT injection_points_set_local();
+SELECT injection_points_attach('$hit_pt', 'wait');
+SELECT gap_kill_fn();
+});
+wait_paused($hit_pt);
+
+# Raise an error at twophase-commit-before-invalidation after ProcArrayRemove
+# made the replacement (77) visible, so SendSharedInvalidMessages is skipped and
+# ShCacheUnwindInvalGap must bump global_epoch and clear MyProc's gap depth.
+my ($err_rc) = $node->psql(
+	'postgres', qq{
+SELECT injection_points_set_local();
+SELECT injection_points_attach('$point_2pc', 'error');
+COMMIT PREPARED 'gxid_gap_die';
+});
+isnt($err_rc, 0, 'COMMIT PREPARED failed inside twophase-commit-before-invalidation');
+
+# Wake stale_reader: it must discard the copied L2 hit (11), refresh its
+# CatalogSnapshot, and observe 77 even though no sinval was ever sent.
+detach_and_wake($hit_pt);
+like($stale_reader->query_safe('SELECT 1'), qr/77/,
+	'paused lookup discarded stale copied L2 hit when committer died inside gap'
+);
+is($stale_reader->query_safe('SELECT gap_kill_fn()'), '77',
+	'subsequent lookup in same session also sees 77 (no stale L1 entry installed)'
+);
+ok($stale_reader->quit, 'stale_reader quit cleanly');
+
+# Verify gap unwind restored inval_gap_count == 0 so L2 continues serving hits.
+is($node->safe_psql('postgres', 'SELECT gap_kill_fn()'), '77',
+	're-warm gap_kill_fn after gap error');
+my $hits_b4 = $node->safe_psql('postgres',
+	'SELECT shcache_cat_hits FROM pg_cache_stats()');
+is(fresh_backend('SELECT gap_kill_fn()'), '77',
+	'gap_kill_fn returns 77 in fresh backend after gap error');
+my $hits_af = $node->safe_psql('postgres',
+	'SELECT shcache_cat_hits FROM pg_cache_stats()');
+cmp_ok($hits_af, '>', $hits_b4,
+	'L2 remains active (inval_gap_count == 0) after committer failed inside gap');
+
+# Now SIGKILL (kill -9) a committer paused inside commit-before-invalidation and
+# verify crash recovery reinitializes L2 cleanly with inval_gap_count == 0.
+$node->safe_psql(
+	'postgres', q{
+CREATE TABLE gap_sigkill_tbl (a int);
+INSERT INTO gap_sigkill_tbl VALUES (1);
+});
+my $sigkill_writer = $node->background_psql('postgres');
+my $sigkill_pid = $sigkill_writer->query_safe('SELECT pg_backend_pid()');
+$sigkill_writer->query_until(
+	qr/sigkill_ready/, qq{\\echo sigkill_ready
+BEGIN;
+SELECT injection_points_set_local();
+SELECT injection_points_attach('$point', 'wait');
+ALTER TABLE gap_sigkill_tbl ADD COLUMN after_sigkill int DEFAULT 88;
+COMMIT;
+});
+wait_paused($point);
+
+my $log_offset = -s $node->logfile;
+kill 'KILL', $sigkill_pid;
+$node->wait_for_log(qr/all server processes terminated; reinitializing/,
+	$log_offset);
+$node->poll_query_until('postgres', 'SELECT true')
+  or die 'server did not restart after SIGKILL inside inval gap';
+eval { $sigkill_writer->quit };
+
+is(fresh_backend('SELECT a, after_sigkill FROM gap_sigkill_tbl'),
+	'1|88', 'committed DDL visible after SIGKILL inside inval gap');
+my $hits_post_kill_b4 = $node->safe_psql('postgres',
+	'SELECT shcache_rel_hits FROM pg_cache_stats()');
+is(fresh_backend('SELECT a, after_sigkill FROM gap_sigkill_tbl'),
+	'1|88', 'second lookup after SIGKILL recovery');
+my $hits_post_kill_af = $node->safe_psql('postgres',
+	'SELECT shcache_rel_hits FROM pg_cache_stats()');
+cmp_ok($hits_post_kill_af, '>', $hits_post_kill_b4,
+	'L2 serves hits normally after SIGKILL inside inval gap');
 
 done_testing();

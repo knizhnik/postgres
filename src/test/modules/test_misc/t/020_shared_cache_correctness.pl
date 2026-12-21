@@ -425,10 +425,30 @@ for my $i (0 .. $#zoo_queries)
 
 set_shared_cache_max_size('64MB');
 
-# 1. Database OID reuse
-$node->safe_psql('postgres', 'CREATE DATABASE ghost_db');
+# 1. Database OID reuse (while another backend holds warm L1 entries filled
+#    from L2, and without wiping other databases' L2 working sets on
+#    CREATE/DROP DATABASE or routine VACUUM pg_class)
+$node->safe_psql(
+	'postgres', q{
+CREATE TABLE keep_across_dbops (k int PRIMARY KEY, v text DEFAULT 'warm');
+INSERT INTO keep_across_dbops VALUES (1, 'ok');
+SELECT * FROM keep_across_dbops;
+CREATE DATABASE ghost_db;
+});
 my $ghost_dboid = $node->safe_psql('postgres',
 	"SELECT oid FROM pg_database WHERE datname = 'ghost_db'");
+# Warm shared pg_database(DATABASEOID) in L2, then populate a long-lived
+# backend's L1 from L2 for both pg_database and keep_across_dbops.
+$node->safe_psql('postgres',
+	"SELECT datname FROM pg_database WHERE oid = $ghost_dboid");
+my $keep_sess = $node->background_psql('postgres');
+is( $keep_sess->query_safe(
+		"SELECT datname FROM pg_database WHERE oid = $ghost_dboid"),
+	'ghost_db',
+	'long-lived session warms pg_database entry from L2');
+is($keep_sess->query_safe('SELECT k, v FROM keep_across_dbops'),
+	'1|ok', 'long-lived session warms user table from L2');
+
 $node->safe_psql(
 	'ghost_db', q{
 CREATE TABLE ghost_only (x int PRIMARY KEY);
@@ -438,6 +458,23 @@ SELECT ghost_fn();
 });
 $node->safe_psql('postgres', 'DROP DATABASE ghost_db');
 $node->safe_psql('postgres', "CREATE DATABASE ghost_db2 OID = $ghost_dboid");
+$node->safe_psql('postgres', 'VACUUM pg_class');
+
+is( $keep_sess->query_safe(
+		"SELECT datname FROM pg_database WHERE oid = $ghost_dboid"),
+	'ghost_db2',
+	'long-lived session refreshes reused database OID entry in L1');
+ok($keep_sess->quit);
+
+my $rel_hits_before = $node->safe_psql('postgres',
+	'SELECT shcache_rel_hits FROM pg_cache_stats()');
+is($node->safe_psql('postgres', 'SELECT k, v FROM keep_across_dbops'),
+	'1|ok', 'postgres table still readable after sibling DB drop/create and VACUUM pg_class');
+my $rel_hits_after = $node->safe_psql('postgres',
+	'SELECT shcache_rel_hits FROM pg_cache_stats()');
+cmp_ok($rel_hits_after, '>', $rel_hits_before,
+	'CREATE/DROP DATABASE on sibling DB and VACUUM pg_class preserve L2 working set');
+
 is( $node->safe_psql(
 		'ghost_db2',
 		"SELECT coalesce(to_regclass('public.ghost_only')::text, '') || '|' || coalesce(to_regproc('public.ghost_fn')::text, '')"

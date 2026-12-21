@@ -4889,16 +4889,38 @@ LockWaiterCount(const LOCKTAG *locktag)
 }
 
 /*
- * HaveStrongLocksHeld -- does this backend hold a relation lock that
- * conflicts with the fast-path lock modes (see ConflictsWithRelationFastPath)?
+ * HaveStrongLocksHeld -- does this backend hold any heavyweight lock at or
+ * above ShareUpdateExclusiveLock (including on shared catalogs or non-relation
+ * lock tags)?
  *
- * Used by the shared cache to avoid waiting for another backend's load while
- * we might block it.  Locks on shared relations and modes up to
- * ShareUpdateExclusiveLock are not counted; that only costs latency, as such
- * waits are bounded by a short timeout.
+ * Used by the shared cache singleflight wait path so a waiter never sleeps on
+ * a loader that might block on one of the waiter's locks (including
+ * self-conflicting ShareUpdateExclusiveLock).  Only called when an active
+ * LOADING stub is encountered, so scanning the small per-backend locallock
+ * table is negligible.
  */
 bool
 HaveStrongLocksHeld(void)
 {
-	return MyStrongLockCount > 0;
+	HASH_SEQ_STATUS status;
+	LOCALLOCK  *locallock;
+
+	if (MyStrongLockCount > 0)
+		return true;
+
+	if (LockMethodLocalHash == NULL)
+		return false;
+
+	hash_seq_init(&status, LockMethodLocalHash);
+	while ((locallock = (LOCALLOCK *) hash_seq_search(&status)) != NULL)
+	{
+		if (locallock->nLocks > 0 &&
+			locallock->tag.mode >= ShareUpdateExclusiveLock)
+		{
+			hash_seq_term(&status);
+			return true;
+		}
+	}
+
+	return false;
 }

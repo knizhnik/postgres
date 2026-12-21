@@ -238,8 +238,6 @@ static void RelationCacheEvictSome(bool at_eoxact);
 static bool RelCacheIsShareable(Relation relation);
 static char *RelCacheSerializeImage(Relation relation, Size *len_out);
 static Relation RelCacheMaterializeImage(Oid relationId, const char *data, Size len);
-static bool RelCacheBeginShare(Relation relation, ShCacheStamp *start);
-static void RelCacheUpsertShared(Relation relation, const ShCacheStamp *start);
 
 /*
  *		macros to manipulate the lookup hashtable
@@ -2375,6 +2373,8 @@ RelationIdGetRelation(Oid relationId)
 		}
 		else if (sh_res == SHCACHE_MISS_LOAD)
 		{
+			Relation	pinned_rd = NULL;
+
 			RelCacheBuilds++;
 			PG_TRY();
 			{
@@ -2382,7 +2382,36 @@ RelationIdGetRelation(Oid relationId)
 
 				/* Pin first: anything below may process invalidations */
 				if (RelationIsValid(rd))
+				{
 					RelationIncrementReferenceCount(rd);
+					pinned_rd = rd;
+				}
+
+				/*
+				 * Populate the lazy index, extended-statistics, and FK lists
+				 * inside the same sh_handle stamp window as RelationBuildDesc
+				 * so the published L2 image is covered end-to-end by a single
+				 * invalidation stamp rather than re-upserted from a partial
+				 * lazy-list scan later.
+				 */
+				if (RelationIsValid(rd) &&
+					RelCacheIsShareable(rd) &&
+					SharedCacheCanUse())
+				{
+					char		relkind = rd->rd_rel->relkind;
+
+					if (relkind == RELKIND_RELATION ||
+						relkind == RELKIND_PARTITIONED_TABLE ||
+						relkind == RELKIND_TOASTVALUE)
+						list_free(RelationGetIndexList(rd));
+
+					if (relkind == RELKIND_RELATION ||
+						relkind == RELKIND_PARTITIONED_TABLE)
+					{
+						list_free(RelationGetStatExtList(rd));
+						(void) RelationGetFKeyList(rd);
+					}
+				}
 
 				if (RelationIsValid(rd) &&
 					RelCacheIsShareable(rd) &&
@@ -2401,6 +2430,8 @@ RelationIdGetRelation(Oid relationId)
 			}
 			PG_CATCH();
 			{
+				if (RelationIsValid(pinned_rd))
+					RelationDecrementReferenceCount(pinned_rd);
 				SharedCacheAbortLoad(&sh_handle);
 				PG_RE_THROW();
 			}
@@ -5285,8 +5316,6 @@ RelationGetFKeyList(Relation relation)
 	HeapTuple	htup;
 	List	   *oldlist;
 	MemoryContext oldcxt;
-	ShCacheStamp sh_start;
-	bool		can_share;
 
 	/* Quick exit if we already computed the list. */
 	if (relation->rd_fkeyvalid)
@@ -5307,7 +5336,6 @@ RelationGetFKeyList(Relation relation)
 				ObjectIdGetDatum(RelationGetRelid(relation)));
 
 	conrel = table_open(ConstraintRelationId, AccessShareLock);
-	can_share = RelCacheBeginShare(relation, &sh_start);
 	conscan = systable_beginscan(conrel, ConstraintRelidTypidNameIndexId, true,
 								 NULL, 1, &skey);
 
@@ -5349,8 +5377,6 @@ RelationGetFKeyList(Relation relation)
 	/* Don't leak the old list, if there is one */
 	list_free_deep(oldlist);
 	RelationRefreshMemSize(relation);
-	if (can_share)
-		RelCacheUpsertShared(relation, &sh_start);
 
 	return result;
 }
@@ -5400,8 +5426,6 @@ RelationGetIndexList(Relation relation)
 	Oid			candidateIndex = InvalidOid;
 	bool		pkdeferrable = false;
 	MemoryContext oldcxt;
-	ShCacheStamp sh_start;
-	bool		can_share;
 
 	/* Quick exit if we already computed the list. */
 	if (relation->rd_indexvalid)
@@ -5422,7 +5446,6 @@ RelationGetIndexList(Relation relation)
 				ObjectIdGetDatum(RelationGetRelid(relation)));
 
 	indrel = table_open(IndexRelationId, AccessShareLock);
-	can_share = RelCacheBeginShare(relation, &sh_start);
 
 	/* After table_open(), which may have rebuilt the relation */
 	replident = relation->rd_rel->relreplident;
@@ -5509,8 +5532,6 @@ RelationGetIndexList(Relation relation)
 	/* Don't leak the old list, if there is one */
 	list_free(oldlist);
 	RelationRefreshMemSize(relation);
-	if (can_share)
-		RelCacheUpsertShared(relation, &sh_start);
 
 	return result;
 }
@@ -5546,8 +5567,6 @@ RelationGetStatExtList(Relation relation)
 	List	   *result;
 	List	   *oldlist;
 	MemoryContext oldcxt;
-	ShCacheStamp sh_start;
-	bool		can_share;
 
 	/* Quick exit if we already computed the list. */
 	if (relation->rd_statvalid != 0)
@@ -5571,7 +5590,6 @@ RelationGetStatExtList(Relation relation)
 				ObjectIdGetDatum(RelationGetRelid(relation)));
 
 	indrel = table_open(StatisticExtRelationId, AccessShareLock);
-	can_share = RelCacheBeginShare(relation, &sh_start);
 	indscan = systable_beginscan(indrel, StatisticExtRelidIndexId, true,
 								 NULL, 1, &skey);
 
@@ -5600,8 +5618,6 @@ RelationGetStatExtList(Relation relation)
 	/* Don't leak the old list, if there is one */
 	list_free(oldlist);
 	RelationRefreshMemSize(relation);
-	if (can_share)
-		RelCacheUpsertShared(relation, &sh_start);
 
 	return result;
 }
@@ -8387,53 +8403,4 @@ fail:
 	RelationCacheInsert(relation, true);
 	relation->rd_isvalid = true;
 	return relation;
-}
-
-/*
- * Before scanning a catalog for one of the lazily built lists, decide
- * whether the updated relation image may be published to L2 afterwards.
- * The stamp must be taken before SharedCacheCanUse() checks for unread
- * messages, so that a message queued in between is caught by one of them.
- */
-static bool
-RelCacheBeginShare(Relation relation, ShCacheStamp *start)
-{
-	/*
-	 * Publishing a list stamps the whole image with the current
-	 * relcache_epoch.  An index entry built before an AMPROCNUM change may
-	 * still hold the old rd_support[], so never publish an index image from
-	 * here.  Indexes have no FK, index, or statistics lists of their own.
-	 */
-	if (relation->rd_rel->relkind == RELKIND_INDEX ||
-		relation->rd_rel->relkind == RELKIND_PARTITIONED_INDEX)
-		return false;
-	if (!RelCacheIsShareable(relation) || !SharedCacheCanUse())
-		return false;
-	SharedCacheTakeStamp(start);
-	return SharedCacheCanUse();
-}
-
-static void
-RelCacheUpsertShared(Relation relation, const ShCacheStamp *start)
-{
-	Size		img_len = 0;
-	char	   *img_buf;
-
-	if (!SharedCacheCanUse() || !RelCacheIsShareable(relation))
-		return;
-
-	img_buf = RelCacheSerializeImage(relation, &img_len);
-	if (img_buf != NULL)
-	{
-		SharedCacheUpsert(SHCACHE_KIND_RELCACHE,
-						  MyDatabaseId,
-						  0,
-						  (uint32) RelationGetRelid(relation),
-						  NULL,
-						  0,
-						  img_buf,
-						  img_len,
-						  start);
-		pfree(img_buf);
-	}
 }

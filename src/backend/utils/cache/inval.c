@@ -118,7 +118,14 @@
 #include "access/xact.h"
 #include "access/xloginsert.h"
 #include "catalog/catalog.h"
+#include "catalog/pg_attrdef.h"
 #include "catalog/pg_constraint.h"
+#include "catalog/pg_inherits.h"
+#include "catalog/pg_partitioned_table.h"
+#include "catalog/pg_policy.h"
+#include "catalog/pg_rewrite.h"
+#include "catalog/pg_statistic_ext.h"
+#include "catalog/pg_trigger.h"
 #include "miscadmin.h"
 #include "storage/procnumber.h"
 #include "storage/sinval.h"
@@ -1522,11 +1529,13 @@ CacheInvalidateHeapTupleCommon(Relation relation,
 		Form_pg_index indextup = (Form_pg_index) GETSTRUCT(tuple);
 
 		/*
-		 * When a pg_index row is updated, we should send out a relcache inval
-		 * for the index relation.  As above, we don't know the shared status
-		 * of the index, but in practice it doesn't matter since indexes of
-		 * shared catalogs can't have such updates.
+		 * When a pg_index row is updated, invalidate both the index relation
+		 * and its owning table (whose relcache / shared L2 image caches
+		 * rd_indexlist, rd_pkindex, and rd_replidindex from pg_index).
 		 */
+		if (OidIsValid(indextup->indrelid))
+			RegisterRelcacheInvalidation(info, MyDatabaseId,
+										 indextup->indrelid);
 		relationId = indextup->indexrelid;
 		databaseId = MyDatabaseId;
 	}
@@ -1535,17 +1544,84 @@ CacheInvalidateHeapTupleCommon(Relation relation,
 		Form_pg_constraint constrtup = (Form_pg_constraint) GETSTRUCT(tuple);
 
 		/*
-		 * Foreign keys are part of relcache entries, too, so send out an
-		 * inval for the table that the FK applies to.
+		 * Table constraints (CHECK, NOT NULL, FK, PK/UNIQUE/EXCLUSION)
+		 * contribute to TupleConstr and rd_fkeylist in relcache / shared L2,
+		 * so send out a relcache inval for any table constraint.
 		 */
-		if (constrtup->contype == CONSTRAINT_FOREIGN &&
-			OidIsValid(constrtup->conrelid))
+		if (OidIsValid(constrtup->conrelid))
 		{
 			relationId = constrtup->conrelid;
 			databaseId = MyDatabaseId;
 		}
 		else
 			return;
+	}
+	else if (tupleRelId == AttrDefaultRelationId)
+	{
+		Form_pg_attrdef adtup = (Form_pg_attrdef) GETSTRUCT(tuple);
+
+		if (!OidIsValid(adtup->adrelid))
+			return;
+		relationId = adtup->adrelid;
+		databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == StatisticExtRelationId)
+	{
+		Form_pg_statistic_ext stxtup = (Form_pg_statistic_ext) GETSTRUCT(tuple);
+
+		if (!OidIsValid(stxtup->stxrelid))
+			return;
+		relationId = stxtup->stxrelid;
+		databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == InheritsRelationId)
+	{
+		Form_pg_inherits inhtup = (Form_pg_inherits) GETSTRUCT(tuple);
+
+		if (OidIsValid(inhtup->inhparent))
+			RegisterRelcacheInvalidation(info, MyDatabaseId,
+										 inhtup->inhparent);
+		if (!OidIsValid(inhtup->inhrelid))
+			return;
+		relationId = inhtup->inhrelid;
+		databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == PartitionedRelationId)
+	{
+		Form_pg_partitioned_table parttup =
+			(Form_pg_partitioned_table) GETSTRUCT(tuple);
+
+		if (!OidIsValid(parttup->partrelid))
+			return;
+		relationId = parttup->partrelid;
+		databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == TriggerRelationId)
+	{
+		Form_pg_trigger trigtup = (Form_pg_trigger) GETSTRUCT(tuple);
+
+		if (!OidIsValid(trigtup->tgrelid))
+			return;
+		relationId = trigtup->tgrelid;
+		databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == RewriteRelationId)
+	{
+		Form_pg_rewrite rwtup = (Form_pg_rewrite) GETSTRUCT(tuple);
+
+		if (!OidIsValid(rwtup->ev_class))
+			return;
+		relationId = rwtup->ev_class;
+		databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == PolicyRelationId)
+	{
+		Form_pg_policy poltup = (Form_pg_policy) GETSTRUCT(tuple);
+
+		if (!OidIsValid(poltup->polrelid))
+			return;
+		relationId = poltup->polrelid;
+		databaseId = MyDatabaseId;
 	}
 	else
 		return;

@@ -2866,10 +2866,32 @@ CatCacheEncodeSharedKey(CatCache *cache, int nkeys, const Datum *arguments,
 					needed += sizeof(int32) + (Size) vec->dim1 * sizeof(Oid);
 					break;
 				}
-			default:
-				/* INT4OID, OIDOID, REG*OID */
+			case INT4OID:
+			case OIDOID:
+			case REGPROCOID:
+			case REGPROCEDUREOID:
+			case REGOPEROID:
+			case REGOPERATOROID:
+			case REGCLASSOID:
+			case REGTYPEOID:
+			case REGCOLLATIONOID:
+			case REGCONFIGOID:
+			case REGDICTIONARYOID:
+			case REGROLEOID:
+			case REGNAMESPACEOID:
+			case REGDATABASEOID:
 				needed += sizeof(int32);
 				break;
+			case INT8OID:
+				needed += sizeof(int64);
+				break;
+			default:
+				/* Refuse unknown key types rather than aliasing their bits */
+				for (int j = 0; j < k; j++)
+					if (free_detoasted[j])
+						pfree(detoasted[j]);
+				MemoryContextSwitchTo(oldcxt);
+				return false;
 		}
 	}
 	MemoryContextSwitchTo(oldcxt);
@@ -2965,7 +2987,20 @@ CatCacheEncodeSharedKey(CatCache *cache, int nkeys, const Datum *arguments,
 						pfree(detoasted[k]);
 					break;
 				}
-			default:
+			case INT4OID:
+			case OIDOID:
+			case REGPROCOID:
+			case REGPROCEDUREOID:
+			case REGOPEROID:
+			case REGOPERATOROID:
+			case REGCLASSOID:
+			case REGTYPEOID:
+			case REGCOLLATIONOID:
+			case REGCONFIGOID:
+			case REGDICTIONARYOID:
+			case REGROLEOID:
+			case REGNAMESPACEOID:
+			case REGDATABASEOID:
 				{
 					int32		v = DatumGetInt32(arguments[k]);
 
@@ -2973,6 +3008,16 @@ CatCacheEncodeSharedKey(CatCache *cache, int nkeys, const Datum *arguments,
 					p += sizeof(v);
 					break;
 				}
+			case INT8OID:
+				{
+					int64		v = DatumGetInt64(arguments[k]);
+
+					memcpy(p, &v, sizeof(v));
+					p += sizeof(v);
+					break;
+				}
+			default:
+				pg_unreachable();
 		}
 	}
 
