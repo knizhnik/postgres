@@ -87,6 +87,7 @@
 #include "access/parallel.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "access/xlogutils.h"
 #include "catalog/binary_upgrade.h"
 #include "catalog/catalog.h"
 #include "catalog/pg_index.h"
@@ -177,6 +178,7 @@ typedef struct pg_attribute_aligned(PG_CACHE_LINE_SIZE) ShCachePartition
 	ConditionVariable wait_cv;
 	uint32		clock_hand;
 	uint32		free_bytes;
+	dsa_pointer garbage_head;
 	dsa_pointer freelist[SHCACHE_NUM_SIZE_CLASSES];
 	pg_atomic_uint64 bytes;
 	pg_atomic_uint64 entries;
@@ -228,6 +230,9 @@ static ShCacheProcStub shcache_proc_stub = {false, InvalidSubTransactionId, 0, I
 
 /* DSA block allocated by this backend but not yet linked or freed */
 static dsa_pointer shcache_pending_alloc = InvalidDsaPointer;
+
+/* Partition whose wait_cv needs a broadcast once part->lock is released */
+static int	shcache_pending_broadcast_part = -1;
 
 static void SharedCacheShmemRequest(void *arg);
 static void SharedCacheShmemInit(void *arg);
@@ -310,6 +315,7 @@ SharedCacheShmemInit(void *arg)
 		ConditionVariableInit(&ctl->parts[i].wait_cv);
 		ctl->parts[i].clock_hand = 0;
 		ctl->parts[i].free_bytes = 0;
+		ctl->parts[i].garbage_head = InvalidDsaPointer;
 		for (int c = 0; c < SHCACHE_NUM_SIZE_CLASSES; c++)
 			ctl->parts[i].freelist[c] = InvalidDsaPointer;
 		pg_atomic_init_u64(&ctl->parts[i].bytes, 0);
@@ -328,7 +334,8 @@ ShCacheEnsureAttached(void)
 	MemoryContext oldcxt;
 	dsa_area   *dsa;
 
-	if (proc_exit_inprogress || shmem_exit_inprogress)
+	if (proc_exit_inprogress || shmem_exit_inprogress ||
+		InRecovery || AmStartupProcess())
 		return false;
 
 	if (likely(shcache_dsa != NULL))
@@ -577,35 +584,63 @@ ShCacheMaxPartFreeBytes(void)
 }
 
 static inline void
-ShCacheFreeBlockLocked(ShCachePartition *part, dsa_pointer dp, uint32 alloc_sz,
-					   uint32 max_free_bytes)
+ShCacheQueueGarbageLocked(ShCachePartition *part, dsa_pointer dp, void *addr)
+{
+	*(dsa_pointer *) addr = part->garbage_head;
+	part->garbage_head = dp;
+}
+
+/*
+ * Return blocks queued on part->garbage_head to the DSA allocator while
+ * holding part->lock exclusively.  dsa_get_address() and dsa_free() may fail
+ * to attach a DSM segment created by another backend; advancing garbage_head
+ * immediately after reading each node's next pointer keeps remaining blocks
+ * queued without ever retrying dsa_free() on a partially freed block.
+ */
+static void
+ShCacheFlushGarbageLocked(ShCachePartition *part)
+{
+	while (DsaPointerIsValid(part->garbage_head))
+	{
+		dsa_pointer dp = part->garbage_head;
+		dsa_pointer next = *(dsa_pointer *) dsa_get_address(shcache_dsa, dp);
+
+		part->garbage_head = next;
+		dsa_free(shcache_dsa, dp);
+	}
+}
+
+static void
+ShCacheFreeBlockLocked(ShCachePartition *part, dsa_pointer dp, void *addr,
+					   uint32 alloc_sz, uint32 max_free_bytes)
 {
 	int			cls = ShCacheExactSizeClass(alloc_sz);
 
 	if (cls >= 0 && part->free_bytes + alloc_sz <= max_free_bytes)
 	{
-		*(dsa_pointer *) dsa_get_address(shcache_dsa, dp) = part->freelist[cls];
+		*(dsa_pointer *) addr = part->freelist[cls];
 		part->freelist[cls] = dp;
 		part->free_bytes += alloc_sz;
 		return;
 	}
-	dsa_free(shcache_dsa, dp);
+	ShCacheQueueGarbageLocked(part, dp, addr);
 }
 
 static void
 ShCacheDrainFreelistLocked(ShCachePartition *part)
 {
 	/*
-	 * dsa_get_address() can fail to map a segment, so keep the list
-	 * consistent after every node.
+	 * dsa_get_address() and dsa_free() can fail to map a segment, so keep the
+	 * list consistent after every node.
 	 */
 	for (int c = 0; c < SHCACHE_NUM_SIZE_CLASSES; c++)
 	{
 		while (DsaPointerIsValid(part->freelist[c]))
 		{
 			dsa_pointer dp = part->freelist[c];
+			dsa_pointer next = *(dsa_pointer *) dsa_get_address(shcache_dsa, dp);
 
-			part->freelist[c] = *(dsa_pointer *) dsa_get_address(shcache_dsa, dp);
+			part->freelist[c] = next;
 			part->free_bytes -= shcache_size_classes[c];
 			dsa_free(shcache_dsa, dp);
 		}
@@ -616,8 +651,9 @@ ShCacheDrainFreelistLocked(ShCachePartition *part)
 /*
  * Free an entry the caller has just unlinked from its bucket.  The usage
  * counters are updated per entry, so that they stay right if a later step
- * of the caller's scan fails.  Returns false for a dead stub, which was
- * never counted.
+ * of the caller's scan fails.  Because e is already mapped, queueing the
+ * block onto the size-class freelist or garbage_head cannot throw ERROR.
+ * Returns false for a dead stub, which was never counted.
  */
 static bool
 ShCacheFreeEntryLocked(ShCachePartition *part, dsa_pointer dp, ShCacheEntry *e)
@@ -627,8 +663,20 @@ ShCacheFreeEntryLocked(ShCachePartition *part, dsa_pointer dp, ShCacheEntry *e)
 
 	if (valid)
 		ShCachePartSubUsageLocked(part, alloc_size, 1);
-	ShCacheFreeBlockLocked(part, dp, alloc_size, ShCacheMaxPartFreeBytes());
+	ShCacheFreeBlockLocked(part, dp, e, alloc_size, ShCacheMaxPartFreeBytes());
 	return valid;
+}
+
+static void
+ShCacheFlushPendingBroadcast(void)
+{
+	if (shcache_pending_broadcast_part >= 0 && shcache_ctl != NULL)
+	{
+		int			pidx = shcache_pending_broadcast_part;
+
+		shcache_pending_broadcast_part = -1;
+		ConditionVariableBroadcast(&shcache_ctl->parts[pidx].wait_cv);
+	}
 }
 
 /*
@@ -651,6 +699,7 @@ ShCacheReleaseProcStub(void)
 	dsa_pointer stub_dp;
 
 	shcache_loading_depth = 0;
+	ShCacheFlushPendingBroadcast();
 	if (!shcache_proc_stub.active || shcache_dsa == NULL || shcache_ctl == NULL)
 		return;
 
@@ -713,7 +762,7 @@ ShCacheUnwindInvalGap(void)
 		pg_atomic_fetch_add_u64(&shcache_ctl->drain_seq, 1);
 		pg_atomic_fetch_add_u64(&shcache_ctl->global_epoch, 1);
 		pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
-		SharedInvalidBumpTotalSeq();
+		SIForceAllBackendsReset();
 		pg_atomic_fetch_sub_u32(&shcache_ctl->inval_gap_count, depth);
 	}
 }
@@ -773,6 +822,7 @@ ShCacheSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 		 * gap early.
 		 */
 		/* An outer subtransaction's stub stays, as its load is still running */
+		ShCacheFlushPendingBroadcast();
 		if (shcache_proc_stub.active && shcache_proc_stub.subid == mySubid)
 			ShCacheReleaseProcStub();
 		ShCacheFreePendingAlloc();
@@ -790,13 +840,18 @@ ShCacheSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
  * condition variable sleep may also still be queued on part->wait_cv; cancel
  * it so that this backend is removed from the wait list before we abandon the
  * load.
+ *
+ * Note: do NOT unwind inval_gap_count here!  ShutdownPostgres() has not yet
+ * removed our XID from ProcArray; ShCacheXactCallback(XACT_EVENT_ABORT) and
+ * SharedCacheProcExitCleanup() unwind the gap only after ProcArray cleanup.
  */
 static void
 ShCacheReleaseStubOnExit(int code, Datum arg)
 {
 	ConditionVariableCancelSleep();
 	LWLockReleaseAll();
-	ShCacheAbandonLoads();
+	ShCacheReleaseProcStub();
+	ShCacheFreePendingAlloc();
 }
 
 /* Separate from ShCacheReleaseStubOnExit, so that it runs even if that fails */
@@ -1026,6 +1081,7 @@ ShCacheInvalidateBucketKey(ShCacheKind kind, Oid db_id, int16 cache_id, uint32 o
 	if (freed_entries > 0)
 		pg_atomic_fetch_add_u64(&shcache_ctl->invals, freed_entries);
 
+	ShCacheFlushGarbageLocked(part);
 	LWLockRelease(&part->lock);
 }
 
@@ -1083,6 +1139,7 @@ ShCachePurgeDatabaseEntries(Oid db_id)
 				cur_dp = next_dp;
 			}
 		}
+		ShCacheFlushGarbageLocked(part);
 		LWLockRelease(&part->lock);
 	}
 
@@ -1095,8 +1152,7 @@ ShCachePurgeDatabaseFenced(Oid db_id)
 {
 	if (!OidIsValid(db_id) || shcache_dsa == NULL)
 	{
-		pg_atomic_fetch_add_u64(&shcache_ctl->global_epoch, 1);
-		pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
+		SharedCacheInvalidateAll();
 		return;
 	}
 
@@ -1107,11 +1163,20 @@ ShCachePurgeDatabaseFenced(Oid db_id)
 		SharedInvalidBumpTotalSeq();
 		ShCachePurgeDatabaseEntries(db_id);
 	}
-	PG_FINALLY();
+	PG_CATCH();
 	{
+		/*
+		 * If mapping a DSA segment threw ERROR mid-purge, expire all L2
+		 * entries before dropping inval_gap_count so remaining partitions
+		 * cannot serve stale entries for db_id.
+		 */
+		SharedCacheInvalidateAll();
 		SharedCacheExitInvalGap();
+		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	SharedCacheExitInvalGap();
 }
 
 void
@@ -1121,6 +1186,9 @@ SharedCacheInvalidateDatabase(Oid db_id)
 		return;
 
 	if (!OidIsValid(db_id) ||
+		!IsNormalProcessingMode() ||
+		InRecovery ||
+		AmStartupProcess() ||
 		CritSectionCount > 0 ||
 		LWLockHoldingAny() ||
 		!ShCacheEnsureAttached())
@@ -1387,6 +1455,7 @@ ShCacheEnforceLimit(void)
 					ShCacheUnlinkDeadStubsLocked(part, i, b);
 			}
 			ShCacheDrainFreelistLocked(part);
+			ShCacheFlushGarbageLocked(part);
 			LWLockRelease(&part->lock);
 		}
 
@@ -1818,6 +1887,7 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 							memcpy(buf, SHCACHE_ENTRY_DATA_PTR(e), dlen);
 							if (pg_atomic_read_u32(&e->clock_ref) < hit_ref)
 								pg_atomic_write_u32(&e->clock_ref, hit_ref);
+							ShCacheFlushGarbageLocked(part);
 							LWLockRelease(&part->lock);
 							shcache_pending_alloc = InvalidDsaPointer;
 							dsa_free(shcache_dsa, stub_dp);
@@ -1863,6 +1933,7 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 				shcache_loading_depth = 1;
 			}
 
+			ShCacheFlushGarbageLocked(part);
 			LWLockRelease(&part->lock);
 
 			if (race_lost)
@@ -1995,6 +2066,7 @@ SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 			ShCacheDrainFreelistLocked(part);
 			ShCacheEvictPartitionLocked(part_idx, pg_atomic_read_u64(&part->bytes) / 2);
 			ShCacheDrainFreelistLocked(part);
+			ShCacheFlushGarbageLocked(part);
 			LWLockRelease(&part->lock);
 			new_dp = dsa_allocate_extended(shcache_dsa, alloc_sz, DSA_ALLOC_NO_OOM);
 		}
@@ -2044,7 +2116,8 @@ SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 				shcache_proc_stub.active = false;
 				shcache_proc_stub.stub_dp = InvalidDsaPointer;
 				shcache_loading_depth = 0;
-				dsa_free(shcache_dsa, cur_dp);
+				shcache_pending_broadcast_part = (int) part_idx;
+				ShCacheQueueGarbageLocked(part, cur_dp, e);
 				cur_dp = next_dp;
 				continue;
 			}
@@ -2127,6 +2200,7 @@ SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 						ShCacheDrainFreelistLocked(part);
 						ShCacheEvictPartitionLocked(part_idx, pg_atomic_read_u64(&part->bytes) / 2);
 						ShCacheDrainFreelistLocked(part);
+						ShCacheFlushGarbageLocked(part);
 						new_dp = dsa_allocate_extended(shcache_dsa, alloc_sz, DSA_ALLOC_NO_OOM);
 					}
 				}
@@ -2183,16 +2257,16 @@ SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 		}
 
 		Assert(!was_active || !shcache_proc_stub.active);
+		ShCacheFlushGarbageLocked(part);
 		LWLockRelease(&part->lock);
+
+		ShCacheFlushPendingBroadcast();
 
 		if (DsaPointerIsValid(new_dp) && !inserted)
 		{
 			shcache_pending_alloc = InvalidDsaPointer;
 			dsa_free(shcache_dsa, new_dp);
 		}
-
-		if (was_active)
-			ConditionVariableBroadcast(&part->wait_cv);
 
 		/*
 		 * Fallback for very small shared_cache_max_size (< 4 MB, e.g. test
@@ -2225,6 +2299,7 @@ SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 					if (other_idx == part_idx && target < alloc_sz)
 						target = alloc_sz;
 					ShCacheEvictPartitionLocked(other_idx, target);
+					ShCacheFlushGarbageLocked(other_part);
 					LWLockRelease(&other_part->lock);
 				}
 			}

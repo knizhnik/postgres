@@ -8802,7 +8802,8 @@
   proallargtypes => '{int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8}',
   proargmodes => '{o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o}',
   proargnames => '{catcache_bytes,catcache_tuples,catcache_lists,catcache_loads,catcache_evictions,relcache_bytes,relcache_entries,relcache_builds,relcache_evictions,cache_context_bytes,top_context_bytes,shcache_bytes,shcache_dsa_bytes,shcache_entries,shcache_cat_hits,shcache_cat_misses,shcache_rel_hits,shcache_rel_misses,shcache_evictions,shcache_invals}',
-  prosrc => 'pg_cache_stats' },
+  prosrc => 'pg_cache_stats',
+  proacl => '{POSTGRES=X,pg_read_all_stats=X}' },
 
 # non-persistent series generator
 { oid => '1066', descr => 'non-persistent series generator',

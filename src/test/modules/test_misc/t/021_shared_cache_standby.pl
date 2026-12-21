@@ -79,6 +79,9 @@ is(standby_query('SELECT count(*) FROM stp'), '10', 'standby sees partitioned ta
 my $stats = $standby->safe_psql('postgres',
 	'SELECT shcache_entries, shcache_cat_hits + shcache_rel_hits FROM pg_cache_stats()');
 note("standby L2 entries|hits after warm-up: $stats");
+my ($sb_entries, $sb_hits) = split(/\|/, $stats);
+cmp_ok($sb_entries, '>', 0, 'standby populated shared L2 cache entries');
+cmp_ok($sb_hits, '>', 0, 'standby served shared L2 cache hits');
 
 # DDL on the primary must be visible after replay
 on_primary_and_wait('ALTER TABLE st ADD COLUMN w int DEFAULT 7');

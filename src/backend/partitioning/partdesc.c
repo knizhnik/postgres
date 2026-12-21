@@ -150,7 +150,7 @@ static PartitionDesc
 RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 {
 	PartitionKey partkey = RelationGetPartitionKey(rel);
-	PartitionDesc partdesc;
+	PartitionDesc partdesc = NULL;
 	bool		is_omit = false;
 
 	if ((!omit_detached ||
@@ -175,10 +175,13 @@ RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 											  &sh_handle);
 		if (sh_res == SHCACHE_FOUND)
 		{
-			partdesc = PartDescMaterializeImage(rel, partkey,
-												(const char *) sh_data,
-												sh_len,
-												&sh_handle);
+			if (!PartDescIsShareable(rel))
+				SharedCacheRejectHitInstall(&sh_handle);
+			else
+				partdesc = PartDescMaterializeImage(rel, partkey,
+													(const char *) sh_data,
+													sh_len,
+													&sh_handle);
 			pfree(sh_data);
 			if (partdesc != NULL)
 			{
@@ -969,7 +972,7 @@ PartDescMaterializeImage(Relation rel, PartitionKey partkey,
 		}
 	}
 
-	if (cur != end)
+	if (cur != end || !PartDescIsShareable(rel))
 		goto fail;
 
 	MemoryContextSwitchTo(oldcxt);

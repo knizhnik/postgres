@@ -826,13 +826,15 @@ bool
 SharedInvalidNeedsShCacheDrain(void)
 {
 	SISeg	   *segP = shmInvalBuffer;
+	uint32		max;
 	bool		needs_drain;
 
 	if (segP == NULL)
 		return false;
 
-	needs_drain = segP->shcacheResetState ||
-		segP->shcacheNextMsgNum != pg_atomic_read_membarrier_u32(&segP->maxMsgNum);
+	max = pg_atomic_read_membarrier_u32(&segP->maxMsgNum);
+	needs_drain = *((volatile const bool *) &segP->shcacheResetState) ||
+		*((volatile const uint32 *) &segP->shcacheNextMsgNum) != max;
 
 	/* Seeing the cursor caught up implies seeing what L2 did to get there */
 	pg_read_barrier();
@@ -934,4 +936,38 @@ SIResetSharedCacheCursor(void)
 	LWLockAcquire(SInvalReadLock, LW_SHARED);
 	segP->shcacheResetState = true;
 	LWLockRelease(SInvalReadLock);
+}
+
+/*
+ * SIForceAllBackendsReset
+ *		Non-throwing fallback when a commit-to-invalidation gap unwinds on
+ *		ERROR or FATAL after a catalog change may already have become visible
+ *		without sending its sinval messages.  Marks every active receiving
+ *		backend (and the shared L2 cursor) for a full cache/snapshot reset.
+ */
+void
+SIForceAllBackendsReset(void)
+{
+	SISeg	   *segP = shmInvalBuffer;
+
+	if (segP == NULL)
+		return;
+
+	LWLockAcquire(SInvalWriteLock, LW_EXCLUSIVE);
+	LWLockAcquire(SInvalReadLock, LW_EXCLUSIVE);
+
+	for (int i = 0; i < segP->numProcs; i++)
+	{
+		ProcState  *stateP = &segP->procState[segP->pgprocnos[i]];
+
+		if (stateP->sendOnly)
+			continue;
+		stateP->resetState = true;
+		stateP->hasMessages = true;
+	}
+	segP->shcacheResetState = true;
+	pg_atomic_fetch_add_u64(&segP->totalMsgSeq, 1);
+
+	LWLockRelease(SInvalReadLock);
+	LWLockRelease(SInvalWriteLock);
 }

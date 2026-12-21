@@ -265,7 +265,7 @@ ok(wait_paused($crash_pid, 'shcache-load-started', 'SELECT * FROM crash_t;'),
 	'second loader is paused with its stub visible');
 
 my $log_offset = -s $node->logfile;
-kill 'KILL', $crash_pid;
+PostgreSQL::Test::Utils::system_log('pg_ctl', 'kill', 'KILL', $crash_pid);
 $node->wait_for_log(qr/all server processes terminated; reinitializing/,
 	$log_offset);
 $node->poll_query_until('postgres', 'SELECT true')

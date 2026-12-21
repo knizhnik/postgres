@@ -484,32 +484,33 @@ is( $node->safe_psql(
 $node->safe_psql('postgres', 'DROP DATABASE ghost_db2');
 
 # 2. Logical decoding historic snapshot teardown
-if ($node->check_extension('test_decoding') || -f ($ENV{PG_REGRESS} ? '' : ''))
-{
-	my ($slot_rc) = $node->psql('postgres',
-		"SELECT pg_create_logical_replication_slot('hist_slot', 'test_decoding')");
-	if ($slot_rc == 0)
-	{
-		$node->safe_psql(
-			'postgres', q{
+$node->safe_psql('postgres',
+	"SELECT pg_create_logical_replication_slot('hist_slot', 'test_decoding')");
+$node->safe_psql(
+	'postgres', q{
 CREATE TABLE hist_tbl (a int PRIMARY KEY);
 INSERT INTO hist_tbl VALUES (1);
 ALTER TABLE hist_tbl ADD COLUMN b text DEFAULT 'added';
 INSERT INTO hist_tbl VALUES (2, 'two');
 });
-		# Decode across the ALTER TABLE so HistoricSnapshot builds the old
-		# 1-column relcache entry for hist_tbl, then tears down.
-		$node->safe_psql('postgres',
-			"SELECT count(*) FROM pg_logical_slot_get_changes('hist_slot', NULL, NULL)"
-		);
-		is( $node->safe_psql(
-				'postgres', 'SELECT a, b FROM hist_tbl ORDER BY a'),
-			"1|added\n2|two",
-			'logical decoding historic snapshot teardown does not poison L2');
-		$node->safe_psql('postgres',
-			"SELECT pg_drop_replication_slot('hist_slot')");
-	}
-}
+
+# Decode across the ALTER TABLE so HistoricSnapshot builds the old 1-column
+# relcache entry for hist_tbl, then run a normal query in the SAME session
+# right after TeardownHistoricSnapshot() as well as in a fresh session.
+my $decode_sess = $node->background_psql('postgres');
+$decode_sess->query_safe(
+	"SELECT count(*) FROM pg_logical_slot_get_changes('hist_slot', NULL, NULL)"
+);
+is( $decode_sess->query_safe('SELECT a, b FROM hist_tbl ORDER BY a'),
+	"1|added\n2|two",
+	'decoding session refreshes historic-tainted L1 and sees current schema');
+ok($decode_sess->quit, 'decode_sess quit cleanly');
+
+is( $node->safe_psql('postgres', 'SELECT a, b FROM hist_tbl ORDER BY a'),
+	"1|added\n2|two",
+	'logical decoding historic snapshot teardown does not poison L2');
+$node->safe_psql('postgres',
+	"SELECT pg_drop_replication_slot('hist_slot')");
 
 # 3. ALTER OPERATOR FAMILY (AMPROCNUM) with PartitionKey + PartitionDesc
 $node->safe_psql(

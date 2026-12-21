@@ -170,6 +170,8 @@ static void ReleaseCatCacheWithOwner(HeapTuple tuple, ResourceOwner resowner);
 static void ReleaseCatCacheListWithOwner(CatCList *list, ResourceOwner resowner);
 static void CatCacheFreeKeys(TupleDesc tupdesc, int nkeys, const int *attnos,
 							 const Datum *keys);
+static Size CatCacheKeysChunkSpace(TupleDesc tupdesc, int nkeys, const int *attnos,
+								   const Datum *keys);
 static void CatCacheCopyKeys(TupleDesc tupdesc, int nkeys, const int *attnos,
 							 const Datum *srckeys, Datum *dstkeys);
 
@@ -619,8 +621,14 @@ CatCacheRemoveCTup(CatCache *cache, CatCTup *ct)
 	 * point into tuple, allocated together with the CatCTup.
 	 */
 	if (ct->negative)
+	{
+		CatCacheTotalBytes -= CatCacheKeysChunkSpace(cache->cc_tupdesc,
+													 cache->cc_nkeys,
+													 cache->cc_keyno,
+													 ct->keys);
 		CatCacheFreeKeys(cache->cc_tupdesc, cache->cc_nkeys,
 						 cache->cc_keyno, ct->keys);
+	}
 
 	CatCacheTotalBytes -= GetMemoryChunkSpace(ct);
 	pfree(ct);
@@ -664,6 +672,10 @@ CatCacheRemoveCList(CatCache *cache, CatCList *cl)
 	dlist_delete(&cl->cache_elem);
 
 	/* free associated column data */
+	CatCacheTotalBytes -= CatCacheKeysChunkSpace(cache->cc_tupdesc,
+												 cl->nkeys,
+												 cache->cc_keyno,
+												 cl->keys);
 	CatCacheFreeKeys(cache->cc_tupdesc, cl->nkeys,
 					 cache->cc_keyno, cl->keys);
 
@@ -1759,7 +1771,7 @@ SearchCatCacheMiss(CatCache *cache,
 
 				Size		hdr_sz = MAXALIGN(sizeof(ShCacheCatTupHdr));
 				Size		blob_len = hdr_sz + ct->tuple.t_len;
-				char		stack_blob[512];
+				pg_attribute_aligned(MAXIMUM_ALIGNOF) char stack_blob[512];
 				char	   *blob = (blob_len <= sizeof(stack_blob)) ?
 					stack_blob : (char *) MemoryContextAllocExtended(CurTransactionContext,
 																	 blob_len,
@@ -1945,7 +1957,7 @@ SearchCatCacheList(CatCache *cache,
 	Index		lHashIndex;
 	dlist_iter	iter;
 	dlist_head *lbucket;
-	CatCList   *cl;
+	CatCList   *volatile cl;
 	CatCTup    *ct;
 	List	   *volatile ctlist;
 	ListCell   *ctlist_item;
@@ -2122,6 +2134,7 @@ SearchCatCacheList(CatCache *cache,
 	 * the PG_TRY block.
 	 */
 	ctlist = NIL;
+	cl = NULL;
 
 	/*
 	 * Cache invalidation can happen while we're building the list.
@@ -2273,7 +2286,7 @@ SearchCatCacheList(CatCache *cache,
 		oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
 		nmembers = list_length(ctlist);
 		cl = (CatCList *)
-			palloc(offsetof(CatCList, members) + nmembers * sizeof(CatCTup *));
+			palloc0(offsetof(CatCList, members) + nmembers * sizeof(CatCTup *));
 
 		/* Extract key values */
 		CatCacheCopyKeys(cache->cc_tupdesc, nkeys, cache->cc_keyno,
@@ -2292,6 +2305,13 @@ SearchCatCacheList(CatCache *cache,
 	{
 		Assert(catcache_in_progress_stack == &in_progress_ent);
 		catcache_in_progress_stack = save_in_progress;
+
+		if (cl != NULL)
+		{
+			CatCacheFreeKeys(cache->cc_tupdesc, nkeys,
+							 cache->cc_keyno, cl->keys);
+			pfree(cl);
+		}
 
 		foreach(ctlist_item, ctlist)
 		{
@@ -2326,7 +2346,9 @@ SearchCatCacheList(CatCache *cache,
 	cl->hash_value = lHashValue;
 	cl->n_members = nmembers;
 	cl->clock_ref = false;
-	CatCacheTotalBytes += GetMemoryChunkSpace(cl);
+	CatCacheTotalBytes += GetMemoryChunkSpace(cl) +
+		CatCacheKeysChunkSpace(cache->cc_tupdesc, nkeys,
+							   cache->cc_keyno, cl->keys);
 
 	i = 0;
 	foreach(ctlist_item, ctlist)
@@ -2354,6 +2376,9 @@ SearchCatCacheList(CatCache *cache,
 	/* Finally, bump the list's refcount and return it */
 	cl->refcount++;
 	ResourceOwnerRememberCatCacheListRef(CurrentResourceOwner, cl);
+	if (unlikely(catalog_cache_max_size > 0) &&
+		CatCacheTotalBytes > (uint64) catalog_cache_max_size * 1024)
+		CatCacheEvictSome();
 
 	/* Publish only once the list is pinned and owned by the resowner */
 	if (use_shcache)
@@ -2578,14 +2603,26 @@ CatalogCacheCreateEntry(CatCache *cache, HeapTuple ntp, Datum *arguments,
 	{
 		/* Set up keys for a negative cache entry */
 		oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
-		ct = palloc_object(CatCTup);
+		ct = palloc0_object(CatCTup);
 
 		/*
 		 * Store keys - they'll point into separately allocated memory if not
 		 * by-value.
 		 */
-		CatCacheCopyKeys(cache->cc_tupdesc, cache->cc_nkeys, cache->cc_keyno,
-						 arguments, ct->keys);
+		PG_TRY();
+		{
+			CatCacheCopyKeys(cache->cc_tupdesc, cache->cc_nkeys,
+							 cache->cc_keyno, arguments, ct->keys);
+		}
+		PG_CATCH();
+		{
+			MemoryContextSwitchTo(oldcxt);
+			CatCacheFreeKeys(cache->cc_tupdesc, cache->cc_nkeys,
+							 cache->cc_keyno, ct->keys);
+			pfree(ct);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
 		MemoryContextSwitchTo(oldcxt);
 	}
 
@@ -2602,6 +2639,11 @@ CatalogCacheCreateEntry(CatCache *cache, HeapTuple ntp, Datum *arguments,
 	ct->clock_ref = false;
 	ct->hash_value = hashValue;
 	CatCacheTotalBytes += GetMemoryChunkSpace(ct);
+	if (ct->negative)
+		CatCacheTotalBytes += CatCacheKeysChunkSpace(cache->cc_tupdesc,
+													 cache->cc_nkeys,
+													 cache->cc_keyno,
+													 ct->keys);
 	CatCacheLoads++;
 
 	dlist_push_head(&cache->cc_bucket[hashIndex], &ct->cache_elem);
@@ -3397,7 +3439,6 @@ CatCacheMaterializeSharedList(CatCache *cache, int nkeys, Datum *arguments,
 	int volatile n_built = 0;
 	int			n_new = 0;
 	CatCList   *volatile cl = NULL;
-	bool volatile cl_keys_copied = false;
 	bool		confirmed = false;
 	CatCTup    *ct;
 	MemoryContext oldcxt;
@@ -3472,7 +3513,6 @@ CatCacheMaterializeSharedList(CatCache *cache, int nkeys, Datum *arguments,
 			palloc0(offsetof(CatCList, members) + nmembers * sizeof(CatCTup *));
 		CatCacheCopyKeys(cache->cc_tupdesc, nkeys, cache->cc_keyno,
 						 arguments, cl->keys);
-		cl_keys_copied = true;
 		MemoryContextSwitchTo(oldcxt);
 
 		while (cache->cc_ntup + n_new > cache->cc_nbuckets * 2)
@@ -3496,9 +3536,8 @@ CatCacheMaterializeSharedList(CatCache *cache, int nkeys, Datum *arguments,
 	{
 		if (cl != NULL)
 		{
-			if (cl_keys_copied)
-				CatCacheFreeKeys(cache->cc_tupdesc, nkeys,
-								 cache->cc_keyno, cl->keys);
+			CatCacheFreeKeys(cache->cc_tupdesc, nkeys,
+							 cache->cc_keyno, cl->keys);
 			pfree(cl);
 		}
 		for (int m = 0; m < n_built; m++)
@@ -3564,7 +3603,9 @@ CatCacheMaterializeSharedList(CatCache *cache, int nkeys, Datum *arguments,
 	cl->hash_value = lHashValue;
 	cl->n_members = nmembers;
 	cl->clock_ref = true;
-	CatCacheTotalBytes += GetMemoryChunkSpace(cl);
+	CatCacheTotalBytes += GetMemoryChunkSpace(cl) +
+		CatCacheKeysChunkSpace(cache->cc_tupdesc, nkeys,
+							   cache->cc_keyno, cl->keys);
 
 	for (int m = 0; m < nmembers; m++)
 	{
@@ -3593,7 +3634,32 @@ CatCacheMaterializeSharedList(CatCache *cache, int nkeys, Datum *arguments,
 
 	cl->refcount++;
 	ResourceOwnerRememberCatCacheListRef(CurrentResourceOwner, cl);
+	if (unlikely(catalog_cache_max_size > 0) &&
+		CatCacheTotalBytes > (uint64) catalog_cache_max_size * 1024)
+		CatCacheEvictSome();
 	return cl;
+}
+
+/*
+ * Return total chunk space occupied by separately allocated pass-by-reference
+ * key copies in keys[].
+ */
+static Size
+CatCacheKeysChunkSpace(TupleDesc tupdesc, int nkeys, const int *attnos,
+					   const Datum *keys)
+{
+	Size		total = 0;
+
+	for (int i = 0; i < nkeys; i++)
+	{
+		int			attnum = attnos[i];
+
+		Assert(attnum > 0);
+		if (!TupleDescCompactAttr(tupdesc, attnum - 1)->attbyval &&
+			DatumGetPointer(keys[i]) != NULL)
+			total += GetMemoryChunkSpace(DatumGetPointer(keys[i]));
+	}
+	return total;
 }
 
 /*
@@ -3611,7 +3677,8 @@ CatCacheFreeKeys(TupleDesc tupdesc, int nkeys, const int *attnos, const Datum *k
 		/* system attribute are not supported in caches */
 		Assert(attnum > 0);
 
-		if (!TupleDescCompactAttr(tupdesc, attnum - 1)->attbyval)
+		if (!TupleDescCompactAttr(tupdesc, attnum - 1)->attbyval &&
+			DatumGetPointer(keys[i]) != NULL)
 			pfree(DatumGetPointer(keys[i]));
 	}
 }

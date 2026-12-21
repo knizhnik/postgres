@@ -339,9 +339,20 @@ SELECT gap_kill_fn();
 });
 wait_paused($hit_pt);
 
+# Another concurrent session holds a pre-commit CatalogSnapshot (with
+# gap_kill_fn NOT yet in its local L1) across the failed COMMIT PREPARED.
+# SIForceAllBackendsReset() during ShCacheUnwindInvalGap() must invalidate
+# its CatalogSnapshot so it cannot read and publish 11 into L2 after the gap.
+my $pre_snap_reader = $node->background_psql('postgres');
+$pre_snap_reader->query_safe(q{
+BEGIN;
+SELECT 'pg_catalog.int4'::regtype;
+});
+
 # Raise an error at twophase-commit-before-invalidation after ProcArrayRemove
 # made the replacement (77) visible, so SendSharedInvalidMessages is skipped and
-# ShCacheUnwindInvalGap must bump global_epoch and clear MyProc's gap depth.
+# ShCacheUnwindInvalGap must bump global_epoch, force backend resets, and clear
+# MyProc's gap depth.
 my ($err_rc) = $node->psql(
 	'postgres', qq{
 SELECT injection_points_set_local();
@@ -349,6 +360,14 @@ SELECT injection_points_attach('$point_2pc', 'error');
 COMMIT PREPARED 'gxid_gap_die';
 });
 isnt($err_rc, 0, 'COMMIT PREPARED failed inside twophase-commit-before-invalidation');
+
+# Query from pre_snap_reader FIRST (while L2 is expired) so if its pre-commit
+# CatalogSnapshot had survived, it would see 11 and publish 11 into L2.
+is($pre_snap_reader->query_safe('SELECT gap_kill_fn()'), '77',
+	'open-transaction reader refreshed pre-commit CatalogSnapshot after gap error'
+);
+$pre_snap_reader->query_safe('COMMIT');
+ok($pre_snap_reader->quit, 'pre_snap_reader quit cleanly');
 
 # Wake stale_reader: it must discard the copied L2 hit (11), refresh its
 # CatalogSnapshot, and observe 77 even though no sinval was ever sent.
@@ -383,10 +402,12 @@ is($node->safe_psql('postgres', 'SELECT gap_install_fn()'), '11',
 	'pre-commit gap_install_fn cached in L2 while 2PC is prepared');
 
 my $ctrl = $node->background_psql('postgres');
-# Warm L1 in $ctrl for pg_cache_stats and injection_points helpers so helper
-# calls themselves do not probe L2 during the shcache_cat_hits check.
-$ctrl->query_safe('SELECT shcache_cat_hits, shcache_rel_hits FROM pg_cache_stats()');
-$ctrl->query_safe("SELECT 'injection_points_detach'::regproc, 'injection_points_wakeup'::regproc");
+# Keep $ctrl inside a transaction with pending local invalidations so $ctrl
+# never probes or populates L2 while measuring shcache_cat_hits.
+$ctrl->query_safe(q{
+BEGIN;
+CREATE TEMP TABLE ctrl_no_l2 (x int);
+});
 
 my $cat_install_reader = $node->background_psql('postgres');
 $cat_install_reader->query_safe("SELECT 'pg_catalog.int4'::regtype");
@@ -424,6 +445,7 @@ is($cat_install_reader->query_safe('SELECT gap_install_fn()'), '99',
 	'subsequent lookup in same session sees 99 (materialized hit was not linked into L1)'
 );
 ok($cat_install_reader->quit, 'cat_install_reader quit cleanly');
+$ctrl->query_safe('ROLLBACK');
 ok($ctrl->quit, 'ctrl helper session quit cleanly');
 
 # Same pre-install race for RelCacheMaterializeImage (on a table with an FK so
@@ -484,7 +506,7 @@ COMMIT;
 wait_paused($point);
 
 my $log_offset = -s $node->logfile;
-kill 'KILL', $sigkill_pid;
+PostgreSQL::Test::Utils::system_log('pg_ctl', 'kill', 'KILL', $sigkill_pid);
 $node->wait_for_log(qr/all server processes terminated; reinitializing/,
 	$log_offset);
 $node->poll_query_until('postgres', 'SELECT true')

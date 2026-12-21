@@ -8073,6 +8073,41 @@ RelCacheSerializeImage(Relation relation, Size *len_out)
 	return buf;
 }
 
+static void
+RelCacheAbortMaterialize(Relation relation, ForeignKeyCacheInfo *pending_fk)
+{
+	if (pending_fk != NULL)
+		pfree(pending_fk);
+
+	if (relation == NULL)
+		return;
+
+	if (relation->rd_att != NULL && relation->rd_att->constr != NULL)
+	{
+		TupleConstr *constr = relation->rd_att->constr;
+
+		if (constr->num_defval == 0 && constr->defval != NULL)
+		{
+			pfree(constr->defval);
+			constr->defval = NULL;
+		}
+		if (constr->num_check == 0 && constr->check != NULL)
+		{
+			pfree(constr->check);
+			constr->check = NULL;
+		}
+	}
+
+	if (relation->rd_att == NULL)
+	{
+		if (relation->rd_rel != NULL)
+			pfree(relation->rd_rel);
+		pfree(relation);
+	}
+	else
+		RelationDestroyRelation(relation, false);
+}
+
 static Relation
 RelCacheMaterializeImage(Oid relationId, const char *data, Size len,
 						 const ShCacheLoadHandle *sh_handle)
@@ -8082,6 +8117,7 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len,
 	const char *end = data + len;
 	MemoryContext oldcxt;
 	Relation volatile relation = NULL;
+	ForeignKeyCacheInfo *volatile pending_fk = NULL;
 	bool		ok = false;
 
 	if (!rcimg_read_bytes(&cur, end, &hdr, sizeof(hdr)))
@@ -8368,7 +8404,9 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len,
 					pfree(fk);
 					goto fail;
 				}
+				pending_fk = fk;
 				relation->rd_fkeylist = lappend(relation->rd_fkeylist, fk);
+				pending_fk = NULL;
 			}
 			relation->rd_fkeyvalid = true;
 		}
@@ -8384,17 +8422,7 @@ fail:
 	PG_CATCH();
 	{
 		MemoryContextSwitchTo(oldcxt);
-		if (relation != NULL)
-		{
-			if (relation->rd_att == NULL)
-			{
-				if (relation->rd_rel != NULL)
-					pfree(relation->rd_rel);
-				pfree(relation);
-			}
-			else
-				RelationDestroyRelation(relation, false);
-		}
+		RelCacheAbortMaterialize(relation, pending_fk);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -8404,14 +8432,7 @@ fail:
 	if (!ok)
 	{
 		SharedCacheRejectHitInstall(sh_handle);
-		if (relation->rd_att == NULL)
-		{
-			if (relation->rd_rel != NULL)
-				pfree(relation->rd_rel);
-			pfree(relation);
-		}
-		else
-			RelationDestroyRelation(relation, false);
+		RelCacheAbortMaterialize(relation, NULL);
 		return NULL;
 	}
 
@@ -8421,6 +8442,8 @@ fail:
 	PG_TRY();
 	{
 		ok = SharedCacheConfirmHitInstall(sh_handle);
+		if (ok)
+			RelationCacheInsert(relation, true);
 	}
 	PG_CATCH();
 	{
@@ -8435,7 +8458,6 @@ fail:
 		return NULL;
 	}
 
-	RelationCacheInsert(relation, true);
 	relation->rd_isvalid = true;
 	return relation;
 }

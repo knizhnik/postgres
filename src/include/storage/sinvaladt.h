@@ -40,6 +40,7 @@ extern bool SharedInvalidNeedsShCacheDrain(void);
 extern int	SIGetSharedCacheEntries(SharedInvalidationMessage *data, int datasize);
 extern void SIAdvanceSharedCacheEntries(int n);
 extern void SIResetSharedCacheCursor(void);
+extern void SIForceAllBackendsReset(void);
 
 extern LocalTransactionId GetNextLocalTransactionId(void);
 

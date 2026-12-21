@@ -3,7 +3,7 @@
 -- relation_cache_max_size).  The shared L2 cache (shared_cache_max_size) is
 -- cluster-wide, so it is tested in src/test/modules/test_misc instead.
 --
--- Verify pg_cache_stats() returns non-negative counters
+-- Verify pg_cache_stats() returns non-negative counters and enforces ACL
 SELECT catcache_bytes >= 0 AS ok_cbytes,
        relcache_bytes >= 0 AS ok_rbytes,
        shcache_bytes >= 0 AS ok_sbytes
@@ -13,6 +13,42 @@ FROM pg_cache_stats();
  t         | t         | t
 (1 row)
 
+CREATE ROLE regress_cachelim_unpriv;
+SET SESSION AUTHORIZATION regress_cachelim_unpriv;
+SELECT count(*) FROM pg_cache_stats();
+ERROR:  permission denied for function pg_cache_stats
+RESET SESSION AUTHORIZATION;
+GRANT pg_read_all_stats TO regress_cachelim_unpriv;
+SET SESSION AUTHORIZATION regress_cachelim_unpriv;
+SELECT count(*) FROM pg_cache_stats();
+ count 
+-------
+     1
+(1 row)
+
+RESET SESSION AUTHORIZATION;
+-- Pass-by-reference keys of negative CatCTup entries must be counted toward
+-- catalog_cache_max_size so oversized negative lookups trigger eviction.
+SET catalog_cache_max_size = '64kB';
+SELECT count(has_parameter_privilege('regress_cachelim_unpriv',
+                                     'cachelim_neg_' || g || repeat('x', 8192),
+                                     'SET'))
+FROM generate_series(1, 200) g;
+ count 
+-------
+   200
+(1 row)
+
+SELECT catcache_bytes <= 262144 AS bounded_neg_bytes,
+       catcache_evictions > 0 AS evicted_neg_keys
+FROM pg_cache_stats();
+ bounded_neg_bytes | evicted_neg_keys 
+-------------------+------------------
+ t                 | t
+(1 row)
+
+RESET catalog_cache_max_size;
+DROP ROLE regress_cachelim_unpriv;
 -- Tight limits, so that the entries below are evicted and rebuilt
 SET catalog_cache_max_size = '128kB';
 SET relation_cache_max_size = '128kB';
