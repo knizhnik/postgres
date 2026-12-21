@@ -297,12 +297,31 @@ ok($clog_reader->quit, 'clog_reader quit cleanly');
 # 4. Committer errors inside twophase-commit-before-invalidation while a reader
 #    has already memcpy'd an L2 hit (no per-object sinval is ever sent),
 #    followed by SIGKILL inside commit-before-invalidation.
+# Prepare all three 2PC transactions up front so each occupies its own dummy
+# PGPROC slot (aborting COMMIT PREPARED after gxact->valid = false leaves its
+# dummy PGPROC's PROCLOCKs until the crash-recovery subtest below).
 $node->safe_psql(
 	'postgres', q{
 CREATE FUNCTION gap_kill_fn() RETURNS int LANGUAGE sql AS 'SELECT 11';
+CREATE FUNCTION gap_install_fn() RETURNS int LANGUAGE sql AS 'SELECT 11';
+CREATE TABLE gap_install_parent (id int PRIMARY KEY);
+INSERT INTO gap_install_parent VALUES (1);
+CREATE TABLE gap_install_child (
+    id int REFERENCES gap_install_parent(id)
+) WITH (fillfactor = 90);
+INSERT INTO gap_install_child VALUES (1);
+
 BEGIN;
 CREATE OR REPLACE FUNCTION gap_kill_fn() RETURNS int LANGUAGE sql AS 'SELECT 77';
 PREPARE TRANSACTION 'gxid_gap_die';
+
+BEGIN;
+CREATE OR REPLACE FUNCTION gap_install_fn() RETURNS int LANGUAGE sql AS 'SELECT 99';
+PREPARE TRANSACTION 'gxid_gap_install_cat';
+
+BEGIN;
+ALTER TABLE gap_install_child SET (fillfactor = 70);
+PREPARE TRANSACTION 'gxid_gap_install_rel';
 });
 # Warm L2 with the pre-2PC-commit version (11) while gxid_gap_die is prepared.
 is($node->safe_psql('postgres', 'SELECT gap_kill_fn()'), '11',
@@ -353,6 +372,97 @@ my $hits_af = $node->safe_psql('postgres',
 	'SELECT shcache_cat_hits FROM pg_cache_stats()');
 cmp_ok($hits_af, '>', $hits_b4,
 	'L2 remains active (inval_gap_count == 0) after committer failed inside gap');
+
+# Repeat with a reader that has ALREADY passed SharedCacheLookupOrBeginLoad's
+# post-memcpy recheck and materialized the local entry, paused at
+# shcache-before-hit-install right before linking into L1 (both catcache and
+# relcache with foreign keys).
+my $install_pt = 'shcache-before-hit-install';
+
+is($node->safe_psql('postgres', 'SELECT gap_install_fn()'), '11',
+	'pre-commit gap_install_fn cached in L2 while 2PC is prepared');
+
+my $ctrl = $node->background_psql('postgres');
+# Warm L1 in $ctrl for pg_cache_stats and injection_points helpers so helper
+# calls themselves do not probe L2 during the shcache_cat_hits check.
+$ctrl->query_safe('SELECT shcache_cat_hits, shcache_rel_hits FROM pg_cache_stats()');
+$ctrl->query_safe("SELECT 'injection_points_detach'::regproc, 'injection_points_wakeup'::regproc");
+
+my $cat_install_reader = $node->background_psql('postgres');
+$cat_install_reader->query_safe("SELECT 'pg_catalog.int4'::regtype");
+$cat_install_reader->query_until(
+	qr/cat_install_ready/, qq{\\echo cat_install_ready
+SELECT injection_points_set_local();
+SELECT injection_points_attach('$install_pt', 'wait');
+SELECT gap_install_fn();
+});
+wait_paused($install_pt);
+
+my ($err_cat_rc) = $node->psql(
+	'postgres', qq{
+SELECT injection_points_set_local();
+SELECT injection_points_attach('$point_2pc', 'error');
+COMMIT PREPARED 'gxid_gap_install_cat';
+});
+isnt($err_cat_rc, 0,
+	'COMMIT PREPARED failed inside gap while reader paused at shcache-before-hit-install');
+
+my $cat_hits_pre_install = $ctrl->query_safe(
+	'SELECT shcache_cat_hits FROM pg_cache_stats()');
+$ctrl->query_safe(qq{
+SELECT injection_points_detach('$install_pt');
+SELECT injection_points_wakeup('$install_pt');
+});
+like($cat_install_reader->query_safe('SELECT 1'), qr/99/,
+	'reader paused before L1 install discarded materialized catcache hit and saw 99'
+);
+my $cat_hits_post_install = $ctrl->query_safe(
+	'SELECT shcache_cat_hits FROM pg_cache_stats()');
+is($cat_hits_post_install, $cat_hits_pre_install,
+	'discarded pre-install catcache hit did not increment shcache_cat_hits');
+is($cat_install_reader->query_safe('SELECT gap_install_fn()'), '99',
+	'subsequent lookup in same session sees 99 (materialized hit was not linked into L1)'
+);
+ok($cat_install_reader->quit, 'cat_install_reader quit cleanly');
+ok($ctrl->quit, 'ctrl helper session quit cleanly');
+
+# Same pre-install race for RelCacheMaterializeImage (on a table with an FK so
+# RelationGetFKeyList and rd_fkeylist teardown are exercised too).
+# ShareUpdateExclusiveLock held by gxid_gap_install_rel allows AccessShareLock
+# readers to warm L2 with the pre-commit (fillfactor = 90) Relation image.
+is($node->safe_psql('postgres', 'SELECT id FROM gap_install_child'), '1',
+	'pre-commit Relation image with FK cached in L2 while 2PC is prepared');
+
+my $rel_install_reader = $node->background_psql('postgres');
+$rel_install_reader->query_safe("SELECT 'public.gap_install_child'::regclass");
+$rel_install_reader->query_until(
+	qr/rel_install_ready/, qq{\\echo rel_install_ready
+SELECT injection_points_set_local();
+SELECT injection_points_attach('$install_pt', 'wait');
+SELECT id FROM gap_install_child;
+});
+wait_paused($install_pt);
+
+my ($err_rel_rc) = $node->psql(
+	'postgres', qq{
+SELECT injection_points_set_local();
+SELECT injection_points_attach('$point_2pc', 'error');
+COMMIT PREPARED 'gxid_gap_install_rel';
+});
+isnt($err_rel_rc, 0,
+	'COMMIT PREPARED failed inside gap while relcache reader paused before L1 install');
+
+my $rel_hits_pre_install = $node->safe_psql('postgres',
+	'SELECT shcache_rel_hits FROM pg_cache_stats()');
+detach_and_wake($install_pt);
+like($rel_install_reader->query_safe('SELECT 1'), qr/1/,
+	'relcache reader paused before L1 install destroyed stale Relation and completed query'
+);
+my $rel_hits_post_install = $node->safe_psql('postgres',
+	'SELECT shcache_rel_hits FROM pg_cache_stats()');
+is($rel_hits_post_install, $rel_hits_pre_install,
+	'discarded pre-install relcache hit did not increment shcache_rel_hits');
+ok($rel_install_reader->quit, 'rel_install_reader quit cleanly');
 
 # Now SIGKILL (kill -9) a committer paused inside commit-before-invalidation and
 # verify crash recovery reinitializes L2 cleanly with inval_gap_count == 0.

@@ -150,10 +150,6 @@ static void CatalogCacheInitializeCache(CatCache *cache);
 static CatCTup *CatalogCacheCreateEntry(CatCache *cache, HeapTuple ntp,
 										Datum *arguments,
 										uint32 hashValue, Index hashIndex);
-static CatCTup *CatalogCacheCreateEntryInternal(CatCache *cache, HeapTuple ntp,
-												Datum *arguments,
-												uint32 hashValue, Index hashIndex,
-												bool from_shared);
 static bool CatCacheEncodeSharedKey(CatCache *cache, int nkeys,
 									const Datum *arguments,
 									char *stackbuf, Size stackbuf_len,
@@ -161,11 +157,13 @@ static bool CatCacheEncodeSharedKey(CatCache *cache, int nkeys,
 static bool CatCacheTupleIsShareable(CatCache *cache, HeapTuple tup);
 static CatCTup *CatCacheMaterializeSharedTuple(CatCache *cache,
 											   const void *data, Size len,
-											   uint32 hashValue);
+											   uint32 hashValue,
+											   const ShCacheLoadHandle *sh_handle);
 static CatCList *CatCacheMaterializeSharedList(CatCache *cache, int nkeys,
 											   Datum *arguments,
 											   uint32 lHashValue,
-											   const void *data, Size len);
+											   const void *data, Size len,
+											   const ShCacheLoadHandle *sh_handle);
 static void *CatCacheSerializeList(CatCList *cl, Size *len_out);
 
 static void ReleaseCatCacheWithOwner(HeapTuple tuple, ResourceOwner resowner);
@@ -1642,14 +1640,22 @@ SearchCatCacheMiss(CatCache *cache,
 		if (l2res == SHCACHE_FOUND)
 		{
 			ResourceOwnerEnlarge(CurrentResourceOwner);
-			ct = CatCacheMaterializeSharedTuple(cache, sh_data, sh_len, hashValue);
+			ct = CatCacheMaterializeSharedTuple(cache, sh_data, sh_len,
+												hashValue, &sh_handle);
 			pfree(sh_data);
-			ct->refcount++;
-			ResourceOwnerRememberCatCacheRef(CurrentResourceOwner, &ct->tuple);
-			return &ct->tuple;
+			if (ct != NULL)
+			{
+				ct->refcount++;
+				ResourceOwnerRememberCatCacheRef(CurrentResourceOwner, &ct->tuple);
+				return &ct->tuple;
+			}
+			memset(&sh_handle, 0, sizeof(sh_handle));
+			use_shcache = false;
 		}
-
-		use_shcache = (l2res == SHCACHE_MISS_LOAD);
+		else
+		{
+			use_shcache = (l2res == SHCACHE_MISS_LOAD);
+		}
 	}
 	else
 	{
@@ -2086,12 +2092,18 @@ SearchCatCacheList(CatCache *cache,
 		if (l2res == SHCACHE_FOUND)
 		{
 			cl = CatCacheMaterializeSharedList(cache, nkeys, arguments,
-											   lHashValue, sh_data, sh_len);
+											   lHashValue, sh_data, sh_len,
+											   &sh_handle);
 			pfree(sh_data);
-			return cl;
+			if (cl != NULL)
+				return cl;
+			memset(&sh_handle, 0, sizeof(sh_handle));
+			use_shcache = false;
 		}
-
-		use_shcache = (l2res == SHCACHE_MISS_LOAD);
+		else
+		{
+			use_shcache = (l2res == SHCACHE_MISS_LOAD);
+		}
 	}
 	else
 	{
@@ -2441,14 +2453,6 @@ static CatCTup *
 CatalogCacheCreateEntry(CatCache *cache, HeapTuple ntp, Datum *arguments,
 						uint32 hashValue, Index hashIndex)
 {
-	return CatalogCacheCreateEntryInternal(cache, ntp, arguments,
-										   hashValue, hashIndex, false);
-}
-
-static CatCTup *
-CatalogCacheCreateEntryInternal(CatCache *cache, HeapTuple ntp, Datum *arguments,
-								uint32 hashValue, Index hashIndex, bool from_shared)
-{
 	CatCTup    *ct;
 	MemoryContext oldcxt;
 
@@ -2474,12 +2478,10 @@ CatalogCacheCreateEntryInternal(CatCache *cache, HeapTuple ntp, Datum *arguments
 		 * fail for testing purposes.  To ensure we have test coverage for the
 		 * retry paths in our callers, make debug builds randomly fail about
 		 * 0.1% of the times through this code path, even when there's no
-		 * toasted fields.  Skip this synthetic failure when materializing an
-		 * already-flattened tuple out of the shared L2 cache.
+		 * toasted fields.
 		 */
 #ifdef USE_ASSERT_CHECKING
-		if (!from_shared &&
-			pg_prng_uint32(&pg_global_prng_state) <= (PG_UINT32_MAX / 1000))
+		if (pg_prng_uint32(&pg_global_prng_state) <= (PG_UINT32_MAX / 1000))
 			return NULL;
 #endif
 
@@ -2541,8 +2543,7 @@ CatalogCacheCreateEntryInternal(CatCache *cache, HeapTuple ntp, Datum *arguments
 		memcpy((char *) ct->tuple.t_data,
 			   (const char *) dtp->t_data,
 			   dtp->t_len);
-		if (!from_shared &&
-			ct->tuple.t_len >= SizeofHeapTupleHeader &&
+		if (ct->tuple.t_len >= SizeofHeapTupleHeader &&
 			!HeapTupleHeaderXminCommitted(ct->tuple.t_data) &&
 			!HeapTupleHeaderXminFrozen(ct->tuple.t_data) &&
 			!HistoricSnapshotActive() &&
@@ -3198,9 +3199,77 @@ CatCacheTupleIsShareable(CatCache *cache, HeapTuple tup)
 	return true;
 }
 
+/*
+ * Allocate and initialize a CatCTup in CacheMemoryContext from a flattened
+ * shared-cache tuple without linking it into cc_bucket yet, so the caller can
+ * re-verify the L2 lookup stamp and epochs immediately before making it
+ * reachable in L1.
+ */
+static CatCTup *
+CatCacheAllocSharedTuple(CatCache *cache, HeapTuple ntp, uint32 hashValue)
+{
+	CatCTup    *ct;
+
+	Assert(ntp != NULL);
+	Assert(!HeapTupleHasExternal(ntp));
+
+	if (unlikely(catalog_cache_max_size > 0) &&
+		CatCacheTotalBytes > (uint64) catalog_cache_max_size * 1024)
+		CatCacheEvictSome();
+
+	ct = (CatCTup *)
+		MemoryContextAlloc(CacheMemoryContext,
+						   MAXALIGN(sizeof(CatCTup)) + ntp->t_len);
+	ct->tuple.t_len = ntp->t_len;
+	ct->tuple.t_self = ntp->t_self;
+	ct->tuple.t_tableOid = ntp->t_tableOid;
+	ct->tuple.t_data = (HeapTupleHeader)
+		(((char *) ct) + MAXALIGN(sizeof(CatCTup)));
+	memcpy((char *) ct->tuple.t_data,
+		   (const char *) ntp->t_data,
+		   ntp->t_len);
+
+	for (int i = 0; i < cache->cc_nkeys; i++)
+	{
+		bool		isnull;
+
+		ct->keys[i] = heap_getattr(&ct->tuple,
+								   cache->cc_keyno[i],
+								   cache->cc_tupdesc,
+								   &isnull);
+		Assert(!isnull);
+	}
+
+	ct->ct_magic = CT_MAGIC;
+	ct->my_cache = cache;
+	ct->c_list = NULL;
+	ct->refcount = 0;
+	ct->dead = false;
+	ct->negative = false;
+	ct->clock_ref = true;
+	ct->hash_value = hashValue;
+
+	return ct;
+}
+
+static void
+CatCacheLinkSharedTuple(CatCache *cache, CatCTup *ct)
+{
+	Index		hashIndex = HASH_INDEX(ct->hash_value, cache->cc_nbuckets);
+
+	CatCacheTotalBytes += GetMemoryChunkSpace(ct);
+	CatCacheLoads++;
+
+	dlist_push_head(&cache->cc_bucket[hashIndex], &ct->cache_elem);
+
+	cache->cc_ntup++;
+	CacheHdr->ch_ntup++;
+}
+
 static CatCTup *
 CatCacheMaterializeSharedTuple(CatCache *cache, const void *data, Size len,
-							   uint32 hashValue)
+							   uint32 hashValue,
+							   const ShCacheLoadHandle *sh_handle)
 {
 	typedef struct ShCacheCatTupHdr
 	{
@@ -3212,7 +3281,8 @@ CatCacheMaterializeSharedTuple(CatCache *cache, const void *data, Size len,
 	Size		hdr_sz = MAXALIGN(sizeof(ShCacheCatTupHdr));
 	const ShCacheCatTupHdr *hdr = (const ShCacheCatTupHdr *) data;
 	HeapTupleData tup;
-	CatCTup    *ct;
+	CatCTup    *volatile ct = NULL;
+	bool		confirmed = false;
 
 	Assert(len >= hdr_sz && len == hdr_sz + hdr->t_len);
 
@@ -3222,12 +3292,28 @@ CatCacheMaterializeSharedTuple(CatCache *cache, const void *data, Size len,
 	tup.t_data = (HeapTupleHeader) ((const char *) data + hdr_sz);
 	Assert(!HeapTupleHasExternal(&tup));
 
-	ct = CatalogCacheCreateEntryInternal(cache, &tup, NULL,
-										 hashValue,
-										 HASH_INDEX(hashValue, cache->cc_nbuckets),
-										 true);
-	Assert(ct != NULL);
-	ct->clock_ref = true;
+	ct = CatCacheAllocSharedTuple(cache, &tup, hashValue);
+
+	PG_TRY();
+	{
+		if (cache->cc_ntup + 1 > cache->cc_nbuckets * 2)
+			RehashCatCache(cache);
+		confirmed = SharedCacheConfirmHitInstall(sh_handle);
+	}
+	PG_CATCH();
+	{
+		pfree(ct);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	if (!confirmed)
+	{
+		pfree(ct);
+		return NULL;
+	}
+
+	CatCacheLinkSharedTuple(cache, ct);
 	return ct;
 }
 
@@ -3298,20 +3384,29 @@ CatCacheSerializeList(CatCList *cl, Size *len_out)
 
 static CatCList *
 CatCacheMaterializeSharedList(CatCache *cache, int nkeys, Datum *arguments,
-							  uint32 lHashValue, const void *data, Size len)
+							  uint32 lHashValue, const void *data, Size len,
+							  const ShCacheLoadHandle *sh_handle)
 {
 	const ShCacheCatListHdr *lhdr = (const ShCacheCatListHdr *) data;
 	Size		mhdr_sz = MAXALIGN(sizeof(ShCacheCatListMemberHdr));
 	const char *p = (const char *) data + MAXALIGN(sizeof(ShCacheCatListHdr));
 	int			nmembers = lhdr->nmembers;
 	bool		ordered = (lhdr->ordered != 0);
-	List	   *volatile ctlist = NIL;
-	ListCell   *ctlist_item;
+	CatCTup   **members_arr;
+	bool	   *is_new;
+	int volatile n_built = 0;
+	int			n_new = 0;
 	CatCList   *volatile cl = NULL;
+	bool volatile cl_keys_copied = false;
+	bool		confirmed = false;
 	CatCTup    *ct;
 	MemoryContext oldcxt;
 	dlist_head *lbucket;
-	int			i;
+
+	oldcxt = MemoryContextSwitchTo(CurTransactionContext);
+	members_arr = palloc0_array(CatCTup *, Max(nmembers, 1));
+	is_new = palloc0_array(bool, Max(nmembers, 1));
+	MemoryContextSwitchTo(oldcxt);
 
 	PG_TRY();
 	{
@@ -3352,19 +3447,20 @@ CatCacheMaterializeSharedList(CatCache *cache, int nkeys, Datum *arguments,
 				tup.t_data = (HeapTupleHeader) p;
 				Assert(!HeapTupleHasExternal(&tup));
 
-				ct = CatalogCacheCreateEntryInternal(cache, &tup, NULL,
-													 hashValue,
-													 HASH_INDEX(hashValue, cache->cc_nbuckets),
-													 true);
-				Assert(ct != NULL);
+				ct = CatCacheAllocSharedTuple(cache, &tup, hashValue);
+				members_arr[m] = ct;
+				is_new[m] = true;
+				n_new++;
 			}
+			else
+			{
+				members_arr[m] = ct;
+				is_new[m] = false;
+				ct->refcount++;
+			}
+			n_built = m + 1;
 
 			p += MAXALIGN(mhdr->t_len);
-
-			oldcxt = MemoryContextSwitchTo(CurTransactionContext);
-			ctlist = lappend(ctlist, ct);
-			MemoryContextSwitchTo(oldcxt);
-			ct->refcount++;
 		}
 
 		Assert((Size) (p - (const char *) data) == len);
@@ -3376,39 +3472,88 @@ CatCacheMaterializeSharedList(CatCache *cache, int nkeys, Datum *arguments,
 			palloc0(offsetof(CatCList, members) + nmembers * sizeof(CatCTup *));
 		CatCacheCopyKeys(cache->cc_tupdesc, nkeys, cache->cc_keyno,
 						 arguments, cl->keys);
+		cl_keys_copied = true;
 		MemoryContextSwitchTo(oldcxt);
+
+		while (cache->cc_ntup + n_new > cache->cc_nbuckets * 2)
+			RehashCatCache(cache);
+
+		confirmed = SharedCacheConfirmHitInstall(sh_handle);
+		if (confirmed)
+		{
+			for (int m = 0; m < nmembers; m++)
+			{
+				if (!is_new[m] &&
+					(members_arr[m]->dead || members_arr[m]->c_list != NULL))
+				{
+					confirmed = false;
+					break;
+				}
+			}
+		}
 	}
 	PG_CATCH();
 	{
 		if (cl != NULL)
 		{
-			for (i = 0; i < nkeys; i++)
-			{
-				int			attnum = cache->cc_keyno[i];
-
-				if (cl->keys[i] != (Datum) 0 &&
-					!TupleDescCompactAttr(cache->cc_tupdesc, attnum - 1)->attbyval)
-					pfree(DatumGetPointer(cl->keys[i]));
-			}
+			if (cl_keys_copied)
+				CatCacheFreeKeys(cache->cc_tupdesc, nkeys,
+								 cache->cc_keyno, cl->keys);
 			pfree(cl);
 		}
-		foreach(ctlist_item, ctlist)
+		for (int m = 0; m < n_built; m++)
 		{
-			ct = (CatCTup *) lfirst(ctlist_item);
-			Assert(ct->c_list == NULL);
-			Assert(ct->refcount > 0);
-			ct->refcount--;
-			if (
+			ct = members_arr[m];
+			if (is_new[m])
+			{
+				pfree(ct);
+			}
+			else
+			{
+				Assert(ct->refcount > 0);
+				ct->refcount--;
+				if (
 #ifndef CATCACHE_FORCE_RELEASE
-				ct->dead &&
+					ct->dead &&
 #endif
-				ct->refcount == 0 &&
-				(ct->c_list == NULL || ct->c_list->refcount == 0))
-				CatCacheRemoveCTup(cache, ct);
+					ct->refcount == 0 &&
+					(ct->c_list == NULL || ct->c_list->refcount == 0))
+					CatCacheRemoveCTup(cache, ct);
+			}
 		}
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	if (!confirmed)
+	{
+		CatCacheFreeKeys(cache->cc_tupdesc, nkeys,
+						 cache->cc_keyno, cl->keys);
+		pfree(cl);
+		for (int m = 0; m < nmembers; m++)
+		{
+			ct = members_arr[m];
+			if (is_new[m])
+			{
+				pfree(ct);
+			}
+			else
+			{
+				Assert(ct->refcount > 0);
+				ct->refcount--;
+				if (
+#ifndef CATCACHE_FORCE_RELEASE
+					ct->dead &&
+#endif
+					ct->refcount == 0 &&
+					(ct->c_list == NULL || ct->c_list->refcount == 0))
+					CatCacheRemoveCTup(cache, ct);
+			}
+		}
+		pfree(members_arr);
+		pfree(is_new);
+		return NULL;
+	}
 
 	cl->cl_magic = CL_MAGIC;
 	cl->my_cache = cache;
@@ -3421,19 +3566,26 @@ CatCacheMaterializeSharedList(CatCache *cache, int nkeys, Datum *arguments,
 	cl->clock_ref = true;
 	CatCacheTotalBytes += GetMemoryChunkSpace(cl);
 
-	i = 0;
-	foreach(ctlist_item, ctlist)
+	for (int m = 0; m < nmembers; m++)
 	{
-		cl->members[i++] = ct = (CatCTup *) lfirst(ctlist_item);
+		ct = members_arr[m];
+		if (is_new[m])
+		{
+			CatCacheLinkSharedTuple(cache, ct);
+		}
+		else
+		{
+			Assert(ct->refcount > 0);
+			ct->refcount--;
+		}
 		Assert(ct->c_list == NULL);
 		ct->c_list = cl;
-		Assert(ct->refcount > 0);
-		ct->refcount--;
+		cl->members[m] = ct;
 		if (ct->dead)
 			cl->dead = true;
 	}
-	Assert(i == nmembers);
-	list_free(ctlist);
+	pfree(members_arr);
+	pfree(is_new);
 
 	lbucket = &cache->cc_lbucket[HASH_INDEX(lHashValue, cache->cc_nlbuckets)];
 	dlist_push_head(lbucket, &cl->cache_elem);

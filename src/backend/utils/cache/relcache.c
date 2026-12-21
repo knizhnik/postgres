@@ -237,7 +237,9 @@ static Size RelationEstimateSize(Relation relation);
 static void RelationCacheEvictSome(bool at_eoxact);
 static bool RelCacheIsShareable(Relation relation);
 static char *RelCacheSerializeImage(Relation relation, Size *len_out);
-static Relation RelCacheMaterializeImage(Oid relationId, const char *data, Size len);
+static Relation RelCacheMaterializeImage(Oid relationId, const char *data,
+										 Size len,
+										 const ShCacheLoadHandle *sh_handle);
 
 /*
  *		macros to manipulate the lookup hashtable
@@ -2363,7 +2365,8 @@ RelationIdGetRelation(Oid relationId)
 		{
 			rd = RelCacheMaterializeImage(relationId,
 										  (const char *) sh_data,
-										  sh_len);
+										  sh_len,
+										  &sh_handle);
 			pfree(sh_data);
 			if (RelationIsValid(rd))
 			{
@@ -2409,7 +2412,13 @@ RelationIdGetRelation(Oid relationId)
 						relkind == RELKIND_PARTITIONED_TABLE)
 					{
 						list_free(RelationGetStatExtList(rd));
-						(void) RelationGetFKeyList(rd);
+						if (!rd->rd_fkeyvalid)
+						{
+							List	   *fkeys = RelationGetFKeyList(rd);
+
+							if (fkeys != rd->rd_fkeylist)
+								list_free_deep(fkeys);
+						}
 					}
 				}
 
@@ -8065,7 +8074,8 @@ RelCacheSerializeImage(Relation relation, Size *len_out)
 }
 
 static Relation
-RelCacheMaterializeImage(Oid relationId, const char *data, Size len)
+RelCacheMaterializeImage(Oid relationId, const char *data, Size len,
+						 const ShCacheLoadHandle *sh_handle)
 {
 	RelCacheImageHeader hdr;
 	const char *cur = data;
@@ -8075,10 +8085,16 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len)
 	bool		ok = false;
 
 	if (!rcimg_read_bytes(&cur, end, &hdr, sizeof(hdr)))
+	{
+		SharedCacheRejectHitInstall(sh_handle);
 		return NULL;
+	}
 	if (hdr.magic != RELCACHE_IMAGE_MAGIC || hdr.relid != relationId ||
 		hdr.tupdesc_len < offsetof(struct TupleDescData, compact_attrs))
+	{
+		SharedCacheRejectHitInstall(sh_handle);
 		return NULL;
+	}
 
 	oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
 
@@ -8387,6 +8403,7 @@ fail:
 
 	if (!ok)
 	{
+		SharedCacheRejectHitInstall(sh_handle);
 		if (relation->rd_att == NULL)
 		{
 			if (relation->rd_rel != NULL)
@@ -8400,6 +8417,24 @@ fail:
 
 	RelationInitLockInfo(relation);
 	RelationInitPhysicalAddr(relation);
+
+	PG_TRY();
+	{
+		ok = SharedCacheConfirmHitInstall(sh_handle);
+	}
+	PG_CATCH();
+	{
+		RelationDestroyRelation(relation, false);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	if (!ok)
+	{
+		RelationDestroyRelation(relation, false);
+		return NULL;
+	}
+
 	RelationCacheInsert(relation, true);
 	relation->rd_isvalid = true;
 	return relation;

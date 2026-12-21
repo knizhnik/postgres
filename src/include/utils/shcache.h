@@ -52,13 +52,15 @@ typedef struct ShCacheStamp
  */
 
 /*
- * Stack-allocated handle tracking an in-progress L2 miss so that singleflight
- * LOADING stubs and invalidation sequence checks are paired cleanly.
+ * Stack-allocated handle tracking an L2 lookup or in-progress miss so that
+ * hit installation checks, singleflight LOADING stubs, and invalidation
+ * sequence checks are paired cleanly.
  */
 typedef struct ShCacheLoadHandle
 {
 	bool		active;			/* true if this handle owns a LOADING stub */
 	bool		can_store;		/* true if FinishLoad may store into L2 */
+	bool		miss_recorded;	/* true if miss counter was already bumped */
 	ShCacheKind kind;
 	Oid			db_id;
 	int16		cache_id;
@@ -113,6 +115,9 @@ extern ShCacheLookupResult SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 														void **data_out,
 														Size *len_out,
 														ShCacheLoadHandle *handle);
+
+extern bool SharedCacheConfirmHitInstall(const ShCacheLoadHandle *handle);
+extern void SharedCacheRejectHitInstall(const ShCacheLoadHandle *handle);
 
 extern void SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 								  const void *payload,

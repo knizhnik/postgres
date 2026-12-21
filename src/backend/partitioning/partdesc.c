@@ -62,7 +62,8 @@ static char *PartDescSerializeImage(Oid relid, PartitionKey partkey,
 									PartitionDesc partdesc, Size *len_out);
 static PartitionDesc PartDescMaterializeImage(Relation rel,
 											  PartitionKey partkey,
-											  const char *data, Size len);
+											  const char *data, Size len,
+											  const ShCacheLoadHandle *sh_handle);
 
 
 /*
@@ -176,7 +177,8 @@ RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 		{
 			partdesc = PartDescMaterializeImage(rel, partkey,
 												(const char *) sh_data,
-												sh_len);
+												sh_len,
+												&sh_handle);
 			pfree(sh_data);
 			if (partdesc != NULL)
 			{
@@ -836,7 +838,8 @@ PartDescSerializeImage(Oid relid, PartitionKey partkey,
 
 static PartitionDesc
 PartDescMaterializeImage(Relation rel, PartitionKey partkey,
-						 const char *data, Size len)
+						 const char *data, Size len,
+						 const ShCacheLoadHandle *sh_handle)
 {
 	PartDescImageHeader hdr;
 	const char *cur = data;
@@ -846,13 +849,19 @@ PartDescMaterializeImage(Relation rel, PartitionKey partkey,
 	PartitionDesc partdesc;
 
 	if (partkey == NULL || !pdimg_read_bytes(&cur, end, &hdr, sizeof(hdr)))
+	{
+		SharedCacheRejectHitInstall(sh_handle);
 		return NULL;
+	}
 	if (hdr.magic != PARTDESC_IMAGE_MAGIC ||
 		hdr.relid != RelationGetRelid(rel) ||
 		hdr.nparts < 0 ||
 		hdr.strategy != partkey->strategy ||
 		hdr.partnatts != partkey->partnatts)
+	{
+		SharedCacheRejectHitInstall(sh_handle);
 		return NULL;
+	}
 
 	new_pdcxt = AllocSetContextCreate(CurTransactionContext,
 									  "partition descriptor",
@@ -964,6 +973,13 @@ PartDescMaterializeImage(Relation rel, PartitionKey partkey,
 		goto fail;
 
 	MemoryContextSwitchTo(oldcxt);
+
+	if (!SharedCacheConfirmHitInstall(sh_handle))
+	{
+		MemoryContextDelete(new_pdcxt);
+		return NULL;
+	}
+
 	MemoryContextSetParent(new_pdcxt, CacheMemoryContext);
 
 	if (rel->rd_pdcxt != NULL)
@@ -974,6 +990,7 @@ PartDescMaterializeImage(Relation rel, PartitionKey partkey,
 
 fail:
 	MemoryContextSwitchTo(oldcxt);
+	SharedCacheRejectHitInstall(sh_handle);
 	MemoryContextDelete(new_pdcxt);
 	return NULL;
 }

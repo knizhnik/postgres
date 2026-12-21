@@ -33,9 +33,11 @@
  * ownership tracked on PGPROC->shcacheInvalGapDepth and unwound on top-level
  * abort or ProcKill/AuxiliaryProcKill) so concurrent readers bypass L2 and
  * neither read stale entries nor publish pre-commit snapshots during the gap.
- * Hits re-verify the stamp, epochs, gap and pending-sinval state after
- * copying the payload and releasing the partition lock, discarding the copy
- * if an invalidation overlapped it.  A loader samples an ShCacheStamp before
+ * Hits re-verify the stamp, epochs, gap and pending-sinval state both after
+ * copying the payload (once the partition lock is released) and again
+ * immediately before linking the materialized entry into L1, so a copied hit
+ * is never made reachable in a backend-local cache once the stamp or either
+ * epoch has moved.  A loader samples an ShCacheStamp before
  * reading the catalogs and publishes only if inval_gap_count is zero, no
  * invalidation was queued or applied to L2 in between, and the cache epochs
  * did not move.
@@ -52,8 +54,8 @@
  * Memory.  Entries live in a DSA area rooted in a 256 kB in-place header in
  * fixed shared memory, so the postmaster can create it and
  * shared_cache_max_size can be raised from 0 at reload.  The hash table has
- * 64 cacheline-aligned partitions of 512 buckets, each with its own LWLock,
- * CLOCK hand, quota (limit / 64) and size-class freelists that recycle freed
+ * 128 cacheline-aligned partitions of 512 buckets, each with its own LWLock,
+ * CLOCK hand, quota (limit / 128) and size-class freelists that recycle freed
  * blocks without going back to dsa.c.  Past 75% of its quota a partition
  * admits only a sample of new entries, so a working set larger than the
  * limit does not churn the cache.
@@ -1605,7 +1607,14 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 						return SHCACHE_MISS_BYPASS;
 					}
 
-					ShCacheRecordHit(part, kind);
+					handle->kind = kind;
+					handle->db_id = db_id;
+					handle->cache_id = cache_id;
+					handle->obj_hash = obj_hash;
+					handle->bucket_hash = bucket_hash;
+					handle->start = start;
+					handle->global_epoch = global_epoch;
+					handle->kind_epoch = kind_epoch;
 					*data_out = buf;
 					*len_out = dlen;
 					return SHCACHE_FOUND;
@@ -1677,6 +1686,7 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 		ConditionVariableCancelSleep();
 
 	ShCacheRecordMiss(part, kind);
+	handle->miss_recorded = true;
 
 	/*
 	 * Eviction brings a full partition back to about 87.5% of its quota. Past
@@ -1825,7 +1835,6 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 								return SHCACHE_MISS_BYPASS;
 							}
 
-							ShCacheRecordHit(part, kind);
 							*data_out = buf;
 							*len_out = dlen;
 							return SHCACHE_FOUND;
@@ -1869,6 +1878,52 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 		INJECTION_POINT("shcache-load-started", NULL);
 
 	return SHCACHE_MISS_LOAD;
+}
+
+/*
+ * Final check immediately before linking a materialized L2 hit into a
+ * backend-local cache (catcache, relcache, or PartitionDesc).  Enforces the
+ * invariant that a copied hit is never made reachable in L1 once the lookup
+ * stamp, inval_gap_count, pending/buffered sinval state, or relevant cache
+ * epochs have moved during materialization.
+ */
+bool
+SharedCacheConfirmHitInstall(const ShCacheLoadHandle *handle)
+{
+	ShCachePartition *part;
+
+	INJECTION_POINT("shcache-before-hit-install", NULL);
+
+	if (shcache_ctl == NULL)
+		return false;
+
+	part = &shcache_ctl->parts[ShCachePartIdx(handle->bucket_hash)];
+
+	if (!ShCacheHitIsStillValid(&handle->start, handle->kind,
+								handle->cache_id, handle->global_epoch,
+								handle->kind_epoch))
+	{
+		if (!HistoricSnapshotActive())
+			InvalidateCatalogSnapshot();
+		if (!handle->miss_recorded)
+			ShCacheRecordMiss(part, handle->kind);
+		return false;
+	}
+
+	ShCacheRecordHit(part, handle->kind);
+	return true;
+}
+
+/*
+ * Record a miss when a caller declines to install an SHCACHE_FOUND payload
+ * before calling SharedCacheConfirmHitInstall().
+ */
+void
+SharedCacheRejectHitInstall(const ShCacheLoadHandle *handle)
+{
+	if (shcache_ctl != NULL && !handle->miss_recorded)
+		ShCacheRecordMiss(&shcache_ctl->parts[ShCachePartIdx(handle->bucket_hash)],
+						  handle->kind);
 }
 
 /*
