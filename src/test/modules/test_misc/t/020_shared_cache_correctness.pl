@@ -21,6 +21,8 @@ $node->init;
 $node->append_conf(
 	'postgresql.conf', q{
 autovacuum = off
+wal_level = logical
+max_replication_slots = 4
 shared_cache_max_size = 0
 catalog_cache_max_size = 128kB
 relation_cache_max_size = 128kB
@@ -92,12 +94,15 @@ ANALYZE tt_$suffix;
 # Warm up everything that is not specific to a temporary table
 $node->safe_psql('postgres', $temp_script->('warm1'));
 $node->safe_psql('postgres', $temp_script->('warm2'));
+my $tsess = $node->background_psql('postgres');
+$tsess->query_safe("SELECT 1");
 my $entries_before = $node->safe_psql('postgres',
 	'SELECT shcache_entries FROM pg_cache_stats()');
-$node->safe_psql('postgres', $temp_script->('measured'));
+$tsess->query_safe($temp_script->('measured'));
 is( $node->safe_psql('postgres', 'SELECT shcache_entries FROM pg_cache_stats()'),
 	$entries_before,
-	'temporary tables add nothing to L2');
+	'temporary tables add nothing to L2 while session is still connected');
+ok($tsess->quit);
 
 # Two sessions with temp tables of the same name but different shapes do not
 # see each other's definition
@@ -404,6 +409,140 @@ for my $i (0 .. $#zoo_queries)
 {
 	is($warm2[$i], $off2[$i], "zoo query $i after ALTERs: L2 matches L2 off");
 }
+
+# ---------------------------------------------------------------------------
+# Consistency regression scenarios:
+# 1. DROP DATABASE + CREATE DATABASE ... OID = <same> must not expose ghost
+#    metadata from the dropped database.
+# 2. Logical decoding historic snapshot teardown must not publish historic
+#    catalog schemas into L2.
+# 3. ALTER OPERATOR FAMILY (AMPROCNUM) must refresh PartitionKey + PartitionDesc
+#    coherently in both L1 and L2.
+# 4. ALTER INDEX ... ATTACH PARTITION validating a partitioned replica-identity
+#    index must invalidate the parent partitioned table in L1 and L2.
+# 5. synchronous_commit = off enum additions + VACUUM FREEZE pg_enum must keep
+#    cached HeapTupleHeader hint bits coherent.
+
+set_shared_cache_max_size('64MB');
+
+# 1. Database OID reuse
+$node->safe_psql('postgres', 'CREATE DATABASE ghost_db');
+my $ghost_dboid = $node->safe_psql('postgres',
+	"SELECT oid FROM pg_database WHERE datname = 'ghost_db'");
+$node->safe_psql(
+	'ghost_db', q{
+CREATE TABLE ghost_only (x int PRIMARY KEY);
+CREATE FUNCTION ghost_fn() RETURNS int LANGUAGE sql AS 'SELECT 99';
+SELECT count(*) FROM ghost_only;
+SELECT ghost_fn();
+});
+$node->safe_psql('postgres', 'DROP DATABASE ghost_db');
+$node->safe_psql('postgres', "CREATE DATABASE ghost_db2 OID = $ghost_dboid");
+is( $node->safe_psql(
+		'ghost_db2',
+		"SELECT coalesce(to_regclass('public.ghost_only')::text, '') || '|' || coalesce(to_regproc('public.ghost_fn')::text, '')"
+	),
+	'|',
+	'reused database OID does not see ghost table or function from dropped DB');
+$node->safe_psql('postgres', 'DROP DATABASE ghost_db2');
+
+# 2. Logical decoding historic snapshot teardown
+if ($node->check_extension('test_decoding') || -f ($ENV{PG_REGRESS} ? '' : ''))
+{
+	my ($slot_rc) = $node->psql('postgres',
+		"SELECT pg_create_logical_replication_slot('hist_slot', 'test_decoding')");
+	if ($slot_rc == 0)
+	{
+		$node->safe_psql(
+			'postgres', q{
+CREATE TABLE hist_tbl (a int PRIMARY KEY);
+INSERT INTO hist_tbl VALUES (1);
+ALTER TABLE hist_tbl ADD COLUMN b text DEFAULT 'added';
+INSERT INTO hist_tbl VALUES (2, 'two');
+});
+		# Decode across the ALTER TABLE so HistoricSnapshot builds the old
+		# 1-column relcache entry for hist_tbl, then tears down.
+		$node->safe_psql('postgres',
+			"SELECT count(*) FROM pg_logical_slot_get_changes('hist_slot', NULL, NULL)"
+		);
+		is( $node->safe_psql(
+				'postgres', 'SELECT a, b FROM hist_tbl ORDER BY a'),
+			"1|added\n2|two",
+			'logical decoding historic snapshot teardown does not poison L2');
+		$node->safe_psql('postgres',
+			"SELECT pg_drop_replication_slot('hist_slot')");
+	}
+}
+
+# 3. ALTER OPERATOR FAMILY (AMPROCNUM) with PartitionKey + PartitionDesc
+$node->safe_psql(
+	'postgres', q{
+CREATE FUNCTION amproc_cmp_asc(int, int) RETURNS int LANGUAGE sql IMMUTABLE
+  AS 'SELECT CASE WHEN $1 < $2 THEN -1 WHEN $1 > $2 THEN 1 ELSE 0 END';
+CREATE FUNCTION amproc_cmp_inv(int, int) RETURNS int LANGUAGE sql IMMUTABLE
+  AS 'SELECT CASE WHEN ($1 % 10) < ($2 % 10) THEN -1 WHEN ($1 % 10) > ($2 % 10) THEN 1 ELSE 0 END';
+CREATE OPERATOR FAMILY amproc_fam USING btree;
+ALTER OPERATOR FAMILY amproc_fam USING btree
+  ADD FUNCTION 1 (int, int) amproc_cmp_asc(int, int);
+CREATE OPERATOR CLASS amproc_int_ops FOR TYPE int USING btree FAMILY amproc_fam
+  AS OPERATOR 1 < (int, int);
+CREATE TABLE amproc_part (k int) PARTITION BY RANGE (k amproc_int_ops);
+CREATE TABLE amproc_p1 PARTITION OF amproc_part FOR VALUES FROM (1) TO (5);
+CREATE TABLE amproc_p2 PARTITION OF amproc_part FOR VALUES FROM (5) TO (9);
+});
+my $am_sess = $node->background_psql('postgres');
+$am_sess->query_safe('INSERT INTO amproc_part VALUES (2), (7)');
+is($am_sess->query_safe('SELECT count(*) FROM amproc_p1'), '1',
+	'custom opclass partition routing before AMPROCNUM change');
+
+# Swap support function 1 in the operator family while am_sess holds idle L1
+# rd_partkey + rd_partdesc and L2 holds PartDescImage.
+$node->safe_psql(
+	'postgres', q{
+BEGIN;
+ALTER OPERATOR FAMILY amproc_fam USING btree DROP FUNCTION 1 (int, int);
+ALTER OPERATOR FAMILY amproc_fam USING btree ADD FUNCTION 1 (int, int) amproc_cmp_inv(int, int);
+COMMIT;
+});
+# Value 12 has (12 % 10) = 2 -> routes to amproc_p1 [1, 5) under amproc_cmp_inv,
+# whereas stale amproc_cmp_asc would fail with "no partition of relation found".
+$am_sess->query_safe('INSERT INTO amproc_part VALUES (12)');
+is($am_sess->query_safe('SELECT k FROM amproc_p1 ORDER BY k'), "2\n12",
+	'existing session refreshes PartitionKey + PartitionDesc after AMPROCNUM change');
+is($node->safe_psql('postgres', 'INSERT INTO amproc_part VALUES (16); SELECT k FROM amproc_p2 ORDER BY k'),
+	"7\n16",
+	'fresh backend routes using updated AMPROCNUM PartitionKey + PartitionDesc');
+ok($am_sess->quit);
+
+# 4. Partitioned REPLICA IDENTITY USING INDEX validated via ATTACH PARTITION
+$node->safe_psql(
+	'postgres', q{
+CREATE TABLE ri_part (a int NOT NULL) PARTITION BY RANGE (a);
+CREATE TABLE ri_p1 PARTITION OF ri_part FOR VALUES FROM (1) TO (100);
+SELECT pg_get_replica_identity_index('ri_part'::regclass);
+CREATE UNIQUE INDEX ri_idx ON ONLY ri_part (a);
+ALTER TABLE ONLY ri_part REPLICA IDENTITY USING INDEX ri_idx;
+SELECT pg_get_replica_identity_index('ri_part'::regclass);
+CREATE UNIQUE INDEX ri_p1_idx ON ri_p1 (a);
+ALTER INDEX ri_idx ATTACH PARTITION ri_p1_idx;
+});
+is( $node->safe_psql('postgres',
+		"SELECT pg_get_replica_identity_index('ri_part'::regclass)::regclass::text"),
+	'ri_idx',
+	'ATTACH PARTITION validating partitioned replica identity index invalidates L2');
+
+# 5. synchronous_commit = off enum addition + VACUUM FREEZE pg_enum
+$node->safe_psql(
+	'postgres', q{
+CREATE TYPE sc_enum AS ENUM ('v1');
+SET synchronous_commit = off;
+ALTER TYPE sc_enum ADD VALUE 'v2';
+});
+is($node->safe_psql('postgres', "SELECT 'v2'::sc_enum::text"), 'v2',
+	'synchronous_commit = off enum value cached in L2');
+$node->safe_psql('postgres', 'VACUUM FREEZE pg_enum');
+is($node->safe_psql('postgres', "SELECT 'v2'::sc_enum::text"), 'v2',
+	'enum lookup from L2 succeeds after VACUUM FREEZE pg_enum');
 
 $node->stop;
 

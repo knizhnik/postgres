@@ -770,23 +770,28 @@ GetNextLocalTransactionId(void)
 
 /*
  * SharedInvalidHasPendingMessages
- *		Lockless check whether the current backend has unread sinval messages.
+ *		Lockless check whether the current backend has unread sinval messages
+ *		(or is not registered as an active sinval receiver, in which case L2
+ *		must not be used).
  */
 bool
 SharedInvalidHasPendingMessages(void)
 {
 	SISeg	   *segP = shmInvalBuffer;
 	ProcState  *stateP;
+	bool		pending;
 
 	if (segP == NULL || MyProcNumber == INVALID_PROC_NUMBER)
-		return false;
+		return true;
 
 	stateP = &segP->procState[MyProcNumber];
 	if (stateP->procPid == 0 || stateP->sendOnly)
-		return false;
+		return true;
 
-	return stateP->hasMessages || stateP->resetState ||
-		stateP->nextMsgNum != pg_atomic_read_u32(&segP->maxMsgNum);
+	pending = stateP->hasMessages || stateP->resetState ||
+		stateP->nextMsgNum != pg_atomic_read_membarrier_u32(&segP->maxMsgNum);
+	pg_read_barrier();
+	return pending;
 }
 
 /*
@@ -799,6 +804,18 @@ SharedInvalidGetTotalSeq(void)
 	if (shmInvalBuffer == NULL)
 		return 0;
 	return pg_atomic_read_membarrier_u64(&shmInvalBuffer->totalMsgSeq);
+}
+
+/*
+ * SharedInvalidBumpTotalSeq
+ *		Advance totalMsgSeq without inserting a message (used to invalidate
+ *		in-flight L2 load stamps on out-of-band global cache resets).
+ */
+void
+SharedInvalidBumpTotalSeq(void)
+{
+	if (shmInvalBuffer != NULL)
+		pg_atomic_fetch_add_u64(&shmInvalBuffer->totalMsgSeq, 1);
 }
 
 /*
@@ -888,6 +905,7 @@ SIAdvanceSharedCacheEntries(int n)
 	if (n < 0)
 	{
 		segP->shcacheNextMsgNum = pg_atomic_read_membarrier_u32(&segP->maxMsgNum);
+		pg_write_barrier();
 		segP->shcacheResetState = false;
 	}
 	else if (!segP->shcacheResetState && n > 0)

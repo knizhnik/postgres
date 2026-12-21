@@ -792,3 +792,16 @@ oid_compare(const void *a, const void *b)
 
 	return pg_cmp_u32(oa, ob);
 }
+
+/*
+ * True if cache is one of the built-in SysCache[] entries (as opposed to a
+ * private CatCache created by an extension via InitCatCache()).
+ */
+bool
+IsSystemCatCache(const struct catcache *cache)
+{
+	return cache != NULL &&
+		cache->id >= 0 &&
+		cache->id < SysCacheSize &&
+		SysCache[cache->id] == cache;
+}

@@ -100,6 +100,7 @@ extern void CallRelSyncCallbacks(Oid relid);
 extern void InvalidateSystemCaches(void);
 extern void InvalidateSystemCachesExtended(bool debug_discard);
 extern bool TransactionHasPendingInvalidations(void);
+extern bool HasPendingInplaceInvalidations(void);
 
 extern void LogLogicalInvalidations(void);
 #endif							/* INVAL_H */

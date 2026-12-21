@@ -137,6 +137,7 @@
 #include "access/transam.h"
 #include "access/visibilitymap.h"
 #include "access/xloginsert.h"
+#include "catalog/catalog.h"
 #include "catalog/storage.h"
 #include "commands/progress.h"
 #include "commands/vacuum.h"
@@ -155,6 +156,7 @@
 #include "utils/injection_point.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_rusage.h"
+#include "utils/shcache.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
 
@@ -960,6 +962,9 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 	 * new_live_tuples can be -1 when VACUUM skipped nearly all initialized
 	 * pages and had no prior tuple-density estimate.
 	 */
+	if (vacrel->tuples_frozen > 0 && IsCatalogRelation(rel))
+		SharedCacheInvalidateAll();
+
 	vac_update_relstats(rel, new_rel_pages, vacrel->new_live_tuples,
 						new_rel_allvisible, new_rel_allfrozen,
 						vacrel->nindexes > 0,

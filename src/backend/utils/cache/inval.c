@@ -130,6 +130,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/relmapper.h"
+#include "utils/shcache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -808,6 +809,9 @@ InvalidateSystemCachesExtended(bool debug_discard)
 
 		ccitem->function(ccitem->arg, InvalidOid);
 	}
+
+	if (!HistoricSnapshotActive())
+		SharedCacheClearHistoricTaint();
 }
 
 /*
@@ -1162,7 +1166,9 @@ ProcessCommittedInvalidationMessages(SharedInvalidationMessage *msgs,
 		}
 	}
 
+	SharedCacheEnterInvalGap();
 	SendSharedInvalidMessages(msgs, nmsgs);
+	SharedCacheExitInvalGap();
 
 	if (RelcacheInitFileInval)
 		RelationCacheInitFilePostInvalidate();
@@ -1932,6 +1938,12 @@ bool
 TransactionHasPendingInvalidations(void)
 {
 	return transInvalInfo != NULL || inplaceInvalInfo != NULL;
+}
+
+bool
+HasPendingInplaceInvalidations(void)
+{
+	return inplaceInvalInfo != NULL;
 }
 
 /*

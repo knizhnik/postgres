@@ -46,6 +46,7 @@
 #include "storage/subsystems.h"
 #include "storage/sync.h"
 #include "utils/guc_hooks.h"
+#include "utils/shcache.h"
 #include "utils/wait_event.h"
 
 /*
@@ -999,6 +1000,7 @@ TruncateCLOG(TransactionId oldestXact, Oid oldestxid_datoid)
 	 * pages.
 	 */
 	AdvanceOldestClogXid(oldestXact);
+	SharedCacheInvalidateAll();
 
 	/*
 	 * Write XLOG record and flush XLOG to disk. We record the oldest xid
@@ -1102,6 +1104,7 @@ clog_redo(XLogReaderState *record)
 		memcpy(&xlrec, XLogRecGetData(record), sizeof(xl_clog_truncate));
 
 		AdvanceOldestClogXid(xlrec.oldestXact);
+		SharedCacheInvalidateAll();
 
 		SimpleLruTruncate(XactCtl, xlrec.pageno);
 	}

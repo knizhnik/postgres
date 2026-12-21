@@ -133,4 +133,7 @@ extern bool RelationSupportsSysCache(Oid relid);
 
 #define ReleaseSysCacheList(x)	ReleaseCatCacheList(x)
 
+struct catcache;
+extern bool IsSystemCatCache(const struct catcache *cache);
+
 #endif							/* SYSCACHE_H */

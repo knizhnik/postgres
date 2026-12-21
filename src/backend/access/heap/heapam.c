@@ -53,6 +53,7 @@
 #include "utils/datum.h"
 #include "utils/injection_point.h"
 #include "utils/inval.h"
+#include "utils/shcache.h"
 #include "utils/spccache.h"
 #include "utils/syscache.h"
 
@@ -6853,15 +6854,25 @@ heap_inplace_update_and_unlock(Relation relation,
 		PageSetLSN(page, recptr);
 	}
 
-	memcpy(dst, src, newlen);
+	{
+		bool		has_inval_gap = HasPendingInplaceInvalidations();
 
-	LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+		if (has_inval_gap)
+			SharedCacheEnterInvalGap();
 
-	/*
-	 * Send invalidations to shared queue.  SearchSysCacheLocked1() assumes we
-	 * do this before UnlockTuple().
-	 */
-	AtInplace_Inval();
+		memcpy(dst, src, newlen);
+
+		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+
+		/*
+		 * Send invalidations to shared queue.  SearchSysCacheLocked1()
+		 * assumes we do this before UnlockTuple().
+		 */
+		AtInplace_Inval();
+
+		if (has_inval_gap)
+			SharedCacheExitInvalGap();
+	}
 
 	END_CRIT_SECTION();
 	UnlockTuple(relation, &tuple->t_self, InplaceUpdateTupleLock);

@@ -82,6 +82,7 @@
 #include "storage/fd.h"
 #include "storage/lmgr.h"
 #include "storage/lock.h"
+#include "storage/procarray.h"
 #include "storage/smgr.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -230,6 +231,7 @@ static uint64 RelCacheEvictions = 0;
 static uint32 relcache_tick = 1;	/* advanced at every transaction end */
 static uint32 relcache_exhausted_tick = 0;
 static bool relcache_evicting = false;
+static uint64 OpClassAmprocGen = 1;
 
 static Size RelationEstimateSize(Relation relation);
 static void RelationCacheEvictSome(bool at_eoxact);
@@ -264,9 +266,15 @@ do { \
 		hentry->reldesc = (RELATION); \
 		if (RelationHasReferenceCountZero(_old_rel)) \
 			RelationDestroyRelation(_old_rel, false); \
-		else if (!IsBootstrapProcessingMode()) \
-			elog(WARNING, "leaking still-referenced relcache entry for \"%s\"", \
-				 RelationGetRelationName(_old_rel)); \
+		else \
+		{ \
+			Assert(RelCacheTotalBytes >= _old_rel->rd_memsize); \
+			RelCacheTotalBytes -= _old_rel->rd_memsize; \
+			_old_rel->rd_memsize = 0; \
+			if (!IsBootstrapProcessingMode()) \
+				elog(WARNING, "leaking still-referenced relcache entry for \"%s\"", \
+					 RelationGetRelationName(_old_rel)); \
+		} \
 	} \
 	else \
 	{ \
@@ -292,12 +300,16 @@ do { \
 	RelIdCacheEnt *hentry; \
 	hentry = (RelIdCacheEnt *) hash_search(RelationIdCache, \
 										   &((RELATION)->rd_id), \
-										   HASH_REMOVE, NULL); \
+										   HASH_FIND, NULL); \
 	if (hentry == NULL) \
 		elog(WARNING, "failed to delete relcache entry for OID %u", \
 			 (RELATION)->rd_id); \
 	else \
+	{ \
 		dlist_delete(&hentry->clock_node); \
+		hash_search(RelationIdCache, &((RELATION)->rd_id), \
+					HASH_REMOVE, NULL); \
+	} \
 } while(0)
 
 
@@ -1734,12 +1746,70 @@ InvalidateOpClassCache(Datum arg, int cacheid, uint32 hashvalue)
 	HASH_SEQ_STATUS status;
 	OpClassCacheEnt *opcentry;
 
+	OpClassAmprocGen++;
+
 	if (OpClassCache == NULL)
 		return;
 
 	hash_seq_init(&status, OpClassCache);
 	while ((opcentry = (OpClassCacheEnt *) hash_seq_search(&status)) != NULL)
 		opcentry->valid = false;
+}
+
+uint64
+RelCacheGetAmprocGen(void)
+{
+	return OpClassAmprocGen;
+}
+
+char
+RelCacheRelationPersistence(Oid relationId)
+{
+	Relation	rd;
+
+	if (!OidIsValid(relationId) || RelationIdCache == NULL)
+		return '\0';
+
+	RelationIdCacheLookup(relationId, rd);
+	if (rd == NULL)
+		return '\0';
+	if (rd->rd_islocaltemp || rd->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+		return RELPERSISTENCE_TEMP;
+	return rd->rd_rel->relpersistence;
+}
+
+/*
+ * Drop a cached PartitionKey (and any PartitionDesc sorted/hashed with it)
+ * once an AMPROCNUM invalidation has advanced OpClassAmprocGen and no caller
+ * holds a reference to the relation.
+ */
+static bool
+RelationFlushStalePartKey(Relation relation)
+{
+	Assert(RelationHasReferenceCountZero(relation));
+
+	if (relation->rd_partkey == NULL ||
+		relation->rd_partkey_amproc_gen == OpClassAmprocGen)
+		return false;
+
+	if (relation->rd_partkeycxt != NULL)
+		MemoryContextDelete(relation->rd_partkeycxt);
+	relation->rd_partkeycxt = NULL;
+	relation->rd_partkey = NULL;
+	relation->rd_partkey_amproc_gen = 0;
+
+	if (relation->rd_pdcxt != NULL)
+		MemoryContextDelete(relation->rd_pdcxt);
+	relation->rd_pdcxt = NULL;
+	relation->rd_partdesc = NULL;
+
+	if (relation->rd_pddcxt != NULL)
+		MemoryContextDelete(relation->rd_pddcxt);
+	relation->rd_pddcxt = NULL;
+	relation->rd_partdesc_nodetached = NULL;
+	relation->rd_partdesc_nodetached_xmin = InvalidTransactionId;
+
+	return true;
 }
 
 /*
@@ -1785,9 +1855,6 @@ LookupOpclassInfo(Oid operatorClassOid,
 		ctl.entrysize = sizeof(OpClassCacheEnt);
 		OpClassCache = hash_create("Operator class cache", 64,
 								   &ctl, HASH_ELEM | HASH_BLOBS);
-
-		/* The support procedures of an opclass come from pg_amproc */
-		CacheRegisterSyscacheCallback(AMPROCNUM, InvalidateOpClassCache, (Datum) 0);
 	}
 
 	opcentry = (OpClassCacheEnt *) hash_search(OpClassCache,
@@ -2244,6 +2311,10 @@ RelationIdGetRelation(Oid relationId)
 				rd->rd_cache_count++;
 		}
 
+		if (RelationHasReferenceCountZero(rd) &&
+			RelationFlushStalePartKey(rd))
+			RelationRefreshMemSize(rd);
+
 		RelationIncrementReferenceCount(rd);
 		/* revalidate cache entry if necessary */
 		if (!rd->rd_isvalid)
@@ -2451,6 +2522,9 @@ RelationCloseCleanup(Relation relation)
 			MemoryContextDeleteChildren(relation->rd_pddcxt);
 			freed = true;
 		}
+
+		if (RelationFlushStalePartKey(relation))
+			freed = true;
 
 		if (freed)
 			RelationRefreshMemSize(relation);
@@ -2983,6 +3057,7 @@ RelationRebuildRelation(Relation relation)
 		{
 			SWAPFIELD(PartitionKey, rd_partkey);
 			SWAPFIELD(MemoryContext, rd_partkeycxt);
+			SWAPFIELD(uint64, rd_partkey_amproc_gen);
 		}
 		if (newrel->rd_pdcxt != NULL || newrel->rd_pddcxt != NULL)
 		{
@@ -3254,7 +3329,10 @@ RelationCacheEvictSome(bool at_eoxact)
 			continue;
 		}
 
-		/* RelationClearRelation -> RelationCacheDelete would unlink node; push first */
+		/*
+		 * RelationClearRelation -> RelationCacheDelete would unlink node;
+		 * push first
+		 */
 		dlist_push_tail(&RelCacheClockList, &idhentry->clock_node);
 		RelationClearRelation(rel);
 		RelCacheEvictions++;
@@ -3448,9 +3526,11 @@ RelationCacheInvalidate(bool debug_discard)
 	int			i;
 
 	/*
-	 * Reload relation mapping data before starting to reconstruct cache.
+	 * Reload relation mapping data and operator class support procedures
+	 * before starting to reconstruct cache.
 	 */
 	RelationMapInvalidateAll();
+	InvalidateOpClassCache((Datum) 0, AMPROCNUM, 0);
 
 	/* Phase 1 */
 	hash_seq_init(&status, RelationIdCache);
@@ -4487,6 +4567,12 @@ RelationCacheInitialize(void)
 	 * relation mapper needs to be initialized too
 	 */
 	RelationMapInitialize();
+
+	/*
+	 * Register AMPROCNUM callback up front so both OpClassCache and
+	 * PartitionKey amproc generation tracking observe pg_amproc changes.
+	 */
+	CacheRegisterSyscacheCallback(AMPROCNUM, InvalidateOpClassCache, (Datum) 0);
 }
 
 /*
@@ -7815,7 +7901,7 @@ RelCacheSerializeImage(Relation relation, Size *len_out)
 	/* Failing to publish must not fail the query */
 	if (!AllocSizeIsValid(total_len))
 		return NULL;
-	buf = (char *) MemoryContextAllocExtended(CurrentMemoryContext, total_len,
+	buf = (char *) MemoryContextAllocExtended(CurTransactionContext, total_len,
 											  MCXT_ALLOC_NO_OOM);
 	if (buf == NULL)
 		return NULL;
@@ -7888,8 +7974,25 @@ RelCacheSerializeImage(Relation relation, Size *len_out)
 
 	if (is_index)
 	{
+		char	   *tup_dst = cur;
+
 		rcimg_write_bytes(&cur, relation->rd_indextuple->t_data,
 						  hdr.indextuple_len);
+		if (hdr.indextuple_len >= SizeofHeapTupleHeader)
+		{
+			HeapTupleHeaderData thdr;
+
+			memcpy(&thdr, tup_dst, sizeof(thdr));
+			if (!SharedCacheEnsureTupleHintCommitted(&thdr))
+			{
+				pfree(buf);
+				*len_out = 0;
+				return NULL;
+			}
+			memcpy(tup_dst, &thdr, sizeof(thdr));
+			/* Cache hint on L1 copy as well */
+			relation->rd_indextuple->t_data->t_infomask = thdr.t_infomask;
+		}
 		rcimg_write_bytes(&cur, relation->rd_opfamily,
 						  (Size) hdr.indnkeyatts * sizeof(Oid));
 		rcimg_write_bytes(&cur, relation->rd_opcintype,
@@ -7952,7 +8055,8 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len)
 	const char *cur = data;
 	const char *end = data + len;
 	MemoryContext oldcxt;
-	Relation	relation;
+	Relation volatile relation = NULL;
+	bool		ok = false;
 
 	if (!rcimg_read_bytes(&cur, end, &hdr, sizeof(hdr)))
 		return NULL;
@@ -7962,293 +8066,327 @@ RelCacheMaterializeImage(Oid relationId, const char *data, Size len)
 
 	oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
 
-	relation = palloc0_object(RelationData);
-	relation->rd_smgr = NULL;
-	relation->rd_rel = (Form_pg_class) palloc(CLASS_TUPLE_SIZE);
-	if (!rcimg_read_bytes(&cur, end, relation->rd_rel, CLASS_TUPLE_SIZE))
-		goto fail;
-
-	RelationGetRelid(relation) = hdr.relid;
-	Assert(relation->rd_rel->oid == relationId);
-
-	relation->rd_refcnt = 0;
-	relation->rd_isnailed = false;
-	relation->rd_createSubid = InvalidSubTransactionId;
-	relation->rd_newRelfilelocatorSubid = InvalidSubTransactionId;
-	relation->rd_firstRelfilelocatorSubid = InvalidSubTransactionId;
-	relation->rd_droppedSubid = InvalidSubTransactionId;
-	relation->rd_backend = INVALID_PROC_NUMBER;
-	relation->rd_islocaltemp = false;
-
-	/*
-	 * From here on, anything that "fail" passes to RelationDestroyRelation()
-	 * must be safe to free.
-	 */
-	relation->rd_att = (TupleDesc) palloc(hdr.tupdesc_len);
-	if (!rcimg_read_bytes(&cur, end, relation->rd_att, hdr.tupdesc_len))
+	PG_TRY();
 	{
+		relation = palloc0_object(RelationData);
+		relation->rd_smgr = NULL;
+		relation->rd_rel = (Form_pg_class) palloc(CLASS_TUPLE_SIZE);
+		if (!rcimg_read_bytes(&cur, end, relation->rd_rel, CLASS_TUPLE_SIZE))
+			goto fail;
+
+		RelationGetRelid(relation) = hdr.relid;
+		Assert(relation->rd_rel->oid == relationId);
+
+		relation->rd_refcnt = 0;
+		relation->rd_isnailed = false;
+		relation->rd_createSubid = InvalidSubTransactionId;
+		relation->rd_newRelfilelocatorSubid = InvalidSubTransactionId;
+		relation->rd_firstRelfilelocatorSubid = InvalidSubTransactionId;
+		relation->rd_droppedSubid = InvalidSubTransactionId;
+		relation->rd_backend = INVALID_PROC_NUMBER;
+		relation->rd_islocaltemp = false;
+
+		/*
+		 * From here on, anything that "fail" passes to
+		 * RelationDestroyRelation() must be safe to free.
+		 */
+		relation->rd_att = (TupleDesc) palloc(hdr.tupdesc_len);
+		if (!rcimg_read_bytes(&cur, end, relation->rd_att, hdr.tupdesc_len))
+		{
+			relation->rd_att->tdrefcount = 1;
+			relation->rd_att->constr = NULL;
+			goto fail;
+		}
 		relation->rd_att->tdrefcount = 1;
 		relation->rd_att->constr = NULL;
-		goto fail;
-	}
-	relation->rd_att->tdrefcount = 1;
-	relation->rd_att->constr = NULL;
 
-	if (hdr.flags & RELCACHE_IMG_HAS_CONSTR)
-	{
-		TupleConstr *constr = palloc0_object(TupleConstr);
-
-		relation->rd_att->constr = constr;
-		constr->has_not_null = (hdr.flags & RELCACHE_IMG_CONSTR_NOTNULL) != 0;
-		constr->has_generated_stored = (hdr.flags & RELCACHE_IMG_CONSTR_GEN_ST) != 0;
-		constr->has_generated_virtual = (hdr.flags & RELCACHE_IMG_CONSTR_GEN_VR) != 0;
-		constr->num_defval = 0;
-		constr->num_check = 0;
-
-		if (hdr.num_defval > 0)
+		if (hdr.flags & RELCACHE_IMG_HAS_CONSTR)
 		{
-			constr->defval = palloc0_array(AttrDefault, hdr.num_defval);
-			for (int i = 0; i < hdr.num_defval; i++)
+			TupleConstr *constr = palloc0_object(TupleConstr);
+
+			relation->rd_att->constr = constr;
+			constr->has_not_null = (hdr.flags & RELCACHE_IMG_CONSTR_NOTNULL) != 0;
+			constr->has_generated_stored = (hdr.flags & RELCACHE_IMG_CONSTR_GEN_ST) != 0;
+			constr->has_generated_virtual = (hdr.flags & RELCACHE_IMG_CONSTR_GEN_VR) != 0;
+			constr->num_defval = 0;
+			constr->num_check = 0;
+
+			if (hdr.num_defval > 0)
 			{
-				uint32		slen;
-
-				if (!rcimg_read_bytes(&cur, end, &constr->defval[i].adnum, sizeof(AttrNumber)) ||
-					!rcimg_read_u32(&cur, end, &slen) || slen == 0)
-					goto fail;
-				constr->defval[i].adbin = (char *) palloc(slen);
-				constr->num_defval = i + 1;
-				if (!rcimg_read_bytes(&cur, end, constr->defval[i].adbin, slen))
-					goto fail;
-			}
-		}
-
-		if (hdr.flags & RELCACHE_IMG_CONSTR_MISSING)
-		{
-			int			natts = relation->rd_att->natts;
-
-			constr->missing = palloc0_array(AttrMissing, Max(natts, 1));
-			for (int i = 0; i < natts; i++)
-			{
-				uint8		present;
-
-				if (!rcimg_read_bytes(&cur, end, &present, sizeof(uint8)))
-					goto fail;
-				if (present)
+				constr->defval = palloc0_array(AttrDefault, hdr.num_defval);
+				for (int i = 0; i < hdr.num_defval; i++)
 				{
-					CompactAttribute *cattr = TupleDescCompactAttr(relation->rd_att, i);
+					uint32		slen;
 
-					if (cattr->attbyval)
-					{
-						if (!rcimg_read_bytes(&cur, end, &constr->missing[i].am_value,
-											  sizeof(Datum)))
-							goto fail;
-						constr->missing[i].am_present = true;
-					}
-					else
-					{
-						uint32		dsz;
-						void	   *dptr;
+					if (!rcimg_read_bytes(&cur, end, &constr->defval[i].adnum, sizeof(AttrNumber)) ||
+						!rcimg_read_u32(&cur, end, &slen) || slen == 0)
+						goto fail;
+					constr->defval[i].adbin = (char *) palloc(slen);
+					constr->num_defval = i + 1;
+					if (!rcimg_read_bytes(&cur, end, constr->defval[i].adbin, slen))
+						goto fail;
+				}
+			}
 
-						if (!rcimg_read_u32(&cur, end, &dsz))
-							goto fail;
-						dptr = palloc(Max(dsz, 1));
-						constr->missing[i].am_value = PointerGetDatum(dptr);
-						constr->missing[i].am_present = true;
-						if (!rcimg_read_bytes(&cur, end, dptr, dsz))
-							goto fail;
+			if (hdr.flags & RELCACHE_IMG_CONSTR_MISSING)
+			{
+				int			natts = relation->rd_att->natts;
+
+				constr->missing = palloc0_array(AttrMissing, Max(natts, 1));
+				for (int i = 0; i < natts; i++)
+				{
+					uint8		present;
+
+					if (!rcimg_read_bytes(&cur, end, &present, sizeof(uint8)))
+						goto fail;
+					if (present)
+					{
+						CompactAttribute *cattr = TupleDescCompactAttr(relation->rd_att, i);
+
+						if (cattr->attbyval)
+						{
+							if (!rcimg_read_bytes(&cur, end, &constr->missing[i].am_value,
+												  sizeof(Datum)))
+								goto fail;
+							constr->missing[i].am_present = true;
+						}
+						else
+						{
+							uint32		dsz;
+							void	   *dptr;
+
+							if (!rcimg_read_u32(&cur, end, &dsz))
+								goto fail;
+							dptr = palloc(Max(dsz, 1));
+							constr->missing[i].am_value = PointerGetDatum(dptr);
+							constr->missing[i].am_present = true;
+							if (!rcimg_read_bytes(&cur, end, dptr, dsz))
+								goto fail;
+						}
 					}
+				}
+			}
+
+			if (hdr.num_check > 0)
+			{
+				constr->check = palloc0_array(ConstrCheck, hdr.num_check);
+				for (int i = 0; i < hdr.num_check; i++)
+				{
+					uint8		flags3[3];
+					uint32		nlen,
+								blen;
+					char	   *ccname;
+
+					if (!rcimg_read_bytes(&cur, end, flags3, sizeof(flags3)))
+						goto fail;
+					constr->check[i].ccenforced = (flags3[0] != 0);
+					constr->check[i].ccvalid = (flags3[1] != 0);
+					constr->check[i].ccnoinherit = (flags3[2] != 0);
+					if (!rcimg_read_u32(&cur, end, &nlen) || nlen == 0)
+						goto fail;
+					ccname = (char *) palloc(nlen);
+					if (!rcimg_read_bytes(&cur, end, ccname, nlen) ||
+						!rcimg_read_u32(&cur, end, &blen) || blen == 0)
+					{
+						pfree(ccname);
+						goto fail;
+					}
+					constr->check[i].ccbin = (char *) MemoryContextAllocExtended(CacheMemoryContext,
+																				 blen,
+																				 MCXT_ALLOC_NO_OOM);
+					if (constr->check[i].ccbin == NULL)
+					{
+						pfree(ccname);
+						goto fail;
+					}
+					constr->check[i].ccname = ccname;
+					constr->num_check = i + 1;
+					if (!rcimg_read_bytes(&cur, end, constr->check[i].ccbin, blen))
+						goto fail;
 				}
 			}
 		}
 
-		if (hdr.num_check > 0)
-		{
-			constr->check = palloc0_array(ConstrCheck, hdr.num_check);
-			for (int i = 0; i < hdr.num_check; i++)
-			{
-				uint8		flags3[3];
-				uint32		nlen,
-							blen;
-				char	   *ccname;
+		relation->rd_toastchunkidtype = InvalidOid;
+		relation->rd_amhandler = hdr.amhandler;
 
-				if (!rcimg_read_bytes(&cur, end, flags3, sizeof(flags3)))
+		if (hdr.flags & RELCACHE_IMG_HAS_OPTIONS)
+		{
+			relation->rd_options = (bytea *) palloc(Max(hdr.options_len, 1));
+			if (!rcimg_read_bytes(&cur, end, relation->rd_options, hdr.options_len))
+				goto fail;
+		}
+
+		if (hdr.flags & RELCACHE_IMG_IS_INDEX)
+		{
+			MemoryContext indexcxt;
+
+			relation->rd_indextuple = (HeapTuple) palloc(HEAPTUPLESIZE + hdr.indextuple_len);
+			relation->rd_indextuple->t_len = hdr.indextuple_len;
+			relation->rd_indextuple->t_self = hdr.indextuple_self;
+			relation->rd_indextuple->t_tableOid = hdr.indextuple_tableOid;
+			relation->rd_indextuple->t_data =
+				(HeapTupleHeader) ((char *) relation->rd_indextuple + HEAPTUPLESIZE);
+			if (!rcimg_read_bytes(&cur, end, relation->rd_indextuple->t_data,
+								  hdr.indextuple_len))
+				goto fail;
+			relation->rd_index = (Form_pg_index) GETSTRUCT(relation->rd_indextuple);
+
+			indexcxt = AllocSetContextCreate(CacheMemoryContext,
+											 "index info",
+											 ALLOCSET_SMALL_SIZES);
+			relation->rd_indexcxt = indexcxt;
+			MemoryContextCopyAndSetIdentifier(indexcxt,
+											  RelationGetRelationName(relation));
+
+			InitIndexAmRoutine(relation);
+
+			relation->rd_opfamily = (Oid *)
+				MemoryContextAllocZero(indexcxt, Max(hdr.indnkeyatts, 1) * sizeof(Oid));
+			relation->rd_opcintype = (Oid *)
+				MemoryContextAllocZero(indexcxt, Max(hdr.indnkeyatts, 1) * sizeof(Oid));
+			if (!rcimg_read_bytes(&cur, end, relation->rd_opfamily,
+								  (Size) hdr.indnkeyatts * sizeof(Oid)) ||
+				!rcimg_read_bytes(&cur, end, relation->rd_opcintype,
+								  (Size) hdr.indnkeyatts * sizeof(Oid)))
+				goto fail;
+
+			if (hdr.amsupport > 0)
+			{
+				Size		nsupport = (Size) hdr.indnatts * hdr.amsupport;
+
+				relation->rd_support = (RegProcedure *)
+					MemoryContextAllocZero(indexcxt, Max(nsupport, 1) * sizeof(RegProcedure));
+				relation->rd_supportinfo = (FmgrInfo *)
+					MemoryContextAllocZero(indexcxt, Max(nsupport, 1) * sizeof(FmgrInfo));
+				if (!rcimg_read_bytes(&cur, end, relation->rd_support,
+									  nsupport * sizeof(RegProcedure)))
 					goto fail;
-				constr->check[i].ccenforced = (flags3[0] != 0);
-				constr->check[i].ccvalid = (flags3[1] != 0);
-				constr->check[i].ccnoinherit = (flags3[2] != 0);
-				if (!rcimg_read_u32(&cur, end, &nlen) || nlen == 0)
+			}
+
+			relation->rd_indcollation = (Oid *)
+				MemoryContextAllocZero(indexcxt, Max(hdr.indnkeyatts, 1) * sizeof(Oid));
+			relation->rd_indoption = (int16 *)
+				MemoryContextAllocZero(indexcxt, Max(hdr.indnkeyatts, 1) * sizeof(int16));
+			if (!rcimg_read_bytes(&cur, end, relation->rd_indcollation,
+								  (Size) hdr.indnkeyatts * sizeof(Oid)) ||
+				!rcimg_read_bytes(&cur, end, relation->rd_indoption,
+								  (Size) hdr.indnkeyatts * sizeof(int16)))
+				goto fail;
+
+			relation->rd_opcoptions = (bytea **)
+				MemoryContextAllocZero(indexcxt, Max(hdr.indnatts, 1) * sizeof(bytea *));
+			for (int i = 0; i < hdr.indnatts; i++)
+			{
+				uint32		olen;
+
+				if (!rcimg_read_u32(&cur, end, &olen))
 					goto fail;
-				ccname = (char *) palloc(nlen);
-				if (!rcimg_read_bytes(&cur, end, ccname, nlen) ||
-					!rcimg_read_u32(&cur, end, &blen) || blen == 0)
+				if (olen > 0)
 				{
-					pfree(ccname);
+					relation->rd_opcoptions[i] = (bytea *) MemoryContextAlloc(indexcxt, olen);
+					if (!rcimg_read_bytes(&cur, end, relation->rd_opcoptions[i], olen))
+						goto fail;
+				}
+			}
+		}
+		else if (RELKIND_HAS_TABLE_AM(relation->rd_rel->relkind) ||
+				 relation->rd_rel->relkind == RELKIND_SEQUENCE)
+		{
+			InitTableAmRoutine(relation);
+		}
+
+		if (hdr.flags & RELCACHE_IMG_INDEX_VALID)
+		{
+			relation->rd_pkindex = hdr.pkindex;
+			relation->rd_ispkdeferrable = (hdr.flags & RELCACHE_IMG_PK_DEFERRABLE) != 0;
+			relation->rd_replidindex = hdr.replidindex;
+			for (uint32 i = 0; i < hdr.num_indexes; i++)
+			{
+				Oid			idxoid;
+
+				if (!rcimg_read_bytes(&cur, end, &idxoid, sizeof(Oid)))
+					goto fail;
+				relation->rd_indexlist = lappend_oid(relation->rd_indexlist, idxoid);
+			}
+			relation->rd_indexvalid = true;
+		}
+
+		if (hdr.flags & RELCACHE_IMG_STAT_VALID)
+		{
+			for (uint32 i = 0; i < hdr.num_stats; i++)
+			{
+				Oid			stxoid;
+
+				if (!rcimg_read_bytes(&cur, end, &stxoid, sizeof(Oid)))
+					goto fail;
+				relation->rd_statlist = lappend_oid(relation->rd_statlist, stxoid);
+			}
+			relation->rd_statvalid = true;
+		}
+
+		if (hdr.flags & RELCACHE_IMG_FKEY_VALID)
+		{
+			for (uint32 i = 0; i < hdr.num_fkeys; i++)
+			{
+				ForeignKeyCacheInfo *fk = palloc_object(ForeignKeyCacheInfo);
+
+				if (!rcimg_read_bytes(&cur, end, fk, sizeof(ForeignKeyCacheInfo)))
+				{
+					pfree(fk);
 					goto fail;
 				}
-				constr->check[i].ccname = ccname;
-				constr->check[i].ccbin = (char *) palloc(blen);
-				constr->num_check = i + 1;
-				if (!rcimg_read_bytes(&cur, end, constr->check[i].ccbin, blen))
-					goto fail;
+				relation->rd_fkeylist = lappend(relation->rd_fkeylist, fk);
 			}
-		}
-	}
-
-	relation->rd_toastchunkidtype = InvalidOid;
-	relation->rd_amhandler = hdr.amhandler;
-
-	if (hdr.flags & RELCACHE_IMG_HAS_OPTIONS)
-	{
-		relation->rd_options = (bytea *) palloc(Max(hdr.options_len, 1));
-		if (!rcimg_read_bytes(&cur, end, relation->rd_options, hdr.options_len))
-			goto fail;
-	}
-
-	if (hdr.flags & RELCACHE_IMG_IS_INDEX)
-	{
-		MemoryContext indexcxt;
-
-		relation->rd_indextuple = (HeapTuple) palloc(HEAPTUPLESIZE + hdr.indextuple_len);
-		relation->rd_indextuple->t_len = hdr.indextuple_len;
-		relation->rd_indextuple->t_self = hdr.indextuple_self;
-		relation->rd_indextuple->t_tableOid = hdr.indextuple_tableOid;
-		relation->rd_indextuple->t_data =
-			(HeapTupleHeader) ((char *) relation->rd_indextuple + HEAPTUPLESIZE);
-		if (!rcimg_read_bytes(&cur, end, relation->rd_indextuple->t_data,
-							  hdr.indextuple_len))
-			goto fail;
-		relation->rd_index = (Form_pg_index) GETSTRUCT(relation->rd_indextuple);
-
-		indexcxt = AllocSetContextCreate(CacheMemoryContext,
-										 "index info",
-										 ALLOCSET_SMALL_SIZES);
-		relation->rd_indexcxt = indexcxt;
-		MemoryContextCopyAndSetIdentifier(indexcxt,
-										  RelationGetRelationName(relation));
-
-		InitIndexAmRoutine(relation);
-
-		relation->rd_opfamily = (Oid *)
-			MemoryContextAllocZero(indexcxt, Max(hdr.indnkeyatts, 1) * sizeof(Oid));
-		relation->rd_opcintype = (Oid *)
-			MemoryContextAllocZero(indexcxt, Max(hdr.indnkeyatts, 1) * sizeof(Oid));
-		if (!rcimg_read_bytes(&cur, end, relation->rd_opfamily,
-							  (Size) hdr.indnkeyatts * sizeof(Oid)) ||
-			!rcimg_read_bytes(&cur, end, relation->rd_opcintype,
-							  (Size) hdr.indnkeyatts * sizeof(Oid)))
-			goto fail;
-
-		if (hdr.amsupport > 0)
-		{
-			Size		nsupport = (Size) hdr.indnatts * hdr.amsupport;
-
-			relation->rd_support = (RegProcedure *)
-				MemoryContextAllocZero(indexcxt, Max(nsupport, 1) * sizeof(RegProcedure));
-			relation->rd_supportinfo = (FmgrInfo *)
-				MemoryContextAllocZero(indexcxt, Max(nsupport, 1) * sizeof(FmgrInfo));
-			if (!rcimg_read_bytes(&cur, end, relation->rd_support,
-								  nsupport * sizeof(RegProcedure)))
-				goto fail;
+			relation->rd_fkeyvalid = true;
 		}
 
-		relation->rd_indcollation = (Oid *)
-			MemoryContextAllocZero(indexcxt, Max(hdr.indnkeyatts, 1) * sizeof(Oid));
-		relation->rd_indoption = (int16 *)
-			MemoryContextAllocZero(indexcxt, Max(hdr.indnkeyatts, 1) * sizeof(int16));
-		if (!rcimg_read_bytes(&cur, end, relation->rd_indcollation,
-							  (Size) hdr.indnkeyatts * sizeof(Oid)) ||
-			!rcimg_read_bytes(&cur, end, relation->rd_indoption,
-							  (Size) hdr.indnkeyatts * sizeof(int16)))
+		if (cur != end)
 			goto fail;
 
-		relation->rd_opcoptions = (bytea **)
-			MemoryContextAllocZero(indexcxt, Max(hdr.indnatts, 1) * sizeof(bytea *));
-		for (int i = 0; i < hdr.indnatts; i++)
-		{
-			uint32		olen;
+		ok = true;
 
-			if (!rcimg_read_u32(&cur, end, &olen))
-				goto fail;
-			if (olen > 0)
+fail:
+		;
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(oldcxt);
+		if (relation != NULL)
+		{
+			if (relation->rd_att == NULL)
 			{
-				relation->rd_opcoptions[i] = (bytea *) MemoryContextAlloc(indexcxt, olen);
-				if (!rcimg_read_bytes(&cur, end, relation->rd_opcoptions[i], olen))
-					goto fail;
+				if (relation->rd_rel != NULL)
+					pfree(relation->rd_rel);
+				pfree(relation);
 			}
+			else
+				RelationDestroyRelation(relation, false);
 		}
+		PG_RE_THROW();
 	}
-	else if (RELKIND_HAS_TABLE_AM(relation->rd_rel->relkind) ||
-			 relation->rd_rel->relkind == RELKIND_SEQUENCE)
-	{
-		InitTableAmRoutine(relation);
-	}
-
-	if (hdr.flags & RELCACHE_IMG_INDEX_VALID)
-	{
-		relation->rd_pkindex = hdr.pkindex;
-		relation->rd_ispkdeferrable = (hdr.flags & RELCACHE_IMG_PK_DEFERRABLE) != 0;
-		relation->rd_replidindex = hdr.replidindex;
-		for (uint32 i = 0; i < hdr.num_indexes; i++)
-		{
-			Oid			idxoid;
-
-			if (!rcimg_read_bytes(&cur, end, &idxoid, sizeof(Oid)))
-				goto fail;
-			relation->rd_indexlist = lappend_oid(relation->rd_indexlist, idxoid);
-		}
-		relation->rd_indexvalid = true;
-	}
-
-	if (hdr.flags & RELCACHE_IMG_STAT_VALID)
-	{
-		for (uint32 i = 0; i < hdr.num_stats; i++)
-		{
-			Oid			stxoid;
-
-			if (!rcimg_read_bytes(&cur, end, &stxoid, sizeof(Oid)))
-				goto fail;
-			relation->rd_statlist = lappend_oid(relation->rd_statlist, stxoid);
-		}
-		relation->rd_statvalid = true;
-	}
-
-	if (hdr.flags & RELCACHE_IMG_FKEY_VALID)
-	{
-		for (uint32 i = 0; i < hdr.num_fkeys; i++)
-		{
-			ForeignKeyCacheInfo *fk = palloc_object(ForeignKeyCacheInfo);
-
-			if (!rcimg_read_bytes(&cur, end, fk, sizeof(ForeignKeyCacheInfo)))
-			{
-				pfree(fk);
-				goto fail;
-			}
-			relation->rd_fkeylist = lappend(relation->rd_fkeylist, fk);
-		}
-		relation->rd_fkeyvalid = true;
-	}
-
-	if (cur != end)
-		goto fail;
+	PG_END_TRY();
 
 	MemoryContextSwitchTo(oldcxt);
+
+	if (!ok)
+	{
+		if (relation->rd_att == NULL)
+		{
+			if (relation->rd_rel != NULL)
+				pfree(relation->rd_rel);
+			pfree(relation);
+		}
+		else
+			RelationDestroyRelation(relation, false);
+		return NULL;
+	}
 
 	RelationInitLockInfo(relation);
 	RelationInitPhysicalAddr(relation);
 	RelationCacheInsert(relation, true);
 	relation->rd_isvalid = true;
 	return relation;
-
-fail:
-	MemoryContextSwitchTo(oldcxt);
-	if (relation->rd_att == NULL)
-	{
-		pfree(relation->rd_rel);
-		pfree(relation);
-		return NULL;
-	}
-	RelationDestroyRelation(relation, false);
-	return NULL;
 }
 
 /*

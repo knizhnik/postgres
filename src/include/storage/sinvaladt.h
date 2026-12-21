@@ -35,6 +35,7 @@ extern void SICleanupQueue(bool callerHasWriteLock, int minFree);
 
 extern bool SharedInvalidHasPendingMessages(void);
 extern uint64 SharedInvalidGetTotalSeq(void);
+extern void SharedInvalidBumpTotalSeq(void);
 extern bool SharedInvalidNeedsShCacheDrain(void);
 extern int	SIGetSharedCacheEntries(SharedInvalidationMessage *data, int datasize);
 extern void SIAdvanceSharedCacheEntries(int n);

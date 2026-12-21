@@ -16,14 +16,24 @@
 
 #include "access/genam.h"
 #include "access/heaptoast.h"
+#include "access/htup_details.h"
+#include "access/parallel.h"
 #include "access/relscan.h"
 #include "access/table.h"
+#include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/catalog.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_collation.h"
+#include "catalog/pg_constraint.h"
+#include "catalog/pg_index.h"
 #include "catalog/pg_namespace.h"
+#include "catalog/pg_operator.h"
+#include "catalog/pg_proc.h"
+#include "catalog/pg_sequence.h"
+#include "catalog/pg_statistic.h"
+#include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "common/pg_prng.h"
@@ -33,16 +43,20 @@
 #include "storage/ipc.h"		/* for on_proc_exit */
 #endif
 #include "storage/lmgr.h"
+#include "storage/procarray.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
 #include "utils/injection_point.h"
 #include "utils/inval.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/relcache.h"
 #include "utils/resowner.h"
 #include "utils/shcache.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
 /*
@@ -1722,48 +1736,63 @@ SearchCatCacheMiss(CatCache *cache,
 
 	if (use_shcache)
 	{
-		if (ct != NULL && !ct->negative && !ct->dead &&
-			CatCacheTupleIsShareable(cache, &ct->tuple))
+		PG_TRY();
 		{
-			typedef struct ShCacheCatTupHdr
+			if (ct != NULL && !ct->negative && !ct->dead &&
+				CatCacheTupleIsShareable(cache, &ct->tuple) &&
+				!ct->dead &&
+				(ct->tuple.t_len < SizeofHeapTupleHeader ||
+				 SharedCacheEnsureTupleHintCommitted(ct->tuple.t_data)))
 			{
-				ItemPointerData t_self;
-				Oid			t_tableOid;
-				uint32		t_len;
-			} ShCacheCatTupHdr;
+				typedef struct ShCacheCatTupHdr
+				{
+					ItemPointerData t_self;
+					Oid			t_tableOid;
+					uint32		t_len;
+				} ShCacheCatTupHdr;
 
-			Size		hdr_sz = MAXALIGN(sizeof(ShCacheCatTupHdr));
-			Size		blob_len = hdr_sz + ct->tuple.t_len;
-			char		stack_blob[512];
-			char	   *blob = (blob_len <= sizeof(stack_blob)) ?
-				stack_blob : (char *) MemoryContextAllocExtended(CurrentMemoryContext,
-																 blob_len,
-																 MCXT_ALLOC_NO_OOM);
+				Size		hdr_sz = MAXALIGN(sizeof(ShCacheCatTupHdr));
+				Size		blob_len = hdr_sz + ct->tuple.t_len;
+				char		stack_blob[512];
+				char	   *blob = (blob_len <= sizeof(stack_blob)) ?
+					stack_blob : (char *) MemoryContextAllocExtended(CurTransactionContext,
+																	 blob_len,
+																	 MCXT_ALLOC_NO_OOM);
 
-			if (blob != NULL)
-			{
-				ShCacheCatTupHdr *hdr = (ShCacheCatTupHdr *) blob;
+				if (blob != NULL)
+				{
+					ShCacheCatTupHdr *hdr = (ShCacheCatTupHdr *) blob;
 
-				memset(blob, 0, hdr_sz);
-				hdr->t_self = ct->tuple.t_self;
-				hdr->t_tableOid = ct->tuple.t_tableOid;
-				hdr->t_len = ct->tuple.t_len;
-				memcpy(blob + hdr_sz, ct->tuple.t_data, ct->tuple.t_len);
+					memset(blob, 0, hdr_sz);
+					hdr->t_self = ct->tuple.t_self;
+					hdr->t_tableOid = ct->tuple.t_tableOid;
+					hdr->t_len = ct->tuple.t_len;
+					memcpy(blob + hdr_sz, ct->tuple.t_data, ct->tuple.t_len);
 
-				SharedCacheFinishLoad(&sh_handle, blob, blob_len, true);
-				if (blob != stack_blob)
-					pfree(blob);
+					SharedCacheFinishLoad(&sh_handle, blob, blob_len, true);
+					if (blob != stack_blob)
+						pfree(blob);
+				}
+				else
+				{
+					SharedCacheAbortLoad(&sh_handle);
+				}
 			}
 			else
 			{
+				/*
+				 * Negative, unhintable, or session-temp entry: keep in L1
+				 * only
+				 */
 				SharedCacheAbortLoad(&sh_handle);
 			}
 		}
-		else
+		PG_CATCH();
 		{
-			/* Negative or session-temp entry: keep in L1 only */
 			SharedCacheAbortLoad(&sh_handle);
+			PG_RE_THROW();
 		}
+		PG_END_TRY();
 	}
 
 	/*
@@ -2317,33 +2346,44 @@ SearchCatCacheList(CatCache *cache,
 	/* Publish only once the list is pinned and owned by the resowner */
 	if (use_shcache)
 	{
-		bool		shareable = (!cl->dead && cl->ordered && cl->n_members > 0);
-
-		for (int m = 0; shareable && m < cl->n_members; m++)
+		PG_TRY();
 		{
-			if (!CatCacheTupleIsShareable(cache, &cl->members[m]->tuple))
-				shareable = false;
-		}
+			bool		shareable = (!cl->dead && cl->ordered && cl->n_members > 0);
 
-		if (shareable)
-		{
-			Size		blob_len = 0;
-			void	   *blob = CatCacheSerializeList(cl, &blob_len);
-
-			if (blob != NULL)
+			for (int m = 0; shareable && m < cl->n_members; m++)
 			{
-				SharedCacheFinishLoad(&sh_handle, blob, blob_len, true);
-				pfree(blob);
+				if (!CatCacheTupleIsShareable(cache, &cl->members[m]->tuple))
+					shareable = false;
+			}
+			if (cl->dead)
+				shareable = false;
+
+			if (shareable)
+			{
+				Size		blob_len = 0;
+				void	   *blob = CatCacheSerializeList(cl, &blob_len);
+
+				if (blob != NULL)
+				{
+					SharedCacheFinishLoad(&sh_handle, blob, blob_len, true);
+					pfree(blob);
+				}
+				else
+				{
+					SharedCacheAbortLoad(&sh_handle);
+				}
 			}
 			else
 			{
 				SharedCacheAbortLoad(&sh_handle);
 			}
 		}
-		else
+		PG_CATCH();
 		{
 			SharedCacheAbortLoad(&sh_handle);
+			PG_RE_THROW();
 		}
+		PG_END_TRY();
 	}
 
 	CACHE_elog(DEBUG2, "SearchCatCacheList(%s): made list of %d members",
@@ -2501,6 +2541,20 @@ CatalogCacheCreateEntryInternal(CatCache *cache, HeapTuple ntp, Datum *arguments
 		memcpy((char *) ct->tuple.t_data,
 			   (const char *) dtp->t_data,
 			   dtp->t_len);
+		if (!from_shared &&
+			ct->tuple.t_len >= SizeofHeapTupleHeader &&
+			!HeapTupleHeaderXminCommitted(ct->tuple.t_data) &&
+			!HeapTupleHeaderXminFrozen(ct->tuple.t_data) &&
+			!HistoricSnapshotActive() &&
+			!IsInParallelMode() &&
+			!IsParallelWorker())
+		{
+			TransactionId raw_xmin = HeapTupleHeaderGetRawXmin(ct->tuple.t_data);
+
+			if (!TransactionIdIsNormal(raw_xmin) ||
+				!TransactionIdIsCurrentTransactionId(raw_xmin))
+				ct->tuple.t_data->t_infomask |= HEAP_XMIN_COMMITTED;
+		}
 
 		if (dtp != ntp)
 			heap_freetuple(dtp);
@@ -2714,17 +2768,28 @@ CatCacheEncodeSharedKey(CatCache *cache, int nkeys, const Datum *arguments,
 	Size		needed = 1;		/* 1 byte for nkeys */
 	struct varlena *detoasted[CATCACHE_MAXKEYS] = {NULL};
 	bool		free_detoasted[CATCACHE_MAXKEYS] = {false};
+	MemoryContext oldcxt;
 	char	   *buf;
 	char	   *p;
 
-	if (cache->id < 0 || cache->id >= SysCacheSize)
+	if (!IsSystemCatCache(cache))
 		return false;
 
-	/* Skip L2 for probes targeting our own session-local pg_temp namespace */
+	/* Skip L2 for probes targeting our own session-local pg_temp objects */
 	switch (cache->id)
 	{
 		case NAMESPACEOID:
 			if (isTempOrTempToastNamespace(DatumGetObjectId(arguments[0])))
+				return false;
+			break;
+		case RELOID:
+		case ATTNAME:
+		case ATTNUM:
+		case INDEXRELID:
+		case STATRELATTINH:
+		case SEQRELID:
+			if (RelCacheRelationPersistence(DatumGetObjectId(arguments[0])) ==
+				RELPERSISTENCE_TEMP)
 				return false;
 			break;
 		case RELNAMENSP:
@@ -2756,6 +2821,7 @@ CatCacheEncodeSharedKey(CatCache *cache, int nkeys, const Datum *arguments,
 			break;
 	}
 
+	oldcxt = MemoryContextSwitchTo(CurTransactionContext);
 	for (int k = 0; k < nkeys; k++)
 	{
 		Oid			keytype = TupleDescAttr(cache->cc_tupdesc,
@@ -2806,6 +2872,7 @@ CatCacheEncodeSharedKey(CatCache *cache, int nkeys, const Datum *arguments,
 				break;
 		}
 	}
+	MemoryContextSwitchTo(oldcxt);
 
 	if (needed > 60000)
 	{
@@ -2819,7 +2886,7 @@ CatCacheEncodeSharedKey(CatCache *cache, int nkeys, const Datum *arguments,
 		buf = stackbuf;
 	else
 	{
-		buf = (char *) MemoryContextAllocExtended(CurrentMemoryContext,
+		buf = (char *) MemoryContextAllocExtended(CurTransactionContext,
 												  needed, MCXT_ALLOC_NO_OOM);
 		if (buf == NULL)
 		{
@@ -2923,23 +2990,164 @@ CatCacheEncodeSharedKey(CatCache *cache, int nkeys, const Datum *arguments,
  * invalidations remove them when the objects are dropped.
  */
 static bool
+CatCacheNamespaceIsShareable(Oid nspoid)
+{
+	HeapTuple	tp;
+	Form_pg_namespace nspform;
+	bool		shareable;
+
+	if (!OidIsValid(nspoid) || nspoid < FirstNormalObjectId)
+		return true;
+	if (isTempOrTempToastNamespace(nspoid))
+		return false;
+	if (!IsTransactionState() || IsBootstrapProcessingMode())
+		return false;
+
+	tp = SearchSysCache1(NAMESPACEOID, ObjectIdGetDatum(nspoid));
+	if (!HeapTupleIsValid(tp))
+		return false;
+	nspform = (Form_pg_namespace) GETSTRUCT(tp);
+	shareable = (strncmp(NameStr(nspform->nspname), "pg_temp_", 8) != 0 &&
+				 strncmp(NameStr(nspform->nspname), "pg_toast_temp_", 14) != 0);
+	ReleaseSysCache(tp);
+	return shareable;
+}
+
+static bool
+CatCacheRelIsShareable(Oid relid)
+{
+	char		relpersistence;
+
+	if (!OidIsValid(relid) || relid < FirstNormalObjectId)
+		return true;
+
+	relpersistence = RelCacheRelationPersistence(relid);
+	if (relpersistence == '\0')
+	{
+		HeapTuple	tp;
+
+		if (!IsTransactionState() || IsBootstrapProcessingMode())
+			return false;
+		tp = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+		if (!HeapTupleIsValid(tp))
+			return false;
+		relpersistence = ((Form_pg_class) GETSTRUCT(tp))->relpersistence;
+		ReleaseSysCache(tp);
+	}
+	return relpersistence != '\0' && relpersistence != RELPERSISTENCE_TEMP;
+}
+
+static bool
 CatCacheTupleIsShareable(CatCache *cache, HeapTuple tup)
 {
-	if (cache->cc_reloid == RelationRelationId)
+	switch (cache->cc_reloid)
 	{
-		Form_pg_class relform = (Form_pg_class) GETSTRUCT(tup);
+		case RelationRelationId:
+			{
+				Form_pg_class relform = (Form_pg_class) GETSTRUCT(tup);
 
-		if (relform->relpersistence == RELPERSISTENCE_TEMP)
-			return false;
-	}
-	else if (cache->cc_reloid == NamespaceRelationId)
-	{
-		Form_pg_namespace nspform = (Form_pg_namespace) GETSTRUCT(tup);
+				if (relform->relpersistence == RELPERSISTENCE_TEMP ||
+					!CatCacheNamespaceIsShareable(relform->relnamespace))
+					return false;
+				break;
+			}
+		case NamespaceRelationId:
+			{
+				Form_pg_namespace nspform = (Form_pg_namespace) GETSTRUCT(tup);
 
-		if (isTempOrTempToastNamespace(nspform->oid) ||
-			strncmp(NameStr(nspform->nspname), "pg_temp_", 8) == 0 ||
-			strncmp(NameStr(nspform->nspname), "pg_toast_temp_", 14) == 0)
-			return false;
+				if (isTempOrTempToastNamespace(nspform->oid) ||
+					strncmp(NameStr(nspform->nspname), "pg_temp_", 8) == 0 ||
+					strncmp(NameStr(nspform->nspname), "pg_toast_temp_", 14) == 0)
+					return false;
+				break;
+			}
+		case TypeRelationId:
+			{
+				Form_pg_type typform = (Form_pg_type) GETSTRUCT(tup);
+
+				if (!CatCacheNamespaceIsShareable(typform->typnamespace) ||
+					!CatCacheRelIsShareable(typform->typrelid))
+					return false;
+				break;
+			}
+		case ConstraintRelationId:
+			{
+				Form_pg_constraint conform = (Form_pg_constraint) GETSTRUCT(tup);
+
+				if (!CatCacheNamespaceIsShareable(conform->connamespace) ||
+					!CatCacheRelIsShareable(conform->conrelid) ||
+					!CatCacheRelIsShareable(conform->conindid))
+					return false;
+				break;
+			}
+		case ProcedureRelationId:
+			{
+				Form_pg_proc procform = (Form_pg_proc) GETSTRUCT(tup);
+
+				if (!CatCacheNamespaceIsShareable(procform->pronamespace))
+					return false;
+				break;
+			}
+		case OperatorRelationId:
+			{
+				Form_pg_operator oprform = (Form_pg_operator) GETSTRUCT(tup);
+
+				if (!CatCacheNamespaceIsShareable(oprform->oprnamespace))
+					return false;
+				break;
+			}
+		case CollationRelationId:
+			{
+				Form_pg_collation collform = (Form_pg_collation) GETSTRUCT(tup);
+
+				if (!CatCacheNamespaceIsShareable(collform->collnamespace))
+					return false;
+				break;
+			}
+		case StatisticExtRelationId:
+			{
+				Form_pg_statistic_ext stxform = (Form_pg_statistic_ext) GETSTRUCT(tup);
+
+				if (!CatCacheNamespaceIsShareable(stxform->stxnamespace) ||
+					!CatCacheRelIsShareable(stxform->stxrelid))
+					return false;
+				break;
+			}
+		case AttributeRelationId:
+			{
+				Form_pg_attribute attform = (Form_pg_attribute) GETSTRUCT(tup);
+
+				if (!CatCacheRelIsShareable(attform->attrelid))
+					return false;
+				break;
+			}
+		case IndexRelationId:
+			{
+				Form_pg_index idxform = (Form_pg_index) GETSTRUCT(tup);
+
+				if (!CatCacheRelIsShareable(idxform->indexrelid) ||
+					!CatCacheRelIsShareable(idxform->indrelid))
+					return false;
+				break;
+			}
+		case StatisticRelationId:
+			{
+				Form_pg_statistic statform = (Form_pg_statistic) GETSTRUCT(tup);
+
+				if (!CatCacheRelIsShareable(statform->starelid))
+					return false;
+				break;
+			}
+		case SequenceRelationId:
+			{
+				Form_pg_sequence seqform = (Form_pg_sequence) GETSTRUCT(tup);
+
+				if (!CatCacheRelIsShareable(seqform->seqrelid))
+					return false;
+				break;
+			}
+		default:
+			break;
 	}
 
 	return true;
@@ -3006,7 +3214,7 @@ CatCacheSerializeList(CatCList *cl, Size *len_out)
 
 	if (!AllocSizeIsValid(total))
 		return NULL;
-	buf = (char *) MemoryContextAllocExtended(CurrentMemoryContext,
+	buf = (char *) MemoryContextAllocExtended(CurTransactionContext,
 											  total, MCXT_ALLOC_NO_OOM);
 	if (buf == NULL)
 		return NULL;
@@ -3026,6 +3234,13 @@ CatCacheSerializeList(CatCList *cl, Size *len_out)
 		mhdr->t_self = ct->tuple.t_self;
 		mhdr->t_tableOid = ct->tuple.t_tableOid;
 		mhdr->t_len = ct->tuple.t_len;
+		if (ct->tuple.t_len >= SizeofHeapTupleHeader &&
+			!SharedCacheEnsureTupleHintCommitted(ct->tuple.t_data))
+		{
+			pfree(buf);
+			*len_out = 0;
+			return NULL;
+		}
 		p += mhdr_sz;
 		memcpy(p, ct->tuple.t_data, ct->tuple.t_len);
 		p += MAXALIGN(ct->tuple.t_len);
@@ -3047,7 +3262,7 @@ CatCacheMaterializeSharedList(CatCache *cache, int nkeys, Datum *arguments,
 	bool		ordered = (lhdr->ordered != 0);
 	List	   *volatile ctlist = NIL;
 	ListCell   *ctlist_item;
-	CatCList   *cl = NULL;
+	CatCList   *volatile cl = NULL;
 	CatCTup    *ct;
 	MemoryContext oldcxt;
 	dlist_head *lbucket;
@@ -3101,7 +3316,9 @@ CatCacheMaterializeSharedList(CatCache *cache, int nkeys, Datum *arguments,
 
 			p += MAXALIGN(mhdr->t_len);
 
+			oldcxt = MemoryContextSwitchTo(CurTransactionContext);
 			ctlist = lappend(ctlist, ct);
+			MemoryContextSwitchTo(oldcxt);
 			ct->refcount++;
 		}
 
@@ -3111,13 +3328,25 @@ CatCacheMaterializeSharedList(CatCache *cache, int nkeys, Datum *arguments,
 
 		oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
 		cl = (CatCList *)
-			palloc(offsetof(CatCList, members) + nmembers * sizeof(CatCTup *));
+			palloc0(offsetof(CatCList, members) + nmembers * sizeof(CatCTup *));
 		CatCacheCopyKeys(cache->cc_tupdesc, nkeys, cache->cc_keyno,
 						 arguments, cl->keys);
 		MemoryContextSwitchTo(oldcxt);
 	}
 	PG_CATCH();
 	{
+		if (cl != NULL)
+		{
+			for (i = 0; i < nkeys; i++)
+			{
+				int			attnum = cache->cc_keyno[i];
+
+				if (cl->keys[i] != (Datum) 0 &&
+					!TupleDescCompactAttr(cache->cc_tupdesc, attnum - 1)->attbyval)
+					pfree(DatumGetPointer(cl->keys[i]));
+			}
+			pfree(cl);
+		}
 		foreach(ctlist_item, ctlist)
 		{
 			ct = (CatCTup *) lfirst(ctlist_item);

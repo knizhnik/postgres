@@ -107,6 +107,7 @@
 #include "utils/builtins.h"
 #include "utils/injection_point.h"
 #include "utils/memutils.h"
+#include "utils/shcache.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
 
@@ -1593,6 +1594,9 @@ FinishPreparedTransaction(const char *gid, bool isCommit)
 									   abortstats,
 									   gid);
 
+	if (isCommit && hdr->ninvalmsgs > 0)
+		SharedCacheEnterInvalGap();
+
 	ProcArrayRemove(proc, latestXid);
 
 	/*
@@ -1640,11 +1644,14 @@ FinishPreparedTransaction(const char *gid, bool isCommit)
 	 */
 	if (isCommit)
 	{
+		INJECTION_POINT("twophase-commit-before-invalidation", NULL);
 		if (hdr->initfileinval)
 			RelationCacheInitFilePreInvalidate();
 		SendSharedInvalidMessages(invalmsgs, hdr->ninvalmsgs);
 		if (hdr->initfileinval)
 			RelationCacheInitFilePostInvalidate();
+		if (hdr->ninvalmsgs > 0)
+			SharedCacheExitInvalGap();
 	}
 
 	/*

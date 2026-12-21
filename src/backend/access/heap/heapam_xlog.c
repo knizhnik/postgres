@@ -19,8 +19,10 @@
 #include "access/visibilitymap.h"
 #include "access/xlog.h"
 #include "access/xlogutils.h"
+#include "catalog/catalog.h"
 #include "storage/freespace.h"
 #include "storage/standby.h"
+#include "utils/shcache.h"
 
 /*
  * Clear visibility map bits for a single heap block during heap redo.
@@ -263,6 +265,11 @@ heap_xlog_prune_freeze(XLogReaderState *record)
 		 */
 		UnlockReleaseBuffer(buffer);
 	}
+
+	if ((xlrec.flags & XLHP_HAS_FREEZE_PLANS) &&
+		(rlocator.dbOid == InvalidOid ||
+		 rlocator.relNumber < FirstNormalObjectId))
+		SharedCacheInvalidateAll();
 
 	/*
 	 * Now read and update the VM block.
@@ -1276,6 +1283,9 @@ heap_xlog_inplace(XLogReaderState *record)
 		PageSetLSN(page, lsn);
 		MarkBufferDirty(buffer);
 	}
+	if (xlrec->nmsgs > 0)
+		SharedCacheEnterInvalGap();
+
 	if (BufferIsValid(buffer))
 		UnlockReleaseBuffer(buffer);
 
@@ -1284,6 +1294,9 @@ heap_xlog_inplace(XLogReaderState *record)
 										 xlrec->relcacheInitFileInval,
 										 xlrec->dbId,
 										 xlrec->tsId);
+
+	if (xlrec->nmsgs > 0)
+		SharedCacheExitInvalGap();
 }
 
 void

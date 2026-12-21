@@ -51,27 +51,26 @@ SendSharedInvalidMessages(const SharedInvalidationMessage *msgs, int n)
 
 /*
  * Counters for messages copied out of sinvaladt.c into messages[] that are
- * not dispatched yet.  They are file-scope so that
- * SharedInvalidHasBufferedMessages() can see them.  We use volatile to
- * prevent bugs if a compiler doesn't realize that recursion is a possibility.
+ * not dispatched yet, plus active ReceiveSharedInvalidMessages() recursion
+ * depth.  They are file-scope so that SharedInvalidHasBufferedMessages() can
+ * keep the shared L2 cache out of use until local invalidation or reset
+ * processing has completely finished (including the final message of a batch
+ * and resetFunction()).  We use volatile to prevent bugs if a compiler
+ * doesn't realize that recursion is a possibility.
  */
 static volatile int nextmsg = 0;
 static volatile int nummsgs = 0;
+static volatile int sinval_dispatch_depth = 0;
+static volatile int sinval_reset_depth = 0;
+static volatile bool sinval_force_reset = false;
 
-/*
- * True while some messages copied out of the shared queue have not been
- * dispatched yet.  SharedCacheCanUse() uses this to keep the shared L2 cache
- * out of use until they are.  nextmsg is advanced before a message is
- * dispatched, so the flag clears while the last message is being dispatched.
- * That is safe: the earlier catalog and snapshot messages of the batch have
- * already invalidated the catalog snapshot and the local syscaches, and the
- * next shared cache lookup drains the whole batch into L2 before it reads or
- * stamps anything, so nothing older than the batch can be read or published.
- */
 bool
 SharedInvalidHasBufferedMessages(void)
 {
-	return nextmsg < nummsgs;
+	return sinval_dispatch_depth > 0 ||
+		sinval_reset_depth > 0 ||
+		sinval_force_reset ||
+		nextmsg < nummsgs;
 }
 
 /*
@@ -97,67 +96,112 @@ ReceiveSharedInvalidMessages(void (*invalFunction) (SharedInvalidationMessage *m
 #define MAXINVALMSGS 32
 	static SharedInvalidationMessage messages[MAXINVALMSGS];
 
-	/* Deal with any messages still pending from an outer recursion */
-	while (nextmsg < nummsgs)
+	sinval_dispatch_depth++;
+	PG_TRY();
 	{
-		SharedInvalidationMessage msg = messages[nextmsg++];
-
-		SharedInvalidMessageCounter++;
-		invalFunction(&msg);
-	}
-
-	do
-	{
-		int			getResult;
-
-		nextmsg = nummsgs = 0;
-
-		/* Try to get some more messages */
-		getResult = SIGetDataEntries(messages, MAXINVALMSGS);
-
-		if (getResult < 0)
+		for (;;)
 		{
-			/* got a reset message */
-			elog(DEBUG4, "cache state reset");
-			SharedInvalidMessageCounter++;
-			resetFunction();
-			break;				/* nothing more to do */
-		}
+			/*
+			 * If an earlier ReceiveSharedInvalidMessages() call failed
+			 * mid-way (e.g. query cancel inside RelationRebuildRelation)
+			 * after consuming messages or resetState from SISeg, force a full
+			 * local cache reset before resuming normal invalidation
+			 * processing.
+			 */
+			if (unlikely(sinval_force_reset) && sinval_reset_depth == 0)
+			{
+				sinval_force_reset = false;
+				nextmsg = nummsgs = 0;
+				SharedInvalidMessageCounter++;
+				sinval_reset_depth = sinval_dispatch_depth;
+				resetFunction();
+				sinval_reset_depth = 0;
+			}
 
-		/* Process them, being wary that a recursive call might eat some */
-		nextmsg = 0;
-		nummsgs = getResult;
+			/* Deal with any messages still pending from an outer recursion */
+			while (nextmsg < nummsgs)
+			{
+				SharedInvalidationMessage msg = messages[nextmsg++];
 
-		while (nextmsg < nummsgs)
-		{
-			SharedInvalidationMessage msg = messages[nextmsg++];
+				SharedInvalidMessageCounter++;
+				invalFunction(&msg);
+			}
 
-			SharedInvalidMessageCounter++;
-			invalFunction(&msg);
+			do
+			{
+				int			getResult;
+
+				nextmsg = nummsgs = 0;
+
+				/* Try to get some more messages */
+				getResult = SIGetDataEntries(messages, MAXINVALMSGS);
+
+				if (getResult < 0)
+				{
+					/* got a reset message */
+					elog(DEBUG4, "cache state reset");
+					SharedInvalidMessageCounter++;
+					sinval_reset_depth = sinval_dispatch_depth;
+					resetFunction();
+					sinval_reset_depth = 0;
+					break;		/* nothing more to do */
+				}
+
+				/*
+				 * Process them, being wary that a recursive call might eat
+				 * some
+				 */
+				nextmsg = 0;
+				nummsgs = getResult;
+
+				while (nextmsg < nummsgs)
+				{
+					SharedInvalidationMessage msg = messages[nextmsg++];
+
+					SharedInvalidMessageCounter++;
+					invalFunction(&msg);
+				}
+
+				/*
+				 * We only need to loop if the last SIGetDataEntries call
+				 * (which might have been within a recursive call) returned a
+				 * full buffer.
+				 */
+			} while (nummsgs == MAXINVALMSGS);
+
+			if (likely(!sinval_force_reset) || sinval_reset_depth != 0)
+				break;
 		}
 
 		/*
-		 * We only need to loop if the last SIGetDataEntries call (which might
-		 * have been within a recursive call) returned a full buffer.
+		 * We are now caught up.  If we received a catchup signal, call
+		 * SICleanupQueue().  This is not so much because we need to flush
+		 * dead messages right now, as that we want to pass on the catchup
+		 * signal to the next slowest backend.  "Daisy chaining" the catchup
+		 * signal this way avoids creating spikes in system load for what
+		 * should be just a background maintenance activity.
+		 *
+		 * SICleanupQueue() resets catchupInterruptPending, unless we got
+		 * signaled again in the meanwhile.
 		 */
-	} while (nummsgs == MAXINVALMSGS);
-
-	/*
-	 * We are now caught up.  If we received a catchup signal, call
-	 * SICleanupQueue().  This is not so much because we need to flush dead
-	 * messages right now, as that we want to pass on the catchup signal to
-	 * the next slowest backend.  "Daisy chaining" the catchup signal this way
-	 * avoids creating spikes in system load for what should be just a
-	 * background maintenance activity.
-	 *
-	 * SICleanupQueue() resets catchupInterruptPending, unless we got signaled
-	 * again in the meanwhile.
-	 */
-	if (catchupInterruptPending)
-	{
-		elog(DEBUG4, "sinval catchup complete, cleaning queue");
-		SICleanupQueue(false, 0);
+		if (catchupInterruptPending)
+		{
+			elog(DEBUG4, "sinval catchup complete, cleaning queue");
+			SICleanupQueue(false, 0);
+		}
 	}
+	PG_CATCH();
+	{
+		sinval_force_reset = true;
+		if (sinval_reset_depth == sinval_dispatch_depth)
+			sinval_reset_depth = 0;
+		nextmsg = 0;
+		nummsgs = 0;
+		sinval_dispatch_depth--;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	sinval_dispatch_depth--;
 }
 
 

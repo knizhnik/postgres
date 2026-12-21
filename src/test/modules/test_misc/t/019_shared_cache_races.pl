@@ -108,9 +108,25 @@ sub paused_session
 	return ($s, $pid);
 }
 
+# Number of waits on the injection point that have started and finished.
+# They are updated exactly when a wait begins and ends, unlike the wait event
+# in pg_stat_activity, which a woken backend keeps showing until it notices the
+# wakeup (up to the back-off limit of the injection point wait loop).
+sub wait_stats
+{
+	my ($point) = @_;
+	my $r = $node->safe_psql('postgres',
+		"SELECT entered, \"left\" FROM injection_points_wait_stats('$point')");
+	return split(/\|/, $r);
+}
+
 # Wait until the backend is paused at the point (return 1) or has finished
 # the given query (return 0).  An idle backend only counts as finished if its
 # last query is the awaited one, since the query may not have started yet.
+#
+# A pause is a wait that has started and not finished, so a backend that was
+# woken but has not yet left the wait does not count.  Callers that wake a
+# backend must use wake(), which returns only after the wait has finished.
 sub wait_paused
 {
 	my ($pid, $point, $query) = @_;
@@ -120,8 +136,9 @@ sub wait_paused
 	         FROM pg_stat_activity WHERE pid = $pid";
 	for (1 .. 600)
 	{
+		my ($entered, $left) = wait_stats($point);
 		my $r = $node->safe_psql('postgres', $q);
-		return 1 if $r eq 't';
+		return 1 if $r eq 't' && $entered > $left;
 		return 0 if $r eq 'f';
 		usleep(50_000);
 	}
@@ -147,11 +164,23 @@ sub detach_point
 	$node->psql('postgres', "SELECT injection_points_detach('$point')");
 }
 
+# Wake the backend waiting at the point, and return once it has left the wait.
+# Only one backend may be waiting at the point.
 sub wake
 {
 	my ($point) = @_;
+	my (undef, $left_before) = wait_stats($point);
+
 	$node->safe_psql('postgres',
 		"SELECT injection_points_wakeup('$point')");
+
+	for (1 .. 600)
+	{
+		my (undef, $left) = wait_stats($point);
+		return if $left > $left_before;
+		usleep(50_000);
+	}
+	die "backend did not leave the wait at $point after wakeup";
 }
 
 # ---------------------------------------------------------------------------

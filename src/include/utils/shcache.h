@@ -90,10 +90,18 @@ typedef struct ShCacheStats
 /* GUC: soft limit on shared L2 cache size, in kB (0 = disabled) */
 extern PGDLLIMPORT int shared_cache_max_size;
 
+struct HeapTupleHeaderData;
+
 extern void SharedCacheInitBackend(void);
 extern bool SharedCacheCanUse(void);
 extern void SharedCacheSyncInvalidations(void);
 extern void SharedCacheTakeStamp(ShCacheStamp *stamp);
+extern void SharedCacheEnterInvalGap(void);
+extern void SharedCacheExitInvalGap(void);
+extern void SharedCacheInvalidateAll(void);
+extern void SharedCacheMarkHistoricTaint(void);
+extern void SharedCacheClearHistoricTaint(void);
+extern bool SharedCacheEnsureTupleHintCommitted(struct HeapTupleHeaderData *tup_hdr);
 
 extern ShCacheLookupResult SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 														Oid db_id,

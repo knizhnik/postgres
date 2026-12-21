@@ -70,6 +70,18 @@ AS 'MODULE_PATHNAME', 'injection_points_wakeup'
 LANGUAGE C STRICT PARALLEL UNSAFE;
 
 --
+-- injection_points_wait_stats()
+--
+-- Number of waits on the injection point that have started and finished.
+-- A wait is in progress while entered > left.
+--
+CREATE FUNCTION injection_points_wait_stats(IN point_name TEXT,
+    OUT entered bigint, OUT "left" bigint)
+RETURNS record
+AS 'MODULE_PATHNAME', 'injection_points_wait_stats'
+LANGUAGE C STRICT PARALLEL UNSAFE;
+
+--
 -- injection_points_set_local()
 --
 -- Trigger switch to link any future injection points attached to the

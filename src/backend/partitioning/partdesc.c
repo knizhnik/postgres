@@ -152,7 +152,11 @@ RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 	PartitionDesc partdesc;
 	bool		is_omit = false;
 
-	if (PartDescIsShareable(rel) && SharedCacheCanUse())
+	if ((!omit_detached ||
+		 rel->rd_partdesc == NULL ||
+		 !rel->rd_partdesc->detached_exist) &&
+		PartDescIsShareable(rel) &&
+		SharedCacheCanUse())
 	{
 		void	   *sh_data = NULL;
 		Size		sh_len = 0;
@@ -667,7 +671,7 @@ pdimg_alloc(Size len)
 {
 	if (!AllocSizeIsValid(len))
 		return NULL;
-	return (char *) MemoryContextAllocExtended(CurrentMemoryContext, len,
+	return (char *) MemoryContextAllocExtended(CurTransactionContext, len,
 											   MCXT_ALLOC_NO_OOM);
 }
 
@@ -677,6 +681,8 @@ PartDescIsShareable(Relation rel)
 	if (rel == NULL ||
 		!rel->rd_isvalid ||
 		rel->rd_isnailed ||
+		rel->rd_partkey == NULL ||
+		rel->rd_partkey_amproc_gen != RelCacheGetAmprocGen() ||
 		RelationGetRelid(rel) < FirstNormalObjectId ||
 		IsSharedRelation(RelationGetRelid(rel)) ||
 		rel->rd_rel->relisshared ||
