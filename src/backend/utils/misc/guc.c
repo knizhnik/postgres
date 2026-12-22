@@ -42,6 +42,7 @@
 #include "parser/scansup.h"
 #include "port/pg_bitutils.h"
 #include "storage/fd.h"
+#include "common/hashfn.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
 #include "tcop/tcopprot.h"
@@ -223,6 +224,9 @@ static HTAB *guc_hashtab;		/* entries are GUCHashEntrys */
  */
 static dlist_head guc_nondef_list;	/* list of variables that have source
 									 * different from PGC_S_DEFAULT */
+
+static bool plan_guc_hash_dirty = true;
+static uint64 plan_guc_hash_cached[2] = {0, 0};
 static slist_head guc_stack_list;	/* list of variables that have non-NULL
 									 * stack */
 static slist_head guc_report_list;	/* list of variables that have the
@@ -1998,6 +2002,7 @@ ResetAllOptions(void)
 		set_guc_source(gconf, gconf->reset_source);
 		gconf->scontext = gconf->reset_scontext;
 		gconf->srole = gconf->reset_srole;
+		plan_guc_hash_dirty = true;
 
 		if ((gconf->flags & GUC_REPORT) && !(gconf->status & GUC_NEEDS_REPORT))
 		{
@@ -2030,6 +2035,7 @@ set_guc_source(struct config_generic *gconf, GucSource newsource)
 	}
 	/* Now update the source field */
 	gconf->source = newsource;
+	plan_guc_hash_dirty = true;
 }
 
 
@@ -2431,6 +2437,8 @@ AtEOXact_GUC(bool isCommit, int nestLevel)
 			pfree(stack);
 
 			/* Report new value if we changed it */
+			if (changed)
+				plan_guc_hash_dirty = true;
 			if (changed && (gconf->flags & GUC_REPORT) &&
 				!(gconf->status & GUC_NEEDS_REPORT))
 			{
@@ -4184,6 +4192,9 @@ set_config_with_handle(const char *name, config_handle *handle,
 			}
 	}
 
+	if (changeVal)
+		plan_guc_hash_dirty = true;
+
 	if (changeVal && (record->flags & GUC_REPORT) &&
 		!(record->status & GUC_NEEDS_REPORT))
 	{
@@ -5345,6 +5356,204 @@ get_explain_guc_options(int *num)
 	}
 
 	return result;
+}
+
+/*
+ * Provably planner-irrelevant GUCs that commonly differ across sessions.
+ * Everything else (including DateStyle, TimeZone, extension GUCs, cost GUCs,
+ * enable_* GUCs, work_mem, etc.) is hashed conservatively.
+ */
+static bool
+guc_ignored_for_plan_cache(const char *name)
+{
+	static const char *const ignored[] = {
+		"application_name",
+		"client_min_messages",
+		"cluster_name",
+		"commit_delay",
+		"commit_siblings",
+		"idle_in_transaction_session_timeout",
+		"idle_session_timeout",
+		"lock_timeout",
+		"log_duration",
+		"log_lock_waits",
+		"log_min_duration_sample",
+		"log_min_duration_statement",
+		"log_min_error_statement",
+		"log_min_messages",
+		"log_parameter_max_length",
+		"log_parameter_max_length_on_error",
+		"log_statement",
+		"log_statement_sample_rate",
+		"log_temp_files",
+		"plan_cache_max_size",
+		"plan_cache_mode",
+		"role",
+		"search_path",
+		"session_authorization",
+		"shared_plan_cache",
+		"shcache_max_size",
+		"statement_timeout",
+		"synchronous_commit",
+		"transaction_timeout",
+	};
+	int			lo = 0;
+	int			hi = lengthof(ignored) - 1;
+
+	while (lo <= hi)
+	{
+		int			mid = (lo + hi) / 2;
+		int			cmp = strcmp(name, ignored[mid]);
+
+		if (cmp == 0)
+			return true;
+		if (cmp < 0)
+			hi = mid - 1;
+		else
+			lo = mid + 1;
+	}
+	return false;
+}
+
+/*
+ * GetPlanCacheGucHash
+ *		Return a cached 128-bit order-independent hash of all non-default
+ *		planner-relevant GUC values in the current session.  Recomputed only
+ *		when a GUC has changed since the last call.
+ */
+void
+GetPlanCacheGucHash(uint64 hash_out[2])
+{
+	if (unlikely(plan_guc_hash_dirty))
+	{
+		uint64		acc0 = 0x243f6a8885a308d3ULL;
+		uint64		acc1 = 0x13198a2e03707344ULL;
+		uint64		count = 0;
+		dlist_iter	iter;
+
+		dlist_foreach(iter, &guc_nondef_list)
+		{
+			struct config_generic *conf = dlist_container(struct config_generic,
+														  nondef_link, iter.cur);
+			bool		modified = false;
+			uint64		h0;
+			uint64		h1;
+			Size		namelen;
+			const unsigned char *valbytes = NULL;
+			int			vallen = 0;
+			int64		ival = 0;
+			double		dval = 0.0;
+
+			/* Postmaster-fixed settings are identical across all backends */
+			if (conf->context == PGC_POSTMASTER)
+				continue;
+
+			if (guc_ignored_for_plan_cache(conf->name))
+				continue;
+
+			switch (conf->vartype)
+			{
+				case PGC_BOOL:
+					{
+						struct config_bool *lconf = &conf->_bool;
+
+						modified = (lconf->boot_val != *(lconf->variable));
+						ival = *(lconf->variable) ? 1 : 0;
+						valbytes = (const unsigned char *) &ival;
+						vallen = sizeof(ival);
+					}
+					break;
+
+				case PGC_INT:
+					{
+						struct config_int *lconf = &conf->_int;
+
+						modified = (lconf->boot_val != *(lconf->variable));
+						ival = *(lconf->variable);
+						valbytes = (const unsigned char *) &ival;
+						vallen = sizeof(ival);
+					}
+					break;
+
+				case PGC_REAL:
+					{
+						struct config_real *lconf = &conf->_real;
+
+						dval = *(lconf->variable);
+						modified = (lconf->boot_val != dval);
+						if (dval == 0.0)
+							dval = 0.0; /* normalize -0.0 */
+						valbytes = (const unsigned char *) &dval;
+						vallen = sizeof(dval);
+					}
+					break;
+
+				case PGC_STRING:
+					{
+						struct config_string *lconf = &conf->_string;
+						const char *cur = *(lconf->variable);
+
+						if (lconf->boot_val == NULL && cur == NULL)
+							modified = false;
+						else if (lconf->boot_val == NULL || cur == NULL)
+							modified = true;
+						else
+							modified = (strcmp(lconf->boot_val, cur) != 0);
+
+						if (cur != NULL)
+						{
+							valbytes = (const unsigned char *) cur;
+							vallen = (int) strlen(cur);
+						}
+						else
+						{
+							valbytes = (const unsigned char *) "";
+							vallen = 0;
+						}
+					}
+					break;
+
+				case PGC_ENUM:
+					{
+						struct config_enum *lconf = &conf->_enum;
+
+						modified = (lconf->boot_val != *(lconf->variable));
+						ival = *(lconf->variable);
+						valbytes = (const unsigned char *) &ival;
+						vallen = sizeof(ival);
+					}
+					break;
+
+				default:
+					elog(ERROR, "unexpected GUC type: %d", conf->vartype);
+			}
+
+			if (!modified)
+				continue;
+
+			namelen = strlen(conf->name);
+			h0 = hash_bytes_extended((const unsigned char *) conf->name,
+									 (int) namelen, 0x9e3779b97f4a7c15ULL);
+			h1 = hash_bytes_extended((const unsigned char *) conf->name,
+									 (int) namelen, 0xbf58476d1ce4e5b9ULL);
+			h0 = hash_bytes_extended(valbytes, vallen, h0 ^ (uint64) conf->vartype);
+			h1 = hash_bytes_extended(valbytes, vallen, h1 ^ ((uint64) conf->vartype << 32));
+
+			/* Order-independent accumulation */
+			acc0 += h0;
+			acc1 += h1;
+			count++;
+		}
+
+		plan_guc_hash_cached[0] = hash_bytes_extended((const unsigned char *) &acc0,
+													  sizeof(acc0), count ^ acc1);
+		plan_guc_hash_cached[1] = hash_bytes_extended((const unsigned char *) &acc1,
+													  sizeof(acc1), (count << 1) ^ acc0);
+		plan_guc_hash_dirty = false;
+	}
+
+	hash_out[0] = plan_guc_hash_cached[0];
+	hash_out[1] = plan_guc_hash_cached[1];
 }
 
 /*

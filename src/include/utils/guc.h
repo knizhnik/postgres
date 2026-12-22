@@ -487,6 +487,9 @@ extern Size EstimateGUCStateSpace(void);
 extern void SerializeGUCState(Size maxsize, char *start_address);
 extern void RestoreGUCState(void *gucstate);
 
+/* Cached 128-bit hash of non-default planner-relevant GUCs */
+extern void GetPlanCacheGucHash(uint64 hash_out[2]);
+
 /* Functions exported by guc_funcs.c */
 extern void ExecSetVariableStmt(VariableSetStmt *stmt, bool isTopLevel);
 extern char *ExtractSetVariableArgs(VariableSetStmt *stmt);
