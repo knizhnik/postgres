@@ -1368,6 +1368,9 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 			 */
 			customplan = choose_custom_plan(plansource, boundParams);
 
+			if (customplan)
+				ReleaseGenericPlan(plansource);
+
 			/*
 			 * If we choose to plan again, we need to re-copy the query_list,
 			 * since the planner probably scribbled on it.  We can force
