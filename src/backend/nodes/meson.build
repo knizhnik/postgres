@@ -19,6 +19,7 @@ backend_sources += files(
 nodefunc_sources = files(
   'copyfuncs.c',
   'equalfuncs.c',
+  'flatcopyfuncs.c',
   'queryjumblefuncs.c',
   'outfuncs.c',
   'readfuncs.c',
