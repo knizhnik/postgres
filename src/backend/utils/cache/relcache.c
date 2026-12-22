@@ -3427,8 +3427,8 @@ Datum
 pg_cache_stats(PG_FUNCTION_ARGS)
 {
 	TupleDesc	tupdesc;
-	Datum		values[20];
-	bool		nulls[20] = {false};
+	Datum		values[22];
+	bool		nulls[22] = {false};
 	uint64		cbytes,
 				cloads,
 				cevict,
@@ -3467,6 +3467,8 @@ pg_cache_stats(PG_FUNCTION_ARGS)
 	values[17] = Int64GetDatum((int64) shstats.rel_misses);
 	values[18] = Int64GetDatum((int64) shstats.evictions);
 	values[19] = Int64GetDatum((int64) shstats.invals);
+	values[20] = Int64GetDatum((int64) shstats.plan_hits);
+	values[21] = Int64GetDatum((int64) shstats.plan_misses);
 
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }

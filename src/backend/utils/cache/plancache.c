@@ -61,8 +61,10 @@
 
 #include "access/transam.h"
 #include "catalog/namespace.h"
+#include "common/hashfn.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
+#include "nodes/flatcopy.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/analyze.h"
@@ -71,10 +73,12 @@
 #include "tcop/pquery.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
+#include "utils/guc.h"
 #include "utils/inval.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
 #include "utils/rls.h"
+#include "utils/shcache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -158,6 +162,7 @@ ResourceOwnerForgetPlanCacheRef(ResourceOwner owner, CachedPlan *plan)
 /* GUC parameter */
 int			plan_cache_mode = PLAN_CACHE_MODE_AUTO;
 int			plan_cache_max_size = 0;
+bool		shared_plan_cache = true;
 
 /*
  * InitPlanCache: initialize module during InitPostgres.
@@ -1467,6 +1472,475 @@ cached_plan_cost(CachedPlan *plan, bool include_planner)
  * Note: if any replanning activity is required, the caller's memory context
  * is used for that work.
  */
+/*
+ * Shared L2 generic plan cache payload format.
+ */
+#define SHARED_PLAN_PAYLOAD_MAGIC	0x53504C4E	/* "SPLN" */
+
+typedef struct SharedPlanDep
+{
+	uint16		bucket;
+	uint16		pad[3];
+	uint64		epoch;
+} SharedPlanDep;
+
+typedef struct SharedPlanPayloadHeader
+{
+	uint32		magic;
+	uint16		ndep;
+	uint8		depends_on_role;
+	uint8		pad;
+	uint64		plan_role_epoch;
+	double		generic_cost;
+	uint32		flat_len;
+	uint32		pad2;
+} SharedPlanPayloadHeader;
+
+StaticAssertDecl(sizeof(SharedPlanPayloadHeader) == MAXALIGN(sizeof(SharedPlanPayloadHeader)),
+				 "SharedPlanPayloadHeader must be MAXALIGN'd");
+StaticAssertDecl(sizeof(SharedPlanDep) == MAXALIGN(sizeof(SharedPlanDep)),
+				 "SharedPlanDep must be MAXALIGN'd");
+
+/*
+ * Build an exact lookup key for a generic CachedPlan in the shared L2 cache.
+ * Returns false if this plansource is not eligible for L2 sharing.
+ */
+static bool
+BuildSharedPlanKey(CachedPlanSource *plansource, QueryEnvironment *queryEnv,
+				   char *stack_buf, Size stack_cap,
+				   char **key_out, uint16 *key_len_out, uint32 *hash_out)
+{
+	Oid			tempNs;
+	Oid			tempToastNs;
+	uint64		guc_hash[2];
+	Oid			role_id;
+	uint32		flags;
+	uint32		nparams;
+	uint32		nschemas;
+	uint32		nrels;
+	uint32		ninvals;
+	uint32		natts;
+	const char *qstr;
+	Size		qlen;
+	Size		full_qlen;
+	Size		need;
+	char	   *buf;
+	char	   *p;
+	ListCell   *lc;
+
+	if (!shared_plan_cache || !SharedCacheCanUse())
+		return false;
+	if (!plansource->is_saved || plansource->is_oneshot || !plansource->is_valid)
+		return false;
+	if (plansource->parserSetup != NULL || queryEnv != NULL)
+		return false;
+	if (plansource->query_string == NULL || plansource->search_path == NULL)
+		return false;
+	if (!StmtPlanRequiresRevalidation(plansource))
+		return false;
+
+	/* Never share plans from a backend with temporary objects */
+	GetTempNamespaceState(&tempNs, &tempToastNs);
+	if (OidIsValid(tempNs))
+		return false;
+
+	/* Slice multi-statement query_string to this statement's exact range */
+	qstr = plansource->query_string;
+	full_qlen = strlen(qstr);
+	qlen = full_qlen;
+	if (plansource->raw_parse_tree != NULL &&
+		plansource->raw_parse_tree->stmt_location >= 0 &&
+		plansource->raw_parse_tree->stmt_len > 0 &&
+		(Size) plansource->raw_parse_tree->stmt_location +
+		(Size) plansource->raw_parse_tree->stmt_len <= full_qlen)
+	{
+		qstr += plansource->raw_parse_tree->stmt_location;
+		qlen = (Size) plansource->raw_parse_tree->stmt_len;
+	}
+
+	nparams = (uint32) plansource->num_params;
+	nschemas = (uint32) list_length(plansource->search_path->schemas);
+	nrels = (uint32) list_length(plansource->relationOids);
+	ninvals = (uint32) list_length(plansource->invalItems);
+	natts = (plansource->resultDesc != NULL) ? (uint32) plansource->resultDesc->natts : 0;
+
+	need = sizeof(guc_hash) + sizeof(Oid) + sizeof(int) + sizeof(uint32) * 7 +
+		(Size) nparams * sizeof(Oid) +
+		(Size) nschemas * sizeof(Oid) +
+		(Size) nrels * sizeof(Oid) +
+		(Size) ninvals * (sizeof(int32) + sizeof(uint32)) +
+		(Size) natts * (sizeof(Oid) + sizeof(int32)) +
+		qlen;
+
+	if (need > PG_UINT16_MAX)
+		return false;
+
+	if (need <= stack_cap)
+		buf = stack_buf;
+	else
+		buf = (char *) palloc(need);
+
+	GetPlanCacheGucHash(guc_hash);
+	role_id = GetUserId();
+	flags = (plansource->search_path->addCatalog ? 1U : 0U) |
+		(plansource->search_path->addTemp ? 2U : 0U) |
+		(plansource->dependsOnRLS ? 4U : 0U);
+
+	p = buf;
+	memcpy(p, guc_hash, sizeof(guc_hash));
+	p += sizeof(guc_hash);
+	memcpy(p, &role_id, sizeof(role_id));
+	p += sizeof(role_id);
+	memcpy(p, &plansource->cursor_options, sizeof(plansource->cursor_options));
+	p += sizeof(plansource->cursor_options);
+	memcpy(p, &flags, sizeof(flags));
+	p += sizeof(flags);
+	memcpy(p, &nparams, sizeof(nparams));
+	p += sizeof(nparams);
+	memcpy(p, &nschemas, sizeof(nschemas));
+	p += sizeof(nschemas);
+	memcpy(p, &nrels, sizeof(nrels));
+	p += sizeof(nrels);
+	memcpy(p, &ninvals, sizeof(ninvals));
+	p += sizeof(ninvals);
+	memcpy(p, &natts, sizeof(natts));
+	p += sizeof(natts);
+	{
+		uint32		qlen32 = (uint32) qlen;
+
+		memcpy(p, &qlen32, sizeof(qlen32));
+		p += sizeof(qlen32);
+	}
+
+	if (nparams > 0)
+	{
+		memcpy(p, plansource->param_types, (Size) nparams * sizeof(Oid));
+		p += (Size) nparams * sizeof(Oid);
+	}
+	foreach(lc, plansource->search_path->schemas)
+	{
+		Oid			oid = lfirst_oid(lc);
+
+		memcpy(p, &oid, sizeof(Oid));
+		p += sizeof(Oid);
+	}
+	foreach(lc, plansource->relationOids)
+	{
+		Oid			oid = lfirst_oid(lc);
+
+		memcpy(p, &oid, sizeof(Oid));
+		p += sizeof(Oid);
+	}
+	foreach(lc, plansource->invalItems)
+	{
+		PlanInvalItem *item = (PlanInvalItem *) lfirst(lc);
+		int32		cid = (int32) item->cacheId;
+		uint32		hv = item->hashValue;
+
+		memcpy(p, &cid, sizeof(cid));
+		p += sizeof(cid);
+		memcpy(p, &hv, sizeof(hv));
+		p += sizeof(hv);
+	}
+	for (uint32 i = 0; i < natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(plansource->resultDesc, i);
+		Oid			typid = att->atttypid;
+		int32		typmod = att->atttypmod;
+
+		memcpy(p, &typid, sizeof(typid));
+		p += sizeof(typid);
+		memcpy(p, &typmod, sizeof(typmod));
+		p += sizeof(typmod);
+	}
+	if (qlen > 0)
+	{
+		memcpy(p, qstr, qlen);
+		p += qlen;
+	}
+
+	Assert((Size) (p - buf) == need);
+
+	*key_out = buf;
+	*key_len_out = (uint16) need;
+	*hash_out = hash_bytes((const unsigned char *) buf, (int) need);
+	return true;
+}
+
+static bool
+SharedPlanDepsStillValid(const SharedPlanPayloadHeader *hdr,
+						 const SharedPlanDep *deps)
+{
+	if (hdr->depends_on_role &&
+		SharedCachePlanReadRoleEpoch() != hdr->plan_role_epoch)
+		return false;
+
+	for (uint16 i = 0; i < hdr->ndep; i++)
+	{
+		if (SharedCachePlanReadDepEpoch(deps[i].bucket) != deps[i].epoch)
+			return false;
+	}
+	return true;
+}
+
+static inline void
+SharedPlanAddDepBucket(uint16 bucket, uint64 seen[16],
+					   SharedPlanDep *deps, uint16 *ndep)
+{
+	uint64		mask = (uint64) 1 << (bucket & 63);
+	int			word = bucket >> 6;
+
+	if ((seen[word] & mask) != 0)
+		return;
+	seen[word] |= mask;
+	deps[*ndep].bucket = bucket;
+	deps[*ndep].pad[0] = 0;
+	deps[*ndep].pad[1] = 0;
+	deps[*ndep].pad[2] = 0;
+	deps[*ndep].epoch = SharedCachePlanReadDepEpoch(bucket);
+	(*ndep)++;
+}
+
+/*
+ * Attempt to restore a generic CachedPlan from an SHCACHE_FOUND payload.
+ * Returns a valid, executor-locked CachedPlan on success (after calling
+ * SharedCacheConfirmHitInstall), or NULL on stale/race failure.
+ */
+static CachedPlan *
+RestoreSharedPlan(CachedPlanSource *plansource,
+				  const void *payload, Size payload_len,
+				  const ShCacheLoadHandle *handle,
+				  double *generic_cost_out,
+				  bool *stale_deps_out)
+{
+	const SharedPlanPayloadHeader *hdr;
+	const SharedPlanDep *deps;
+	const FlatNodeImage *flat_img;
+	Size		deps_bytes;
+	MemoryContext plan_context;
+	MemoryContext oldcxt = CurrentMemoryContext;
+	List	   *plist;
+	CachedPlan *plan;
+
+	*stale_deps_out = false;
+
+	if (payload_len < sizeof(SharedPlanPayloadHeader))
+	{
+		SharedCacheRejectHitInstall(handle);
+		return NULL;
+	}
+	hdr = (const SharedPlanPayloadHeader *) payload;
+	if (hdr->magic != SHARED_PLAN_PAYLOAD_MAGIC || hdr->ndep > 1024)
+	{
+		SharedCacheRejectHitInstall(handle);
+		return NULL;
+	}
+
+	deps_bytes = (Size) hdr->ndep * sizeof(SharedPlanDep);
+	if (sizeof(SharedPlanPayloadHeader) + deps_bytes + (Size) hdr->flat_len != payload_len)
+	{
+		SharedCacheRejectHitInstall(handle);
+		return NULL;
+	}
+
+	deps = (const SharedPlanDep *) ((const char *) payload + sizeof(SharedPlanPayloadHeader));
+	flat_img = (const FlatNodeImage *) ((const char *) deps + deps_bytes);
+
+	if (!SharedPlanDepsStillValid(hdr, deps))
+	{
+		SharedCacheRejectHitInstall(handle);
+		*stale_deps_out = true;
+		return NULL;
+	}
+
+	plan_context = AllocSetContextCreate(CurrentMemoryContext,
+										 "CachedPlan",
+										 ALLOCSET_START_SMALL_SIZES);
+	MemoryContextCopyAndSetIdentifier(plan_context, plansource->query_string);
+
+	PG_TRY();
+	{
+		plist = (List *) FlatNodeRestore(flat_img, hdr->flat_len, plan_context);
+		plan = (CachedPlan *) MemoryContextAlloc(plan_context, sizeof(CachedPlan));
+		plan->magic = CACHEDPLAN_MAGIC;
+		plan->stmt_list = plist;
+		plan->planRoleId = GetUserId();
+		plan->dependsOnRole = (hdr->depends_on_role != 0);
+		plan->saved_xmin = InvalidTransactionId;
+		plan->refcount = 0;
+		plan->context = plan_context;
+		plan->is_oneshot = false;
+		plan->is_saved = false;
+		plan->is_valid = true;
+		plan->generation = ++(plansource->generation);
+
+		/*
+		 * Acquire executor locks on all tables/indexes/partitions referenced
+		 * by the restored plan, then re-verify invalidation state in case DDL
+		 * committed while we waited for locks.
+		 */
+		AcquireExecutorLocks(plan->stmt_list, true);
+		SharedCacheSyncInvalidations();
+
+		if (!plansource->is_valid || !SharedPlanDepsStillValid(hdr, deps))
+		{
+			AcquireExecutorLocks(plan->stmt_list, false);
+			SharedCacheRejectHitInstall(handle);
+			MemoryContextSwitchTo(oldcxt);
+			MemoryContextDelete(plan_context);
+			*stale_deps_out = true;
+			return NULL;
+		}
+
+		if (!SharedCacheConfirmHitInstall(handle))
+		{
+			AcquireExecutorLocks(plan->stmt_list, false);
+			MemoryContextSwitchTo(oldcxt);
+			MemoryContextDelete(plan_context);
+			return NULL;
+		}
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(oldcxt);
+		MemoryContextDelete(plan_context);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	*generic_cost_out = hdr->generic_cost;
+	return plan;
+}
+
+/*
+ * Serialize and publish a newly built generic CachedPlan to the shared L2 cache.
+ */
+static void
+PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
+				  double generic_cost, ShCacheLoadHandle *handle)
+{
+	Size		max_flat;
+	Size		flat_len = 0;
+	FlatNodeImage *flat_img;
+	uint64		seen[16];
+	SharedPlanDep deps[1024];
+	uint16		ndep = 0;
+	ListCell   *lc;
+	ListCell   *lc2;
+	Size		deps_bytes;
+	Size		total_len;
+	char	   *payload;
+	SharedPlanPayloadHeader *hdr;
+
+	if (!plansource->is_valid ||
+		TransactionIdIsValid(plan->saved_xmin) ||
+		plan->stmt_list == NIL)
+	{
+		SharedCacheAbortLoad(handle);
+		return;
+	}
+
+	max_flat = SharedCacheMaxPlanPayloadBytes();
+	if (max_flat <= sizeof(SharedPlanPayloadHeader))
+	{
+		SharedCacheAbortLoad(handle);
+		return;
+	}
+	max_flat -= sizeof(SharedPlanPayloadHeader);
+
+	flat_img = FlatNodeSerialize(plan->stmt_list, max_flat, &flat_len);
+	if (flat_img == NULL)
+	{
+		SharedCacheAbortLoad(handle);
+		return;
+	}
+
+	memset(seen, 0, sizeof(seen));
+
+	foreach(lc, plansource->relationOids)
+		SharedPlanAddDepBucket(SharedCachePlanRelBucket(lfirst_oid(lc)),
+							   seen, deps, &ndep);
+
+	foreach(lc, plansource->invalItems)
+	{
+		PlanInvalItem *item = (PlanInvalItem *) lfirst(lc);
+
+		SharedPlanAddDepBucket(SharedCachePlanObjBucket(item->cacheId,
+														item->hashValue),
+							   seen, deps, &ndep);
+	}
+
+	if (plansource->resultDesc != NULL)
+	{
+		for (int i = 0; i < plansource->resultDesc->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(plansource->resultDesc, i);
+
+			if (att->atttypid >= FirstUnpinnedObjectId)
+			{
+				uint32		hv = GetSysCacheHashValue1(TYPEOID,
+													   ObjectIdGetDatum(att->atttypid));
+
+				SharedPlanAddDepBucket(SharedCachePlanObjBucket(TYPEOID, hv),
+									   seen, deps, &ndep);
+			}
+		}
+	}
+
+	foreach(lc, plan->stmt_list)
+	{
+		PlannedStmt *pstmt = lfirst_node(PlannedStmt, lc);
+
+		if (pstmt->commandType == CMD_UTILITY)
+			continue;
+
+		foreach(lc2, pstmt->relationOids)
+			SharedPlanAddDepBucket(SharedCachePlanRelBucket(lfirst_oid(lc2)),
+								   seen, deps, &ndep);
+
+		foreach(lc2, pstmt->invalItems)
+		{
+			PlanInvalItem *item = (PlanInvalItem *) lfirst(lc2);
+
+			SharedPlanAddDepBucket(SharedCachePlanObjBucket(item->cacheId,
+															item->hashValue),
+								   seen, deps, &ndep);
+		}
+	}
+
+	deps_bytes = (Size) ndep * sizeof(SharedPlanDep);
+	total_len = sizeof(SharedPlanPayloadHeader) + deps_bytes + flat_len;
+
+	payload = (char *) MemoryContextAllocExtended(CurrentMemoryContext,
+												  total_len,
+												  MCXT_ALLOC_NO_OOM);
+	if (payload == NULL)
+	{
+		pfree(flat_img);
+		SharedCacheAbortLoad(handle);
+		return;
+	}
+
+	hdr = (SharedPlanPayloadHeader *) payload;
+	hdr->magic = SHARED_PLAN_PAYLOAD_MAGIC;
+	hdr->ndep = ndep;
+	hdr->depends_on_role = plan->dependsOnRole ? 1 : 0;
+	hdr->pad = 0;
+	hdr->plan_role_epoch = plan->dependsOnRole ? SharedCachePlanReadRoleEpoch() : 0;
+	hdr->generic_cost = generic_cost;
+	hdr->flat_len = (uint32) flat_len;
+	hdr->pad2 = 0;
+
+	if (deps_bytes > 0)
+		memcpy(payload + sizeof(SharedPlanPayloadHeader), deps, deps_bytes);
+	memcpy(payload + sizeof(SharedPlanPayloadHeader) + deps_bytes,
+		   flat_img, flat_len);
+
+	SharedCacheFinishLoad(handle, payload, total_len, true);
+	pfree(payload);
+	pfree(flat_img);
+}
+
 CachedPlan *
 GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 			  ResourceOwner owner, QueryEnvironment *queryEnv)
@@ -1499,8 +1973,96 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 		}
 		else
 		{
-			/* Build a new generic plan */
-			plan = BuildCachedPlan(plansource, qlist, NULL, queryEnv);
+			char		key_stack[1024];
+			char	   *key_buf = NULL;
+			uint16		key_len = 0;
+			uint32		key_hash = 0;
+			ShCacheLoadHandle sh_handle;
+			bool		sh_need_publish = false;
+			bool		sh_hit = false;
+			double		sh_generic_cost = -1;
+
+			if (BuildSharedPlanKey(plansource, queryEnv,
+								   key_stack, sizeof(key_stack),
+								   &key_buf, &key_len, &key_hash))
+			{
+				void	   *sh_payload = NULL;
+				Size		sh_payload_len = 0;
+				ShCacheLookupResult sh_res;
+
+				sh_res = SharedCacheLookupOrBeginLoad(SHCACHE_KIND_PLAN,
+													  MyDatabaseId, 0,
+													  key_hash,
+													  key_buf, key_len,
+													  &sh_payload,
+													  &sh_payload_len,
+													  &sh_handle);
+				if (sh_res == SHCACHE_FOUND)
+				{
+					bool		stale_deps = false;
+
+					plan = RestoreSharedPlan(plansource, sh_payload, sh_payload_len,
+											 &sh_handle, &sh_generic_cost,
+											 &stale_deps);
+					pfree(sh_payload);
+					if (plan != NULL)
+					{
+						sh_hit = true;
+					}
+					else if (stale_deps)
+					{
+						SharedCacheInvalidateKey(SHCACHE_KIND_PLAN,
+												 MyDatabaseId, 0,
+												 key_hash, key_buf, key_len);
+						sh_payload = NULL;
+						sh_payload_len = 0;
+						sh_res = SharedCacheLookupOrBeginLoad(SHCACHE_KIND_PLAN,
+															  MyDatabaseId, 0,
+															  key_hash,
+															  key_buf, key_len,
+															  &sh_payload,
+															  &sh_payload_len,
+															  &sh_handle);
+						if (sh_res == SHCACHE_FOUND)
+						{
+							SharedCacheRejectHitInstall(&sh_handle);
+							pfree(sh_payload);
+						}
+						else if (sh_res == SHCACHE_MISS_LOAD)
+							sh_need_publish = true;
+					}
+				}
+				else if (sh_res == SHCACHE_MISS_LOAD)
+				{
+					sh_need_publish = true;
+				}
+
+				if (key_buf != key_stack)
+					pfree(key_buf);
+			}
+
+			if (!sh_hit)
+			{
+				if (sh_need_publish)
+				{
+					PG_TRY();
+					{
+						plan = BuildCachedPlan(plansource, qlist, NULL, queryEnv);
+					}
+					PG_CATCH();
+					{
+						SharedCacheAbortLoadOnError(&sh_handle);
+						PG_RE_THROW();
+					}
+					PG_END_TRY();
+				}
+				else
+				{
+					/* Build a new generic plan */
+					plan = BuildCachedPlan(plansource, qlist, NULL, queryEnv);
+				}
+			}
+
 			/* Just make real sure plansource->gplan is clear */
 			ReleaseGenericPlan(plansource);
 			/* Link the new generic plan into the plansource */
@@ -1521,7 +2083,10 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 									   MemoryContextGetParent(plansource->context));
 			}
 			/* Update generic_cost whenever we make a new generic plan */
-			plansource->generic_cost = cached_plan_cost(plan, false);
+			if (sh_hit)
+				plansource->generic_cost = sh_generic_cost;
+			else
+				plansource->generic_cost = cached_plan_cost(plan, false);
 
 			/*
 			 * If, based on the now-known value of generic_cost, we'd not have
@@ -1533,6 +2098,15 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 			 * plan.
 			 */
 			customplan = choose_custom_plan(plansource, boundParams);
+
+			if (sh_need_publish)
+			{
+				if (!customplan)
+					PublishSharedPlan(plansource, plan,
+									  plansource->generic_cost, &sh_handle);
+				else
+					SharedCacheAbortLoad(&sh_handle);
+			}
 
 			if (customplan)
 				ReleaseGenericPlan(plansource);

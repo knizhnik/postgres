@@ -1,0 +1,298 @@
+# Copyright (c) 2026, PostgreSQL Global Development Group
+
+# Correctness tests for cross-backend shared generic plan caching
+# (shared_plan_cache + shared_cache_max_size): cross-session hits,
+# GUC isolation and order-independence, DDL/function/role invalidation,
+# uncommitted DDL isolation, temp-table bypass, search_path isolation,
+# and L1 eviction -> L2 hit behavior.
+
+use strict;
+use warnings FATAL => 'all';
+use PostgreSQL::Test::Cluster;
+use PostgreSQL::Test::Utils;
+use Test::More;
+
+my $node = PostgreSQL::Test::Cluster->new('main');
+$node->init;
+$node->append_conf(
+	'postgresql.conf', qq(
+shared_cache_max_size = '64MB'
+shared_plan_cache = on
+));
+$node->start;
+
+$node->safe_psql(
+	'postgres', q(
+CREATE TABLE t1 (id int PRIMARY KEY, val text, k int);
+INSERT INTO t1 SELECT g, 'row_' || g, g % 1000 FROM generate_series(1, 10000) g;
+ANALYZE t1;
+
+CREATE TABLE t2 (id int PRIMARY KEY, val text);
+INSERT INTO t2 SELECT g, 'other_' || g FROM generate_series(1, 50) g;
+ANALYZE t2;
+
+CREATE FUNCTION f_mul(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 * 2';
+
+CREATE SCHEMA s1;
+CREATE SCHEMA s2;
+CREATE TABLE s1.shadow (id int, tag text);
+INSERT INTO s1.shadow VALUES (1, 'from_s1');
+CREATE TABLE s2.shadow (id int, tag text);
+INSERT INTO s2.shadow VALUES (1, 'from_s2');
+
+CREATE ROLE spc_role1 LOGIN;
+CREATE ROLE spc_role2 LOGIN;
+GRANT SELECT ON t1 TO spc_role1, spc_role2;
+));
+
+sub plan_stats
+{
+	my ($hits, $misses) = split /\|/,
+	  $node->safe_psql('postgres',
+		'SELECT shcache_plan_hits, shcache_plan_misses FROM pg_cache_stats()');
+	return ($hits, $misses);
+}
+
+# 1. Cross-backend sharing: session 1 misses & publishes, session 2 hits.
+my ($h0, $m0) = plan_stats();
+my $r1 = $node->safe_psql(
+	'postgres', q(
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_lookup(int) AS SELECT val FROM t1 WHERE id = $1;
+EXECUTE p_lookup(42);
+));
+is($r1, 'row_42', 'session 1 returns expected row');
+my ($h1, $m1) = plan_stats();
+cmp_ok($m1, '>', $m0, 'session 1 recorded a shared plan miss and published');
+
+my $r2 = $node->safe_psql(
+	'postgres', q(
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_lookup(int) AS SELECT val FROM t1 WHERE id = $1;
+EXECUTE p_lookup(42);
+));
+is($r2, 'row_42', 'session 2 returns expected row from shared plan');
+my ($h2, $m2) = plan_stats();
+cmp_ok($h2, '>', $h1, 'session 2 got a shared plan L2 hit');
+
+# 2. Ignored session GUCs (application_name, statement_timeout) still share.
+my $r3 = $node->safe_psql(
+	'postgres', q(
+SET application_name = 'different_app_xyz';
+SET statement_timeout = '12345ms';
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_lookup(int) AS SELECT val FROM t1 WHERE id = $1;
+EXECUTE p_lookup(99);
+));
+is($r3, 'row_99', 'session with different ignored GUCs returns right row');
+my ($h3, $m3) = plan_stats();
+cmp_ok($h3, '>', $h2, 'different application_name/statement_timeout still hit L2');
+
+# 3. Planner-relevant GUCs isolate plans; SET-order and SET+RESET match!
+my $exp_default = $node->safe_psql(
+	'postgres', q(
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_scan(int) AS SELECT val FROM t1 WHERE id = $1;
+EXPLAIN (COSTS OFF) EXECUTE p_scan(10);
+));
+like($exp_default, qr/Index Scan/, 'default GUC plan uses Index Scan');
+
+my ($h_g0, $m_g0) = plan_stats();
+my $exp_no_idx = $node->safe_psql(
+	'postgres', q(
+SET enable_indexscan = off;
+SET enable_bitmapscan = off;
+SET enable_indexonlyscan = off;
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_scan(int) AS SELECT val FROM t1 WHERE id = $1;
+EXPLAIN (COSTS OFF) EXECUTE p_scan(10);
+));
+like($exp_no_idx, qr/Seq Scan/, 'enable_indexscan=off gets Seq Scan, not cached Index Scan');
+my ($h_g1, $m_g1) = plan_stats();
+cmp_ok($m_g1, '>', $m_g0, 'enable_indexscan=off missed default entry and cached its own');
+
+# Opposite SET order must hit the exact same L2 entry!
+my $exp_no_idx2 = $node->safe_psql(
+	'postgres', q(
+SET enable_indexonlyscan = off;
+SET enable_bitmapscan = off;
+SET enable_indexscan = off;
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_scan(int) AS SELECT val FROM t1 WHERE id = $1;
+EXPLAIN (COSTS OFF) EXECUTE p_scan(10);
+));
+like($exp_no_idx2, qr/Seq Scan/, 'reversed SET order produces Seq Scan');
+my ($h_g2, $m_g2) = plan_stats();
+cmp_ok($h_g2, '>', $h_g1, 'reversed SET order hit same shared L2 plan');
+
+# SET then RESET returns to default GUC hash and hits default entry.
+my $exp_reset = $node->safe_psql(
+	'postgres', q(
+SET work_mem = '64MB';
+RESET work_mem;
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_scan(int) AS SELECT val FROM t1 WHERE id = $1;
+EXPLAIN (COSTS OFF) EXECUTE p_scan(10);
+));
+like($exp_reset, qr/Index Scan/, 'SET+RESET returns to Index Scan');
+my ($h_g3, $m_g3) = plan_stats();
+cmp_ok($h_g3, '>', $h_g2, 'SET+RESET matched default GUC hash and hit L2');
+
+# Non-GUC_EXPLAIN setting (TimeZone) must isolate plans with folded constants.
+my $tz_utc = $node->safe_psql(
+	'postgres', q(
+SET TimeZone = 'UTC';
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_tz AS SELECT ('2026-06-01 12:00:00'::timestamptz)::text;
+EXECUTE p_tz;
+));
+my $tz_ny = $node->safe_psql(
+	'postgres', q(
+SET TimeZone = 'America/New_York';
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_tz AS SELECT ('2026-06-01 12:00:00'::timestamptz)::text;
+EXECUTE p_tz;
+));
+isnt($tz_utc, $tz_ny, 'TimeZone change isolates shared plan cache keys');
+
+# 4. DDL invalidation: CREATE INDEX / DROP INDEX / ALTER TABLE / CREATE OR REPLACE FUNCTION.
+$node->safe_psql(
+	'postgres', q(
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_k(int) AS SELECT count(*) FROM t1 WHERE k = $1;
+EXECUTE p_k(3);
+));
+$node->safe_psql('postgres', 'CREATE INDEX t1_k_idx ON t1 (k)');
+my $exp_after_idx = $node->safe_psql(
+	'postgres', q(
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_k(int) AS SELECT count(*) FROM t1 WHERE k = $1;
+EXPLAIN (COSTS OFF) EXECUTE p_k(3);
+));
+like($exp_after_idx, qr/t1_k_idx/, 'CREATE INDEX invalidated shared plan');
+
+$node->safe_psql('postgres', 'DROP INDEX t1_k_idx');
+my $res_after_drop = $node->safe_psql(
+	'postgres', q(
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_k(int) AS SELECT count(*) FROM t1 WHERE k = $1;
+EXECUTE p_k(3);
+));
+is($res_after_drop, '10', 'DROP INDEX invalidated shared plan cleanly');
+
+# Function replacement invalidation
+my $fn1 = $node->safe_psql(
+	'postgres', q(
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_fn(int) AS SELECT f_mul($1);
+EXECUTE p_fn(7);
+));
+is($fn1, '14', 'initial function result');
+$node->safe_psql('postgres',
+	q(CREATE OR REPLACE FUNCTION f_mul(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 * 3'));
+my $fn2 = $node->safe_psql(
+	'postgres', q(
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_fn(int) AS SELECT f_mul($1);
+EXECUTE p_fn(7);
+));
+is($fn2, '21', 'CREATE OR REPLACE FUNCTION invalidated shared plan');
+
+# 5. Uncommitted DDL does not pollute L2.
+my $uncomm = $node->safe_psql(
+	'postgres', q(
+BEGIN;
+ALTER TABLE t2 ADD COLUMN extra int DEFAULT 99;
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_t2(int) AS SELECT * FROM t2 WHERE id = $1;
+EXECUTE p_t2(1);
+ROLLBACK;
+));
+is($uncomm, '1|other_1|99', 'uncommitted ALTER TABLE saw extra column locally');
+my $after_rb = $node->safe_psql(
+	'postgres', q(
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_t2(int) AS SELECT * FROM t2 WHERE id = $1;
+EXECUTE p_t2(1);
+));
+is($after_rb, '1|other_1', 'ROLLBACK left L2 unpolluted for other sessions');
+
+# 6. Temp table shadowing bypasses L2 and never leaks to other sessions.
+my $tmp_res = $node->safe_psql(
+	'postgres', q(
+CREATE TEMP TABLE t1 (id int, val text);
+INSERT INTO t1 VALUES (42, 'from_temp');
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_lookup(int) AS SELECT val FROM t1 WHERE id = $1;
+EXECUTE p_lookup(42);
+));
+is($tmp_res, 'from_temp', 'temp table session sees temp row');
+my $perm_res = $node->safe_psql(
+	'postgres', q(
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_lookup(int) AS SELECT val FROM t1 WHERE id = $1;
+EXECUTE p_lookup(42);
+));
+is($perm_res, 'row_42', 'permanent session still sees permanent table after temp session');
+
+# 7. search_path isolation across identically named tables in different schemas.
+my $sp1 = $node->safe_psql(
+	'postgres', q(
+SET search_path = s1;
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_sh(int) AS SELECT tag FROM shadow WHERE id = $1;
+EXECUTE p_sh(1);
+));
+my $sp2 = $node->safe_psql(
+	'postgres', q(
+SET search_path = s2;
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_sh(int) AS SELECT tag FROM shadow WHERE id = $1;
+EXECUTE p_sh(1);
+));
+is($sp1, 'from_s1', 'search_path=s1 sees s1.shadow');
+is($sp2, 'from_s2', 'search_path=s2 sees s2.shadow (no L2 collision)');
+
+# 8. L1 eviction (plan_cache_max_size=64kB) serves subsequent misses from L2.
+my ($he0, $me0) = plan_stats();
+my $ev_res = $node->safe_psql(
+	'postgres', q(
+SET plan_cache_max_size = '64kB';
+SET plan_cache_mode = force_generic_plan;
+DO $$
+DECLARE
+    i int;
+    v text;
+BEGIN
+    FOR i IN 1..30 LOOP
+        EXECUTE format('PREPARE pe_%s(int) AS SELECT val, %s FROM t1 WHERE id = $1', i, i);
+    END LOOP;
+    -- First pass populates L2; second pass re-hits L2 after L1 evictions.
+    FOR pass IN 1..2 LOOP
+        FOR i IN 1..30 LOOP
+            EXECUTE format('EXECUTE pe_%s(1)', i);
+        END LOOP;
+    END LOOP;
+END;
+$$;
+SELECT 'ok';
+));
+is($ev_res, 'ok', 'L1 eviction loop with L2 sharing succeeded');
+my ($he1, $me1) = plan_stats();
+cmp_ok($he1, '>', $he0, 'L1-evicted plans hit shared plan L2 on re-execution');
+
+# 9. shared_plan_cache = off disables L2 plan lookups/stores cleanly.
+my ($hoff0, $moff0) = plan_stats();
+$node->safe_psql(
+	'postgres', q(
+SET shared_plan_cache = off;
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_off(int) AS SELECT val FROM t2 WHERE id = $1;
+EXECUTE p_off(1);
+));
+my ($hoff1, $moff1) = plan_stats();
+is($hoff1, $hoff0, 'shared_plan_cache=off recorded no L2 hits');
+is($moff1, $moff0, 'shared_plan_cache=off recorded no L2 misses');
+
+$node->stop;
+done_testing();

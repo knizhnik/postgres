@@ -38,6 +38,7 @@ typedef enum
 /* GUC parameter */
 extern PGDLLIMPORT int plan_cache_mode;
 extern PGDLLIMPORT int plan_cache_max_size;
+extern PGDLLIMPORT bool shared_plan_cache;
 
 /* Optional callback to editorialize on rewritten parse trees */
 typedef void (*PostRewriteHook) (List *querytree_list, void *arg);

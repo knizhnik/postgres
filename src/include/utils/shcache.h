@@ -21,6 +21,7 @@ typedef enum ShCacheKind
 	SHCACHE_KIND_CATLIST = 2,	/* non-empty ordered CatCList + members */
 	SHCACHE_KIND_RELCACHE = 3,	/* serialized Relation descriptor image */
 	SHCACHE_KIND_PARTDESC = 4,	/* serialized PartitionDesc image */
+	SHCACHE_KIND_PLAN = 5,		/* serialized generic CachedPlan image */
 } ShCacheKind;
 
 typedef enum ShCacheLookupResult
@@ -83,6 +84,8 @@ typedef struct ShCacheStats
 	uint64		cat_misses;
 	uint64		rel_hits;		/* RELCACHE and PARTDESC lookups */
 	uint64		rel_misses;
+	uint64		plan_hits;		/* PLAN lookups */
+	uint64		plan_misses;
 	uint64		evictions;		/* live entries evicted for space */
 	uint64		invals;			/* point deletes, db purges (>=1), global or
 								 * relcache epoch resets */
@@ -153,6 +156,19 @@ extern void SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 
 extern void SharedCacheAbortLoad(ShCacheLoadHandle *handle);
 extern void SharedCacheAbortLoadOnError(ShCacheLoadHandle *handle);
+
+extern void SharedCacheInvalidateKey(ShCacheKind kind,
+									 Oid db_id,
+									 int16 cache_id,
+									 uint32 obj_hash,
+									 const void *key_bytes,
+									 uint16 key_len);
+
+extern Size SharedCacheMaxPlanPayloadBytes(void);
+extern uint16 SharedCachePlanRelBucket(Oid relid);
+extern uint16 SharedCachePlanObjBucket(int16 cache_id, uint32 hashval);
+extern uint64 SharedCachePlanReadRoleEpoch(void);
+extern uint64 SharedCachePlanReadDepEpoch(uint16 bucket);
 
 extern void SharedCacheGetStats(ShCacheStats *stats);
 
