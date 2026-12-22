@@ -466,6 +466,170 @@ foreach my $case (@cases)
 	}
 }
 
+# ---------------------------------------------------------------------------
+# When DSM segment growth fails (e.g. /dev/shm ENOSPC or max DSM segments),
+# L2 load/publish degrades cleanly to L1 without failing the query.
+
+$node->safe_psql('postgres', q{
+CREATE TABLE dsm_fail_tbl (id int PRIMARY KEY, v text DEFAULT 'ok') PARTITION BY RANGE (id);
+DO $$
+BEGIN
+    FOR i IN 0..39 LOOP
+        EXECUTE format('CREATE TABLE dsm_fail_p_%s PARTITION OF dsm_fail_tbl FOR VALUES FROM (%s) TO (%s)', i, i * 10, (i + 1) * 10);
+        EXECUTE format('CREATE INDEX dsm_fail_p_%s_v_idx ON dsm_fail_p_%s (v)', i, i);
+    END LOOP;
+END $$;
+INSERT INTO dsm_fail_tbl SELECT g * 10, 'ok' FROM generate_series(0, 39) g;
+});
+# Keep $stats_sess attached to shcache_dsa across disable checks so
+# pg_cache_stats() reports dsa_get_total_size(shcache_dsa) (262144 once
+# trimmed) instead of 0 from an unattached fresh session.
+my $stats_sess = $node->background_psql('postgres');
+cmp_ok(
+	$stats_sess->query_safe('SELECT shcache_dsa_bytes FROM pg_cache_stats()'),
+	'>=', 262144,
+	'persistent stats session attached to shcache_dsa before dsm-create-fail test');
+set_shared_cache_max_size('0');
+is( $stats_sess->query_safe(
+		'SELECT shcache_bytes, shcache_entries, shcache_dsa_bytes FROM pg_cache_stats()'
+	),
+	'0|0|262144',
+	'L2 drains to in-place DSA segment before dsm-create-fail test');
+$node->safe_psql('postgres', "SELECT injection_points_attach('dsm-create-fail', 'notice')");
+set_shared_cache_max_size($l2_limit);
+is($node->safe_psql('postgres', 'SELECT count(*) FROM dsm_fail_tbl'),
+	'40', 'query succeeds when DSM segment creation fails during L2 publish');
+is($node->safe_psql('postgres', 'SELECT shcache_dsa_bytes FROM pg_cache_stats()'),
+	'262144', 'no external DSM segments allocated while dsm-create-fail is attached');
+$node->safe_psql('postgres', "SELECT injection_points_detach('dsm-create-fail')");
+is($node->safe_psql('postgres', 'SELECT count(*) FROM dsm_fail_tbl'),
+	'40', 'query succeeds after dsm-create-fail is detached');
+cmp_ok($node->safe_psql('postgres', 'SELECT shcache_dsa_bytes FROM pg_cache_stats()'),
+	'>', 262144,
+	'external DSM segments grow again after dsm-create-fail is detached');
+
+# ---------------------------------------------------------------------------
+# Disabling L2 (shared_cache_max_size > 0 -> 0) while a backend holds an
+# in-flight LOADING stub must still release external DSM segments both when
+# the loader is canceled (dead stub left after ShCacheEnforceLimit ran) and
+# when it finishes cleanly; and SharedCacheAbortLoadOnError() must not wait
+# at shcache-before-publish inside PG_CATCH.
+
+$node->safe_psql('postgres', q{
+BEGIN;
+DO $$
+BEGIN
+    FOR i IN 0..149 LOOP
+        EXECUTE format('CREATE TABLE disable_fill_%s (id int PRIMARY KEY, v text DEFAULT ''ok'')', i);
+    END LOOP;
+END $$;
+CREATE TABLE disable_stub_tbl (id int PRIMARY KEY, v text DEFAULT 'ok');
+CREATE TABLE disable_finish_tbl (id int PRIMARY KEY, v text DEFAULT 'ok');
+CREATE TABLE disable_abort_tbl (id int PRIMARY KEY, v text DEFAULT 'ok');
+COMMIT;
+});
+
+sub warm_external_dsa
+{
+	$node->safe_psql('postgres', q{
+DO $$
+DECLARE
+    c int;
+BEGIN
+    SELECT count(*) INTO c FROM dsm_fail_tbl;
+    FOR i IN 0..149 LOOP
+        EXECUTE format('SELECT count(*) FROM disable_fill_%s', i) INTO c;
+    END LOOP;
+END $$;
+});
+	cmp_ok(
+		$node->safe_psql(
+			'postgres', 'SELECT shcache_dsa_bytes FROM pg_cache_stats()'),
+		'>', 262144,
+		'external DSM segment allocated before mid-load disable test');
+}
+
+# Case 1: in-flight loader canceled after shared_cache_max_size -> 0 swept L2.
+# Reuse $stats_sess (still attached to shcache_dsa) so pg_cache_stats()
+# reports dsa_get_total_size(shcache_dsa) (262144 once trimmed).
+warm_external_dsa();
+cmp_ok(
+	$stats_sess->query_safe('SELECT shcache_dsa_bytes FROM pg_cache_stats()'),
+	'>', 262144,
+	'persistent stats session attached to external DSM');
+my ($dis_cancel, $dis_cancel_pid) = paused_session('shcache-load-started');
+$dis_cancel->query_safe('\set ON_ERROR_STOP off');
+$dis_cancel->query_until(qr/started/,
+	"\\echo started\nSELECT * FROM disable_stub_tbl;\n");
+ok( wait_paused(
+		$dis_cancel_pid, 'shcache-load-started',
+		'SELECT * FROM disable_stub_tbl;'),
+	'loader paused with LOADING stub before disable-and-cancel');
+set_shared_cache_max_size('0');
+$stats_sess->query_safe('SELECT shcache_bytes, shcache_entries FROM pg_cache_stats()');
+$node->safe_psql('postgres', "SELECT pg_cancel_backend($dis_cancel_pid)");
+$node->poll_query_until('postgres',
+	"SELECT state = 'idle' FROM pg_stat_activity WHERE pid = $dis_cancel_pid")
+  or die 'canceled loader did not become idle during disable';
+detach_point('shcache-load-started');
+$dis_cancel->query('SELECT 1');
+$dis_cancel->{stderr} = '';
+end_session($dis_cancel, $dis_cancel_pid);
+is( $stats_sess->query_safe(
+		'SELECT shcache_bytes, shcache_entries, shcache_dsa_bytes FROM pg_cache_stats()'
+	),
+	'0|0|262144',
+	'external DSM segments are reclaimed after disable + mid-load cancel');
+
+# Case 2: in-flight loader finishes normally after shared_cache_max_size -> 0
+set_shared_cache_max_size($l2_limit);
+warm_external_dsa();
+my ($dis_fin, $dis_fin_pid) = paused_session('shcache-load-started');
+$dis_fin->query_until(qr/started/,
+	"\\echo started\nSELECT * FROM disable_finish_tbl;\n");
+ok( wait_paused(
+		$dis_fin_pid, 'shcache-load-started',
+		'SELECT * FROM disable_finish_tbl;'),
+	'loader paused with LOADING stub before disable-and-finish');
+set_shared_cache_max_size('0');
+$stats_sess->query_safe('SELECT shcache_bytes, shcache_entries FROM pg_cache_stats()');
+wake('shcache-load-started');
+detach_point('shcache-load-started');
+$dis_fin->query_safe('SELECT 1');
+end_session($dis_fin, $dis_fin_pid);
+is( $stats_sess->query_safe(
+		'SELECT shcache_bytes, shcache_entries, shcache_dsa_bytes FROM pg_cache_stats()'
+	),
+	'0|0|262144',
+	'external DSM segments are reclaimed after disable + mid-load completion');
+
+# Case 3: canceling a backend paused at shcache-before-publish must not re-wait in SharedCacheAbortLoadOnError()
+set_shared_cache_max_size($l2_limit);
+my ($dis_pub, $dis_pub_pid) = paused_session('shcache-before-publish');
+$dis_pub->query_safe('\set ON_ERROR_STOP off');
+$dis_pub->query_until(qr/started/,
+	"\\echo started\nSELECT * FROM disable_abort_tbl;\n");
+ok( wait_paused(
+		$dis_pub_pid, 'shcache-before-publish',
+		'SELECT * FROM disable_abort_tbl;'),
+	'loader paused at shcache-before-publish');
+set_shared_cache_max_size('0');
+$node->safe_psql('postgres', "SELECT pg_cancel_backend($dis_pub_pid)");
+ok( $node->poll_query_until(
+		'postgres',
+		"SELECT state = 'idle' FROM pg_stat_activity WHERE pid = $dis_pub_pid"),
+	'SharedCacheAbortLoadOnError skips shcache-before-publish on error cleanup');
+detach_point('shcache-before-publish');
+$dis_pub->query('SELECT 1');
+$dis_pub->{stderr} = '';
+end_session($dis_pub, $dis_pub_pid);
+is( $stats_sess->query_safe(
+		'SELECT shcache_bytes, shcache_entries, shcache_dsa_bytes FROM pg_cache_stats()'
+	),
+	'0|0|262144',
+	'external DSM segments are reclaimed after cancel at shcache-before-publish');
+$stats_sess->quit;
+
 $node->stop;
 
 done_testing();

@@ -32,6 +32,7 @@
 #include <sys/mman.h>
 #endif
 #include <sys/stat.h>
+#include <time.h>
 
 #include "common/pg_prng.h"
 #include "lib/ilist.h"
@@ -45,6 +46,7 @@
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
 #include "utils/freepage.h"
+#include "utils/injection_point.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
 
@@ -544,6 +546,19 @@ dsm_create(Size size, int flags)
 	/* Create a new segment descriptor. */
 	seg = dsm_create_descriptor();
 
+#ifdef USE_INJECTION_POINTS
+	/* test hook for non-fatal DSM allocation failure */
+	if ((flags & DSM_CREATE_NULL_IF_OOM) != 0 &&
+		IS_INJECTION_POINT_ATTACHED("dsm-create-fail"))
+	{
+		if (seg->resowner != NULL)
+			ResourceOwnerForgetDSM(seg->resowner, seg);
+		dlist_delete(&seg->node);
+		pfree(seg);
+		return NULL;
+	}
+#endif
+
 	/*
 	 * Lock the control segment while we try to allocate from the main shared
 	 * memory area, if configured.
@@ -576,14 +591,37 @@ dsm_create(Size size, int flags)
 			LWLockRelease(DynamicSharedMemoryControlLock);
 		for (;;)
 		{
+			int			save_errno;
+			int			elevel = ERROR;
+			time_t		now = 0;
+			static time_t last_oom_log = 0; /* throttle OOM logs */
+
 			Assert(seg->mapped_address == NULL && seg->mapped_size == 0);
 			/* Use even numbers only */
 			seg->handle = pg_prng_uint32(&pg_global_prng_state) << 1;
 			if (seg->handle == DSM_HANDLE_INVALID)	/* Reserve sentinel */
 				continue;
+			if ((flags & DSM_CREATE_NULL_IF_OOM) != 0)
+			{
+				now = time(NULL);
+				elevel = (last_oom_log == 0 || now - last_oom_log >= 60) ? LOG : DEBUG1;
+			}
+			errno = 0;
 			if (dsm_impl_op(DSM_OP_CREATE, seg->handle, size, &seg->impl_private,
-							&seg->mapped_address, &seg->mapped_size, ERROR))
+							&seg->mapped_address, &seg->mapped_size, elevel))
 				break;
+			save_errno = errno;
+			/* return NULL on non-collision creation failure when requested */
+			if ((flags & DSM_CREATE_NULL_IF_OOM) != 0 && save_errno != EEXIST)
+			{
+				if (elevel == LOG)
+					last_oom_log = now;
+				if (seg->resowner != NULL)
+					ResourceOwnerForgetDSM(seg->resowner, seg);
+				dlist_delete(&seg->node);
+				pfree(seg);
+				return NULL;
+			}
 		}
 		LWLockAcquire(DynamicSharedMemoryControlLock, LW_EXCLUSIVE);
 	}

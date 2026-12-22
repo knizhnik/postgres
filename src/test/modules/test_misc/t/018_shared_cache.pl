@@ -133,15 +133,34 @@ SELECT shcache_bytes <= 262144, shcache_evictions > 0 FROM pg_cache_stats();
 	"40\nt|t",
 	'entries are evicted down to a lowered limit');
 
-# Setting the limit to 0 frees everything
+# Setting the limit to 0 frees everything and releases external DSM segments.
+# Keep a persistent session attached to shcache_dsa across the disable so
+# shcache_dsa_bytes measures dsa_get_total_size(shcache_dsa) (262144 once
+# trimmed) rather than an unattached fresh session's 0.
+my $stats_sess = $node->background_psql('postgres');
+cmp_ok(
+	$stats_sess->query_safe('SELECT shcache_dsa_bytes FROM pg_cache_stats()'),
+	'>=', 262144,
+	'persistent stats session attached to shcache_dsa before disabling L2');
 set_shared_cache_max_size('0');
-ok( $node->poll_query_until(
-		'postgres',
-		'SELECT shcache_bytes = 0 AND shcache_entries = 0 FROM pg_cache_stats()'
+is( $stats_sess->query_safe(
+		'SELECT shcache_bytes, shcache_entries, shcache_dsa_bytes FROM pg_cache_stats()'
 	),
-	'all entries are freed when the limit is set to 0');
+	'0|0|262144',
+	'all entries and external DSM segments are freed when the limit is set to 0');
+$stats_sess->quit;
 is($node->safe_psql('postgres', 'SELECT count(*) FROM shcache_part'),
 	'40', 'queries work with L2 disabled');
+
+# Raising from 0 to a small limit bounds DSA memory via dsa_set_size_limit()
+set_shared_cache_max_size('256kB');
+is( $node->safe_psql(
+		'postgres', q{
+SELECT count(*) FROM shcache_part;
+SELECT shcache_bytes <= 262144, shcache_dsa_bytes <= 4456448 FROM pg_cache_stats();
+}),
+	"40\nt|t",
+	'DSA backing size stays bounded under a small shared_cache_max_size');
 
 # And raising it again makes L2 usable again
 set_shared_cache_max_size('64MB');
@@ -150,5 +169,26 @@ is($node->safe_psql('postgres', $hits_query),
 	"40\nt|t", 'L2 is used again after the limit is raised');
 
 $node->stop;
+
+# Starting with shared_cache_max_size = 0 defers DSA initialization until enabled
+my $lazy_node = PostgreSQL::Test::Cluster->new('lazy');
+$lazy_node->init;
+$lazy_node->start;
+is($lazy_node->safe_psql('postgres',
+	'SELECT shcache_bytes, shcache_entries, shcache_dsa_bytes FROM pg_cache_stats()'),
+	'0|0|0', 'disabled L2 skips DSA initialization at startup');
+$lazy_node->safe_psql('postgres', 'CREATE DATABASE lazy_drop_db; DROP DATABASE lazy_drop_db;');
+is($lazy_node->safe_psql('postgres', 'SELECT shcache_invals, shcache_dsa_bytes FROM pg_cache_stats()'),
+	'0|0', 'DROP DATABASE does not initialize or walk L2 while disabled');
+$lazy_node->append_conf('postgresql.conf', "shared_cache_max_size = 8MB\n");
+$lazy_node->reload;
+$lazy_node->poll_query_until('postgres',
+	"SELECT current_setting('shared_cache_max_size') = '8MB'")
+  or die "timed out waiting for lazy_node shared_cache_max_size = 8MB";
+$lazy_node->safe_psql('postgres', 'CREATE TABLE lazy_tbl (id int PRIMARY KEY, v text);');
+is($lazy_node->safe_psql('postgres', 'SELECT count(*) FROM lazy_tbl'), '0', 'warms lazy L2');
+cmp_ok($lazy_node->safe_psql('postgres', 'SELECT shcache_dsa_bytes FROM pg_cache_stats()'),
+	'>=', 262144, 'raising shared_cache_max_size from 0 lazily initializes DSA');
+$lazy_node->stop;
 
 done_testing();

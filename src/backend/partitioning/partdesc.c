@@ -53,6 +53,8 @@ typedef struct PartitionDirectoryEntry
 
 static PartitionDesc RelationBuildPartitionDesc(Relation rel,
 												bool omit_detached);
+
+/* shared L2 PartitionDesc cache helpers */
 static PartitionDesc RelationBuildPartitionDescInternal(Relation rel,
 														PartitionKey partkey,
 														bool omit_detached,
@@ -126,25 +128,8 @@ RelationGetPartitionDesc(Relation rel, bool omit_detached)
 }
 
 /*
- * RelationBuildPartitionDesc
- *		Form rel's partition descriptor, and store in relcache entry
- *
- * Partition descriptor is a complex structure; to avoid complicated logic to
- * free individual elements whenever the relcache entry is flushed, we give it
- * its own memory context, a child of CacheMemoryContext, which can easily be
- * deleted on its own.  To avoid leaking memory in that context in case of an
- * error partway through this function, the context is initially created as a
- * child of CurTransactionContext and only re-parented to CacheMemoryContext
- * at the end, when no further errors are possible.  Also, we don't make this
- * context the current context except in very brief code sections, out of fear
- * that some of our callees allocate memory on their own which would be leaked
- * permanently.
- *
- * As a special case, partition descriptors that are requested to omit
- * partitions being detached (and which contain such partitions) are transient
- * and are not associated with the relcache entry.  Such descriptors only last
- * through the requesting Portal, so we use the corresponding memory context
- * for them.
+ * Probe shared L2 cache before building PartitionDesc from catalogs, and
+ * fall back to RelationBuildPartitionDescInternal() on miss/ineligibility.
  */
 static PartitionDesc
 RelationBuildPartitionDesc(Relation rel, bool omit_detached)
@@ -153,6 +138,14 @@ RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 	PartitionDesc partdesc = NULL;
 	bool		is_omit = false;
 
+	/*
+	 * An omit-detached lookup can skip detached partitions only when some
+	 * exist. When rd_partdesc == NULL we can still safely probe L2 first: L2
+	 * only caches complete descriptors (!detached_exist && !is_omit), and
+	 * DETACH CONCURRENTLY invalidates via pg_inherits; on miss, build below
+	 * and publish only when the built descriptor has neither detached
+	 * partitions nor omitted entries (!is_omit).
+	 */
 	if ((!omit_detached ||
 		 rel->rd_partdesc == NULL ||
 		 !rel->rd_partdesc->detached_exist) &&
@@ -191,14 +184,16 @@ RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 		}
 		else if (sh_res == SHCACHE_MISS_LOAD)
 		{
+			PartitionDesc volatile loaded_partdesc = NULL;
+
 			PG_TRY();
 			{
-				partdesc = RelationBuildPartitionDescInternal(rel, partkey,
-															  omit_detached,
-															  &is_omit);
+				loaded_partdesc = RelationBuildPartitionDescInternal(rel, partkey,
+																	 omit_detached,
+																	 &is_omit);
 
-				if (partdesc != NULL &&
-					!partdesc->detached_exist &&
+				if (loaded_partdesc != NULL &&
+					!loaded_partdesc->detached_exist &&
 					!is_omit &&
 					PartDescIsShareable(rel) &&
 					SharedCacheCanUse())
@@ -206,7 +201,7 @@ RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 					Size		img_len = 0;
 					char	   *img_buf = PartDescSerializeImage(RelationGetRelid(rel),
 																 partkey,
-																 partdesc,
+																 loaded_partdesc,
 																 &img_len);
 
 					if (img_buf != NULL)
@@ -219,11 +214,12 @@ RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 			}
 			PG_CATCH();
 			{
-				SharedCacheAbortLoad(&sh_handle);
+				SharedCacheAbortLoadOnError(&sh_handle);
 				PG_RE_THROW();
 			}
 			PG_END_TRY();
 
+			partdesc = loaded_partdesc;
 			RelationRefreshMemSize(rel);
 			return partdesc;
 		}
@@ -235,6 +231,27 @@ RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 	return partdesc;
 }
 
+/*
+ * RelationBuildPartitionDescInternal
+ *		Form rel's partition descriptor, and store in relcache entry
+ *
+ * Partition descriptor is a complex structure; to avoid complicated logic to
+ * free individual elements whenever the relcache entry is flushed, we give it
+ * its own memory context, a child of CacheMemoryContext, which can easily be
+ * deleted on its own.  To avoid leaking memory in that context in case of an
+ * error partway through this function, the context is initially created as a
+ * child of CurTransactionContext and only re-parented to CacheMemoryContext
+ * at the end, when no further errors are possible.  Also, we don't make this
+ * context the current context except in very brief code sections, out of fear
+ * that some of our callees allocate memory on their own which would be leaked
+ * permanently.
+ *
+ * As a special case, partition descriptors that are requested to omit
+ * partitions being detached (and which contain such partitions) are transient
+ * and are not associated with the relcache entry.  Such descriptors only last
+ * through the requesting Portal, so we use the corresponding memory context
+ * for them.
+ */
 static PartitionDesc
 RelationBuildPartitionDescInternal(Relation rel, PartitionKey partkey,
 								   bool omit_detached, bool *is_omit_out)

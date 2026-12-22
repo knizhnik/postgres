@@ -232,25 +232,28 @@ run_2pc_scenario('l2', $l2_limit);
 # 3. CLOG truncation overlapping an L2 hit copy (shcache-after-hit-copy):
 #    TruncateCLOG() bumps global_epoch without setting hasMessages.  A reader
 #    that already memcpy'd the L2 entry must discard the buffer when the epoch
-#    changed before ShCacheHitIsStillValid().
+#    changed before ShCacheHitIsStillValid(), and the global_epoch bump must
+#    also expire unrelated L2 entries such as clog_race_tbl's index.
 set_shared_cache_max_size($l2_limit);
 $node->safe_psql(
 	'postgres', q{
 CREATE TABLE clog_race_tbl (a int PRIMARY KEY, b text DEFAULT 'ok');
 INSERT INTO clog_race_tbl VALUES (1, 'v1');
-CREATE PROCEDURE burn_xids(n int) LANGUAGE plpgsql AS $$
-BEGIN
-    SET LOCAL synchronous_commit = off;
-    FOR i IN 1..n LOOP
-        PERFORM pg_current_xact_id();
-        COMMIT;
-        SET LOCAL synchronous_commit = off;
-    END LOOP;
-END;
-$$;
-CALL burn_xids(35000);
-SELECT a, b FROM clog_race_tbl;
+CREATE EXTENSION xid_wraparound;
+SELECT consume_xids(1500000);
+SELECT txid_current();
+UPDATE pg_database SET datallowconn = true WHERE datname = 'template0';
 });
+
+# Advance postgres and template1 first so template0's VACUUM FREEZE crosses
+# the 1,048,576-XID CLOG segment boundary and triggers TruncateCLOG().
+$node->safe_psql('postgres', 'VACUUM FREEZE');
+$node->safe_psql('template1', 'VACUUM FREEZE');
+ok(-e $node->data_dir . '/pg_xact/0000',
+	'CLOG segment 0000 still exists before template0 VACUUM FREEZE');
+
+# Warm clog_race_tbl and its index in L2 after postgres VACUUM FREEZE
+$node->safe_psql('postgres', 'SELECT a, b FROM clog_race_tbl');
 
 my $hit_pt = 'shcache-after-hit-copy';
 
@@ -266,20 +269,19 @@ SELECT a, b FROM clog_race_tbl;
 });
 wait_paused($hit_pt);
 
-# Advance datfrozenxid across template0/template1/postgres past a 32k-XID CLOG
-# page boundary so vac_truncate_clog() -> TruncateCLOG() bumps global_epoch
-# while clog_reader holds the already-copied L2 payload.
-$node->safe_psql('postgres',
-	"UPDATE pg_database SET datallowconn = true WHERE datname = 'template0'");
-$node->safe_psql('template0', 'VACUUM FREEZE');
-$node->safe_psql('template1', 'VACUUM FREEZE');
-$node->safe_psql('postgres', 'VACUUM FREEZE');
-$node->safe_psql('postgres',
-	"UPDATE pg_database SET datallowconn = false WHERE datname = 'template0'");
+my $invals_pre_clog = $node->safe_psql('postgres',
+	'SELECT shcache_invals FROM pg_cache_stats()');
 
+# Freeze template0 across the CLOG segment boundary so vac_truncate_clog() ->
+# TruncateCLOG() bumps global_epoch while clog_reader holds the copied hit.
+$node->safe_psql('template0', 'VACUUM FREEZE');
+
+ok(!-e $node->data_dir . '/pg_xact/0000',
+	'CLOG segment 0000 was truncated by TruncateCLOG()');
 my $invals_post_clog = $node->safe_psql('postgres',
 	'SELECT shcache_invals FROM pg_cache_stats()');
-cmp_ok($invals_post_clog, '>', 0, 'CLOG truncation bumped L2 invalidations');
+cmp_ok($invals_post_clog, '>', $invals_pre_clog,
+	'CLOG truncation bumped L2 invalidations');
 
 my $rel_hits_pre_wake = $node->safe_psql('postgres',
 	'SELECT shcache_rel_hits FROM pg_cache_stats()');
@@ -292,6 +294,9 @@ is($rel_hits_post_clog, $rel_hits_pre_wake,
 is($clog_reader->query_safe('SELECT a, b FROM clog_race_tbl'),
 	'1|v1', 'reader returns valid tuple after CLOG truncation overlapped hit copy');
 ok($clog_reader->quit, 'clog_reader quit cleanly');
+$node->safe_psql('postgres',
+	"UPDATE pg_database SET datallowconn = false WHERE datname = 'template0'");
+$node->safe_psql('postgres', 'DROP EXTENSION xid_wraparound');
 
 # ---------------------------------------------------------------------------
 # 4. Committer errors inside twophase-commit-before-invalidation while a reader

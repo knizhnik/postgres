@@ -18,6 +18,8 @@
 typedef struct dsm_segment dsm_segment;
 
 #define DSM_CREATE_NULL_IF_MAXSEGMENTS			0x0001
+/* log (throttled) and return NULL on non-EEXIST dsm_create() failures */
+#define DSM_CREATE_NULL_IF_OOM					0x0002
 
 /* Startup and shutdown functions. */
 typedef struct PGShmemHeader PGShmemHeader; /* avoid including pg_shmem.h */

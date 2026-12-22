@@ -34,7 +34,6 @@
 #include "utils/hsearch.h"
 #include "utils/injection_point.h"
 #include "utils/ps_status.h"
-#include "utils/shcache.h"
 #include "utils/timeout.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
@@ -132,7 +131,6 @@ InitRecoveryTransactionEnvironment(void)
 	 * up.
 	 */
 	SharedInvalBackendInit(true);
-	SharedCacheInitBackend();
 
 	/*
 	 * Lock a virtual transaction id for Startup process.

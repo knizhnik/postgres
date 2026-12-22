@@ -23251,7 +23251,6 @@ validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
 		updated = true;
 
 		CatalogTupleUpdate(idxRel, &indTup->t_self, indTup);
-		CacheInvalidateRelcache(partedTbl);
 
 		table_close(idxRel, RowExclusiveLock);
 		heap_freetuple(indTup);

@@ -150,6 +150,15 @@ static void CatalogCacheInitializeCache(CatCache *cache);
 static CatCTup *CatalogCacheCreateEntry(CatCache *cache, HeapTuple ntp,
 										Datum *arguments,
 										uint32 hashValue, Index hashIndex);
+
+/* shared L2 catcache serialization and materialization helpers */
+typedef struct ShCacheCatTupHdr
+{
+	ItemPointerData t_self;
+	Oid			t_tableOid;
+	uint32		t_len;
+} ShCacheCatTupHdr;
+
 static bool CatCacheEncodeSharedKey(CatCache *cache, int nkeys,
 									const Datum *arguments,
 									char *stackbuf, Size stackbuf_len,
@@ -1609,9 +1618,11 @@ SearchCatCacheMiss(CatCache *cache,
 	Relation	relation;
 	SysScanDesc scandesc;
 	HeapTuple	ntp;
-	CatCTup    *ct;
+	CatCTup    *volatile ct = NULL; /* volatile across PG_TRY */
 	bool		stale;
 	Datum		arguments[CATCACHE_MAXKEYS];
+
+	/* shared L2 lookup state */
 	ShCacheLoadHandle sh_handle;
 	bool		use_shcache = false;
 	char		key_stack[256];
@@ -1747,28 +1758,26 @@ SearchCatCacheMiss(CatCache *cache,
 	PG_CATCH();
 	{
 		if (use_shcache)
-			SharedCacheAbortLoad(&sh_handle);
+			SharedCacheAbortLoadOnError(&sh_handle);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
 
+	/* publish shareable positive tuple into shared L2 cache */
 	if (use_shcache)
 	{
 		PG_TRY();
 		{
+			/*
+			 * Re-check !ct->dead after CatCacheTupleIsShareable(): its
+			 * syscache/relcache probes can accept sinvals and mark ct dead.
+			 */
 			if (ct != NULL && !ct->negative && !ct->dead &&
 				CatCacheTupleIsShareable(cache, &ct->tuple) &&
 				!ct->dead &&
 				(ct->tuple.t_len < SizeofHeapTupleHeader ||
 				 SharedCacheEnsureTupleHintCommitted(ct->tuple.t_data)))
 			{
-				typedef struct ShCacheCatTupHdr
-				{
-					ItemPointerData t_self;
-					Oid			t_tableOid;
-					uint32		t_len;
-				} ShCacheCatTupHdr;
-
 				Size		hdr_sz = MAXALIGN(sizeof(ShCacheCatTupHdr));
 				Size		blob_len = hdr_sz + ct->tuple.t_len;
 				pg_attribute_aligned(MAXIMUM_ALIGNOF) char stack_blob[512];
@@ -1807,7 +1816,7 @@ SearchCatCacheMiss(CatCache *cache,
 		}
 		PG_CATCH();
 		{
-			SharedCacheAbortLoad(&sh_handle);
+			SharedCacheAbortLoadOnError(&sh_handle);
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
@@ -1828,7 +1837,7 @@ SearchCatCacheMiss(CatCache *cache,
 		if (IsBootstrapProcessingMode())
 			return NULL;
 
-		/* The catalog scan above may have rehashed the cache */
+		/* The catalog scan or miss hook may have rehashed the cache */
 		hashIndex = HASH_INDEX(hashValue, cache->cc_nbuckets);
 		ct = CatalogCacheCreateEntry(cache, NULL, arguments,
 									 hashValue, hashIndex);
@@ -1968,6 +1977,8 @@ SearchCatCacheList(CatCache *cache,
 	int			i;
 	CatCInProgress *save_in_progress;
 	CatCInProgress in_progress_ent;
+
+	/* shared L2 list lookup state */
 	ShCacheLoadHandle sh_handle;
 	bool		use_shcache = false;
 	char		key_stack[256];
@@ -2329,7 +2340,7 @@ SearchCatCacheList(CatCache *cache,
 		}
 
 		if (use_shcache)
-			SharedCacheAbortLoad(&sh_handle);
+			SharedCacheAbortLoadOnError(&sh_handle);
 
 		PG_RE_THROW();
 	}
@@ -2365,9 +2376,7 @@ SearchCatCacheList(CatCache *cache,
 	}
 	Assert(i == nmembers);
 
-	/*
-	 * Add the CatCList to the appropriate bucket, and count it.
-	 */
+	/* Add the CatCList to the recomputed bucket, and count it. */
 	lbucket = &cache->cc_lbucket[HASH_INDEX(lHashValue, cache->cc_nlbuckets)];
 	dlist_push_head(lbucket, &cl->cache_elem);
 
@@ -2392,6 +2401,7 @@ SearchCatCacheList(CatCache *cache,
 				if (!CatCacheTupleIsShareable(cache, &cl->members[m]->tuple))
 					shareable = false;
 			}
+			/* CatCacheTupleIsShareable() can accept sinvals that kill cl. */
 			if (cl->dead)
 				shareable = false;
 
@@ -2417,7 +2427,7 @@ SearchCatCacheList(CatCache *cache,
 		}
 		PG_CATCH();
 		{
-			SharedCacheAbortLoad(&sh_handle);
+			SharedCacheAbortLoadOnError(&sh_handle);
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
@@ -2568,6 +2578,14 @@ CatalogCacheCreateEntry(CatCache *cache, HeapTuple ntp, Datum *arguments,
 		memcpy((char *) ct->tuple.t_data,
 			   (const char *) dtp->t_data,
 			   dtp->t_len);
+
+		/*
+		 * mark xmin committed on newly built tuple before L2 sharing. Safe
+		 * without CLOG because the tuple came from an MVCC catalog scan and
+		 * was not inserted by this transaction.  Historic snapshots can see
+		 * uncommitted rows, and parallel mode / workers bypass L2
+		 * (SharedCacheCanUse()).
+		 */
 		if (ct->tuple.t_len >= SizeofHeapTupleHeader &&
 			!HeapTupleHeaderXminCommitted(ct->tuple.t_data) &&
 			!HeapTupleHeaderXminFrozen(ct->tuple.t_data) &&
@@ -2773,7 +2791,8 @@ CatCacheEvictSome(void)
 
 /*
  * CatCacheGetLimitStats
- *		Report catcache size and eviction counters (for pg_cache_stats()).
+ *		Report catcache size and eviction counters (for stats reporters such
+ *		as pg_cache_stats()).
  */
 void
 CatCacheGetLimitStats(uint64 *bytes, int64 *ntuples, int64 *nlists,
@@ -3073,9 +3092,10 @@ CatCacheEncodeSharedKey(CatCache *cache, int nkeys, const Datum *arguments,
 /*
  * Keep temporary relations and temporary namespaces out of L2: they are
  * private to one session, and other sessions must not find another
- * backend's pg_temp_N through the cache.  Committed rows of other catalogs
- * describing temporary objects are harmless, and the ordinary catalog
- * invalidations remove them when the objects are dropped.
+ * backend's pg_temp_N through the cache.  CatCacheTupleIsShareable() and
+ * CatCacheEncodeSharedKey() exclude pg_class, pg_namespace, and the common
+ * relation/namespace-scoped catalogs; committed rows of any remaining rare
+ * catalogs are harmless and removed by ordinary invalidations on drop.
  */
 static bool
 CatCacheNamespaceIsShareable(Oid nspoid)
@@ -3313,13 +3333,6 @@ CatCacheMaterializeSharedTuple(CatCache *cache, const void *data, Size len,
 							   uint32 hashValue,
 							   const ShCacheLoadHandle *sh_handle)
 {
-	typedef struct ShCacheCatTupHdr
-	{
-		ItemPointerData t_self;
-		Oid			t_tableOid;
-		uint32		t_len;
-	} ShCacheCatTupHdr;
-
 	Size		hdr_sz = MAXALIGN(sizeof(ShCacheCatTupHdr));
 	const ShCacheCatTupHdr *hdr = (const ShCacheCatTupHdr *) data;
 	HeapTupleData tup;
@@ -3518,19 +3531,21 @@ CatCacheMaterializeSharedList(CatCache *cache, int nkeys, Datum *arguments,
 		while (cache->cc_ntup + n_new > cache->cc_nbuckets * 2)
 			RehashCatCache(cache);
 
-		confirmed = SharedCacheConfirmHitInstall(sh_handle);
-		if (confirmed)
+		confirmed = true;
+		for (int m = 0; m < nmembers; m++)
 		{
-			for (int m = 0; m < nmembers; m++)
+			if (!is_new[m] &&
+				(members_arr[m]->dead || members_arr[m]->c_list != NULL))
 			{
-				if (!is_new[m] &&
-					(members_arr[m]->dead || members_arr[m]->c_list != NULL))
-				{
-					confirmed = false;
-					break;
-				}
+				confirmed = false;
+				break;
 			}
 		}
+
+		if (confirmed)
+			confirmed = SharedCacheConfirmHitInstall(sh_handle);
+		else
+			SharedCacheRejectHitInstall(sh_handle);
 	}
 	PG_CATCH();
 	{

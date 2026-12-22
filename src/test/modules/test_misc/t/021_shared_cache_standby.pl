@@ -58,8 +58,7 @@ sub standby_query
 	return $second;
 }
 
-# Does the standby use L2 at all?  (It is allowed not to, but the result must
-# be right either way; report it.)
+# Verify the standby populates and serves from L2, and stays coherent across DDL.
 on_primary_and_wait(
 	q{
 CREATE TABLE st (id int PRIMARY KEY, v text DEFAULT 'a');
@@ -147,6 +146,35 @@ is($reader->query_safe('SELECT count(*) FROM pg_class WHERE relname ~ $$^churn_$
 	'standby sees only the surviving churn table');
 ok($reader->quit);
 
+# Routine VACUUM ANALYZE on pg_index must not wipe unrelated standby L2 entries,
+# whereas VACUUM FULL pg_index (SHAREDINVALCATALOG_ID) must invalidate standby L2,
+# and VACUUM FREEZE pg_index preserves valid cached indcheckxmin / relation state.
+on_primary_and_wait(q{
+	CREATE TABLE st_idx_freeze (id int PRIMARY KEY, v text);
+	CREATE INDEX st_idx_freeze_v_idx ON st_idx_freeze (v);
+	INSERT INTO st_idx_freeze VALUES (1, 'z');
+});
+is(standby_query('SELECT v FROM st_idx_freeze WHERE id = 1'),
+	'z', 'standby warms L2 for new table and index');
+my $entries_before = $standby->safe_psql('postgres', 'SELECT shcache_entries FROM pg_cache_stats()');
+cmp_ok($entries_before, '>', 0, 'standby L2 is populated before VACUUM ANALYZE pg_index');
+on_primary_and_wait('VACUUM ANALYZE pg_index');
+is($standby->safe_psql('postgres',
+	'SELECT shcache_entries >= ' . int($entries_before) . ' FROM pg_cache_stats()'), 't',
+	'VACUUM ANALYZE pg_index does not wipe standby L2');
+on_primary_and_wait('VACUUM FREEZE pg_index');
+is(standby_query('SELECT v FROM st_idx_freeze WHERE id = 1'),
+	'z', 'standby query stays valid after VACUUM FREEZE pg_index');
+my $invals_before = $standby->safe_psql('postgres', 'SELECT shcache_invals FROM pg_cache_stats()');
+on_primary_and_wait('VACUUM FULL pg_index');
+cmp_ok($primary->safe_psql('postgres', "SELECT pg_relation_filenode('pg_index')"),
+	'!=', 2610, 'VACUUM FULL pg_index changed its relfilenode');
+is(standby_query('SELECT v FROM st_idx_freeze WHERE id = 1'),
+	'z', 'standby reads after VACUUM FULL pg_index');
+my $invals_after = $standby->safe_psql('postgres', 'SELECT shcache_invals FROM pg_cache_stats()');
+cmp_ok($invals_after, '>', $invals_before,
+	'VACUUM FULL pg_index invalidates standby L2');
+
 # Promote the standby: L2 contents from the recovery period must stay valid
 $standby->promote;
 is($standby->safe_psql('postgres', 'SELECT * FROM churn_10'), '10|10', 'promoted standby: reads');
@@ -155,5 +183,85 @@ is($standby->safe_psql('postgres', 'SELECT * FROM churn_10'), '10|10|1', 'promot
 
 $standby->stop;
 $primary->stop;
+
+# Primary with L2 disabled (shared_cache_max_size = 0) must still emit the
+# extended relcache invalidations needed by a standby with L2 enabled.
+my $primary_off = PostgreSQL::Test::Cluster->new('primary_off');
+$primary_off->init(allows_streaming => 1);
+$primary_off->append_conf('postgresql.conf', qq{
+autovacuum = off
+shared_cache_max_size = 0
+});
+$primary_off->start;
+$primary_off->safe_psql('postgres', q{
+CREATE TABLE mix_chk (id int, v text);
+INSERT INTO mix_chk VALUES (1, 'ok');
+ALTER TABLE mix_chk ADD CONSTRAINT mix_chk_pos CHECK (id > 0) NOT VALID;
+
+CREATE TABLE mix_part (id int NOT NULL, v text) PARTITION BY RANGE (id);
+CREATE TABLE mix_part_0 PARTITION OF mix_part FOR VALUES FROM (0) TO (100);
+CREATE UNIQUE INDEX mix_part_id_idx ON ONLY mix_part (id);
+CREATE UNIQUE INDEX mix_part_0_id_idx ON mix_part_0 (id);
+ALTER TABLE ONLY mix_part REPLICA IDENTITY USING INDEX mix_part_id_idx;
+INSERT INTO mix_part SELECT g, 'v' FROM generate_series(0, 49) g;
+});
+
+my $backup_off = 'backup_off';
+$primary_off->backup($backup_off);
+
+my $standby_on = PostgreSQL::Test::Cluster->new('standby_on');
+$standby_on->init_from_backup($primary_off, $backup_off, has_streaming => 1);
+$standby_on->append_conf('postgresql.conf', qq{
+autovacuum = off
+shared_cache_max_size = $l2_limit
+});
+$standby_on->start;
+$primary_off->wait_for_catchup($standby_on);
+
+# Warm standby L2 across two sessions so both mix_chk and mix_part sit in L2
+$standby_on->safe_psql('postgres', q{
+SET constraint_exclusion = on;
+SELECT count(*) FROM mix_chk WHERE id < 0;
+SELECT coalesce(pg_get_replica_identity_index('mix_part')::text, 'none');
+});
+my $mix_hits_before = $standby_on->safe_psql('postgres',
+	'SELECT shcache_rel_hits FROM pg_cache_stats()');
+is( $standby_on->safe_psql('postgres', q{
+SET constraint_exclusion = on;
+EXPLAIN (COSTS OFF) SELECT * FROM mix_chk WHERE id < 0;
+}),
+	"Seq Scan on mix_chk\n  Filter: (id < 0)",
+	'standby sees NOT VALID check constraint before validation');
+is( $standby_on->safe_psql('postgres',
+		"SELECT coalesce(pg_get_replica_identity_index('mix_part')::text, 'none')"),
+	'none',
+	'standby sees invalid partitioned REPLICA IDENTITY index before attach');
+cmp_ok($standby_on->safe_psql('postgres', 'SELECT shcache_rel_hits FROM pg_cache_stats()'),
+	'>', $mix_hits_before,
+	'standby hit L2 relcache while primary has L2 disabled');
+
+# Run DDL on the L2-disabled primary: ALTER INDEX ATTACH PARTITION exercises
+# the unconditional pg_index->indrelid relcache invalidation path, while
+# VALIDATE CONSTRAINT checks end-to-end standby constraint_exclusion coherence
+# alongside it (QueueCheckConstraintValidation() invalidates relcache upstream).
+$primary_off->safe_psql('postgres', q{
+ALTER TABLE mix_chk VALIDATE CONSTRAINT mix_chk_pos;
+ALTER INDEX mix_part_id_idx ATTACH PARTITION mix_part_0_id_idx;
+});
+$primary_off->wait_for_catchup($standby_on);
+
+my $mix_plan_after = $standby_on->safe_psql('postgres', q{
+SET constraint_exclusion = on;
+EXPLAIN (COSTS OFF) SELECT * FROM mix_chk WHERE id < 0;
+});
+like($mix_plan_after, qr/One-Time Filter: false/,
+	'standby L2 invalidates CHECK constraint metadata on VALIDATE CONSTRAINT from L2-off primary');
+is( $standby_on->safe_psql('postgres',
+		"SELECT coalesce(pg_get_replica_identity_index('mix_part')::text, 'none')"),
+	'mix_part_id_idx',
+	'standby L2 invalidates partitioned table rd_replidindex after ATTACH PARTITION from L2-off primary');
+
+$standby_on->stop;
+$primary_off->stop;
 
 done_testing();

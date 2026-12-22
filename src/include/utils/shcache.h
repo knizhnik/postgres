@@ -25,7 +25,9 @@ typedef enum ShCacheKind
 
 typedef enum ShCacheLookupResult
 {
-	SHCACHE_FOUND = 0,			/* hit: copied into caller's memory context */
+	SHCACHE_FOUND = 0,			/* hit: copied into CurTransactionContext;
+								 * caller must pfree and
+								 * Confirm/RejectHitInstall */
 	SHCACHE_MISS_LOAD,			/* miss: caller loads & calls Finish/Abort */
 	SHCACHE_MISS_BYPASS,		/* ineligible: caller loads locally only */
 } ShCacheLookupResult;
@@ -33,23 +35,17 @@ typedef enum ShCacheLookupResult
 /*
  * Invalidation state sampled before a backend starts reading the catalogs to
  * build an entry.  The entry may be published only if neither value has
- * moved by then: msg_seq counts sinval messages inserted into the queue, and
- * drain_seq counts batches of messages applied to L2 by any backend.
+ * moved by then: msg_seq counts sinval messages inserted into the queue plus
+ * out-of-band bumps via SharedInvalidBumpTotalSeq() and
+ * SIForceAllBackendsReset(), and drain_seq is bumped before each batch of
+ * messages is applied to L2 and by ShCacheUnwindInvalGap(),
+ * SharedCacheInvalidateAll(), ShCachePurgeDatabaseFenced(), and L2 disable.
  */
 typedef struct ShCacheStamp
 {
 	uint64		msg_seq;
 	uint64		drain_seq;
 } ShCacheStamp;
-
-/*
- * Identifies one L2 entry:
- *	 CATTUP, CATLIST: cache_id is the syscache ID, obj_hash the CatCache hash
- *		value, and key_bytes the encoded lookup keys (exact match).
- *	 RELCACHE, PARTDESC: cache_id is 0, obj_hash the relation OID, and there
- *		are no key bytes.
- * db_id is the database OID, or InvalidOid for shared catalogs.
- */
 
 /*
  * Stack-allocated handle tracking an L2 lookup or in-progress miss so that
@@ -60,22 +56,24 @@ typedef struct ShCacheLoadHandle
 {
 	bool		active;			/* true if this handle owns a LOADING stub */
 	bool		can_store;		/* true if FinishLoad may store into L2 */
-	bool		miss_recorded;	/* true if miss counter was already bumped */
 	ShCacheKind kind;
 	Oid			db_id;
 	int16		cache_id;
 	uint32		obj_hash;
-	uint32		bucket_hash;
+	uint32		bucket_hash;	/* routing hash of kind, db_id, cache_id,
+								 * obj_hash */
 	ShCacheStamp start;
-	uint64		global_epoch;
-	uint64		kind_epoch;
+	uint64		global_epoch;	/* shcache_ctl->global_epoch at lookup */
+	uint64		kind_epoch;		/* catlist_epoch[cache_id] for CATLIST,
+								 * relcache_epoch for RELCACHE/PARTDESC, 1 for
+								 * CATTUP, sampled at lookup */
 	dsa_pointer stub_dp;
 	uint16		key_len;
 	char	   *key_alloc;		/* CurTransactionContext copy of long keys */
 	char		key_inline[128];
 } ShCacheLoadHandle;
 
-/* Counters reported by pg_cache_stats() */
+/* Counters reported by SharedCacheGetStats() (and pg_cache_stats() in tests/extensions) */
 typedef struct ShCacheStats
 {
 	uint64		bytes;			/* allocation size of valid entries */
@@ -86,7 +84,8 @@ typedef struct ShCacheStats
 	uint64		rel_hits;		/* RELCACHE and PARTDESC lookups */
 	uint64		rel_misses;
 	uint64		evictions;		/* live entries evicted for space */
-	uint64		invals;			/* entries deleted plus epoch bumps */
+	uint64		invals;			/* point deletes, db purges (>=1), global or
+								 * relcache epoch resets */
 } ShCacheStats;
 
 /* GUC: soft limit on shared L2 cache size, in kB (0 = disabled) */
@@ -95,8 +94,26 @@ extern PGDLLIMPORT int shared_cache_max_size;
 struct HeapTupleHeaderData;
 
 extern void SharedCacheInitBackend(void);
+extern bool SharedCacheIsActive(void);
+
+/*
+ * Check whether this backend may read from or publish to the shared L2 cache.
+ *
+ * When a reload changed shared_cache_max_size (or disable_cleanup_pending is
+ * set), an otherwise eligible backend enforces the new limit before checking
+ * ShCacheLimitBytes() == 0, which may attach to shcache_dsa and acquire
+ * inval_lock and partition locks.
+ */
 extern bool SharedCacheCanUse(void);
 extern void SharedCacheSyncInvalidations(void);
+
+/*
+ * Guard the inval gap (the window after a catalog change becomes visible to
+ * concurrent backends or standby readers and before its sinval messages are
+ * queued) so other backends bypass L2 throughout that window.
+ *
+ * Calls are nestable per backend via PGPROC->shcacheInvalGapDepth.
+ */
 extern void SharedCacheEnterInvalGap(void);
 extern void SharedCacheExitInvalGap(void);
 extern void SharedCacheProcExitCleanup(void);
@@ -106,6 +123,16 @@ extern void SharedCacheMarkHistoricTaint(void);
 extern void SharedCacheClearHistoricTaint(void);
 extern bool SharedCacheEnsureTupleHintCommitted(struct HeapTupleHeaderData *tup_hdr);
 
+/*
+ * Look up an entry in shared L2 or reserve a LOADING stub on a miss.
+ *
+ * Identifies one L2 entry:
+ *	 CATTUP, CATLIST: cache_id is the syscache ID, obj_hash the CatCache hash
+ *		value, and key_bytes the encoded lookup keys (exact match).
+ *	 RELCACHE, PARTDESC: cache_id is 0, obj_hash the relation OID, and there
+ *		are no key bytes.
+ * db_id is the database OID, or InvalidOid for shared catalogs.
+ */
 extern ShCacheLookupResult SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 														Oid db_id,
 														int16 cache_id,
@@ -125,6 +152,7 @@ extern void SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 								  bool publish_ok);
 
 extern void SharedCacheAbortLoad(ShCacheLoadHandle *handle);
+extern void SharedCacheAbortLoadOnError(ShCacheLoadHandle *handle);
 
 extern void SharedCacheGetStats(ShCacheStats *stats);
 

@@ -243,6 +243,7 @@ static Relation RelCacheMaterializeImage(Oid relationId, const char *data,
 
 /*
  *		macros to manipulate the lookup hashtable
+ * maintain RelCacheTotalBytes and RelCacheClockList
  */
 #define RelationCacheInsert(RELATION, replace_allowed)	\
 do { \
@@ -250,7 +251,7 @@ do { \
 	hentry = (RelIdCacheEnt *) hash_search(RelationIdCache, \
 										   &((RELATION)->rd_id), \
 										   HASH_ENTER, &found); \
-	(RELATION)->rd_cache_count = \
+	(RELATION)->rd_cache_count =	/* eviction & size tracking; partitioned tables/indexes are costly to rebuild */ \
 		((RELATION)->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || \
 		 (RELATION)->rd_rel->relkind == RELKIND_PARTITIONED_INDEX) ? 2 : 0; \
 	(RELATION)->rd_cache_tick = relcache_tick; \
@@ -295,6 +296,7 @@ do { \
 		RELATION = NULL; \
 } while(0)
 
+/* delete entry from RelCacheClockList as well as hash table */
 #define RelationCacheDelete(RELATION) \
 do { \
 	RelIdCacheEnt *hentry; \
@@ -1739,6 +1741,9 @@ IndexSupportInitialize(oidvector *indclass,
  * built from now on see changed support procedures.  Index relcache entries
  * already built keep their rd_support values.  The next load of an opclass
  * entry overwrites its supportProcs array (zeroing it first).
+ *
+ * Also advance OpClassAmprocGen so RelationFlushStalePartKey() can drop
+ * stale local PartitionKey/PartitionDesc entries on pg_amproc invalidation.
  */
 static void
 InvalidateOpClassCache(Datum arg, int cacheid, uint32 hashvalue)
@@ -1762,6 +1767,10 @@ RelCacheGetAmprocGen(void)
 	return OpClassAmprocGen;
 }
 
+/*
+ * Probe backend-local RelationIdCache without opening the relation; returns
+ * '\0' on a miss and RELPERSISTENCE_TEMP when rd_islocaltemp is set.
+ */
 char
 RelCacheRelationPersistence(Oid relationId)
 {
@@ -1781,7 +1790,11 @@ RelCacheRelationPersistence(Oid relationId)
 /*
  * Drop a cached PartitionKey (and any PartitionDesc sorted/hashed with it)
  * once an AMPROCNUM invalidation has advanced OpClassAmprocGen and no caller
- * holds a reference to the relation.
+ * holds a reference to the relation.  L1 PartitionKey holds AM support-proc
+ * FmgrInfo cached at build time and is not serialized into L2; flushing stale
+ * L1 partition keys ensures subsequent lookups rebuild them against the new
+ * pg_amproc state and stay coherent with deserialized L2 PartitionDesc images
+ * across backends.
  */
 static bool
 RelationFlushStalePartKey(Relation relation)
@@ -1886,9 +1899,9 @@ LookupOpclassInfo(Oid operatorClassOid,
 	 * class cache and force reloading of the info on each call.  This models
 	 * no real-world behavior, since apart from pg_amproc changes the cache
 	 * entries are never invalidated.  However it can be helpful for detecting
-	 * bugs in the cache loading logic itself, such as reliance on a non-nailed
-	 * index.  Given the limited use-case and the fact that this adds a great
-	 * deal of expense, we enable it only for high values of
+	 * bugs in the cache loading logic itself, such as reliance on a
+	 * non-nailed index.  Given the limited use-case and the fact that this
+	 * adds a great deal of expense, we enable it only for high values of
 	 * debug_discard_caches.
 	 */
 #ifdef DISCARD_CACHES_ENABLED
@@ -2302,7 +2315,8 @@ RelationIdGetRelation(Oid relationId)
 
 		/*
 		 * Count the access, at most once per transaction, so that a scan that
-		 * opens many relations does not make them all look hot.
+		 * opens many relations does not make them all look hot, and flush any
+		 * stale PartitionKey before pinning.
 		 */
 		if (rd->rd_cache_tick != relcache_tick)
 		{
@@ -2376,18 +2390,19 @@ RelationIdGetRelation(Oid relationId)
 		}
 		else if (sh_res == SHCACHE_MISS_LOAD)
 		{
-			Relation	pinned_rd = NULL;
+			Relation volatile pinned_rd = NULL;
+			Relation volatile built_rd = NULL;
 
 			RelCacheBuilds++;
 			PG_TRY();
 			{
-				rd = RelationBuildDesc(relationId, true);
+				built_rd = RelationBuildDesc(relationId, true);
 
 				/* Pin first: anything below may process invalidations */
-				if (RelationIsValid(rd))
+				if (RelationIsValid(built_rd))
 				{
-					RelationIncrementReferenceCount(rd);
-					pinned_rd = rd;
+					RelationIncrementReferenceCount(built_rd);
+					pinned_rd = built_rd;
 				}
 
 				/*
@@ -2397,37 +2412,37 @@ RelationIdGetRelation(Oid relationId)
 				 * invalidation stamp rather than re-upserted from a partial
 				 * lazy-list scan later.
 				 */
-				if (RelationIsValid(rd) &&
-					RelCacheIsShareable(rd) &&
+				if (RelationIsValid(built_rd) &&
+					RelCacheIsShareable(built_rd) &&
 					SharedCacheCanUse())
 				{
-					char		relkind = rd->rd_rel->relkind;
+					char		relkind = built_rd->rd_rel->relkind;
 
 					if (relkind == RELKIND_RELATION ||
 						relkind == RELKIND_PARTITIONED_TABLE ||
 						relkind == RELKIND_TOASTVALUE)
-						list_free(RelationGetIndexList(rd));
+						list_free(RelationGetIndexList(built_rd));
 
 					if (relkind == RELKIND_RELATION ||
 						relkind == RELKIND_PARTITIONED_TABLE)
 					{
-						list_free(RelationGetStatExtList(rd));
-						if (!rd->rd_fkeyvalid)
+						list_free(RelationGetStatExtList(built_rd));
+						if (!built_rd->rd_fkeyvalid)
 						{
-							List	   *fkeys = RelationGetFKeyList(rd);
+							List	   *fkeys = RelationGetFKeyList(built_rd);
 
-							if (fkeys != rd->rd_fkeylist)
+							if (fkeys != built_rd->rd_fkeylist)
 								list_free_deep(fkeys);
 						}
 					}
 				}
 
-				if (RelationIsValid(rd) &&
-					RelCacheIsShareable(rd) &&
+				if (RelationIsValid(built_rd) &&
+					RelCacheIsShareable(built_rd) &&
 					SharedCacheCanUse())
 				{
 					Size		img_len = 0;
-					char	   *img_buf = RelCacheSerializeImage(rd, &img_len);
+					char	   *img_buf = RelCacheSerializeImage(built_rd, &img_len);
 
 					if (img_buf != NULL)
 					{
@@ -2441,11 +2456,12 @@ RelationIdGetRelation(Oid relationId)
 			{
 				if (RelationIsValid(pinned_rd))
 					RelationDecrementReferenceCount(pinned_rd);
-				SharedCacheAbortLoad(&sh_handle);
+				SharedCacheAbortLoadOnError(&sh_handle);
 				PG_RE_THROW();
 			}
 			PG_END_TRY();
 
+			rd = built_rd;
 			return rd;
 		}
 	}
@@ -2547,7 +2563,7 @@ RelationCloseCleanup(Relation relation)
 	 */
 	if (RelationHasReferenceCountZero(relation))
 	{
-		bool		freed = false;
+		bool		freed = false;	/* refresh L1 memsize if children freed */
 
 		if (relation->rd_pdcxt != NULL &&
 			relation->rd_pdcxt->firstchild != NULL)
@@ -2767,6 +2783,7 @@ RelationDestroyRelation(Relation relation, bool remember_tupdesc)
 {
 	Assert(RelationHasReferenceCountZero(relation));
 
+	/* uncharge relcache entry's estimated memory */
 	Assert(RelCacheTotalBytes >= relation->rd_memsize);
 	RelCacheTotalBytes -= relation->rd_memsize;
 	relation->rd_memsize = 0;
@@ -3150,7 +3167,10 @@ RelationRebuildRelation(Relation relation)
 		/* And now we can throw away the temporary entry */
 		RelationDestroyRelation(newrel, !keep_tupdesc);
 
-		/* charge the rebuilt contents (newrel's old charge was just undone) */
+		/*
+		 * charge the rebuilt contents (RelationDestroyRelation(newrel) just
+		 * freed the old entry's moved charge)
+		 */
 		relation->rd_memsize = RelationEstimateSize(relation);
 		RelCacheTotalBytes += relation->rd_memsize;
 	}
@@ -3386,7 +3406,8 @@ RelationCacheEvictSome(bool at_eoxact)
 
 /*
  * RelCacheGetLimitStats
- *		Report relcache size and eviction counters (for pg_cache_stats()).
+ *		Report relcache size and eviction counters (for stats reporters such
+ *		as pg_cache_stats()).
  */
 void
 RelCacheGetLimitStats(uint64 *bytes, int64 *nentries, uint64 *builds,
@@ -3852,6 +3873,7 @@ AtEOXact_RelationCache(bool isCommit)
 	NextEOXactTupleDescNum = 0;
 	EOXactTupleDescArrayLen = 0;
 
+	/* enforce L1 relcache limit at transaction end */
 	if (unlikely(relation_cache_max_size > 0) &&
 		RelCacheTotalBytes > (uint64) relation_cache_max_size * 1024)
 		RelationCacheEvictSome(true);
@@ -5430,7 +5452,7 @@ RelationGetIndexList(Relation relation)
 	HeapTuple	htup;
 	List	   *result;
 	List	   *oldlist;
-	char		replident;
+	char		replident;		/* read after table_open() */
 	Oid			pkeyIndex = InvalidOid;
 	Oid			candidateIndex = InvalidOid;
 	bool		pkdeferrable = false;
@@ -5456,7 +5478,10 @@ RelationGetIndexList(Relation relation)
 
 	indrel = table_open(IndexRelationId, AccessShareLock);
 
-	/* After table_open(), which may have rebuilt the relation */
+	/*
+	 * After table_open(), which may have rebuilt the relation and replaced
+	 * rd_rel
+	 */
 	replident = relation->rd_rel->relreplident;
 	indscan = systable_beginscan(indrel, IndexIndrelidIndexId, true,
 								 NULL, 1, &skey);
@@ -8447,14 +8472,14 @@ fail:
 	}
 	PG_CATCH();
 	{
-		RelationDestroyRelation(relation, false);
+		RelCacheAbortMaterialize(relation, NULL);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
 
 	if (!ok)
 	{
-		RelationDestroyRelation(relation, false);
+		RelCacheAbortMaterialize(relation, NULL);
 		return NULL;
 	}
 

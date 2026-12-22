@@ -122,10 +122,7 @@
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_partitioned_table.h"
-#include "catalog/pg_policy.h"
-#include "catalog/pg_rewrite.h"
 #include "catalog/pg_statistic_ext.h"
-#include "catalog/pg_trigger.h"
 #include "miscadmin.h"
 #include "storage/procnumber.h"
 #include "storage/sinval.h"
@@ -1556,6 +1553,15 @@ CacheInvalidateHeapTupleCommon(Relation relation,
 		else
 			return;
 	}
+
+	/*
+	 * The remaining catalogs feed relcache and PartitionDesc images in the
+	 * shared L2 cache.  These are sent even if L2 is disabled here, because a
+	 * standby replaying our WAL may have it enabled.  Relations with
+	 * triggers, rules or policies are never shared (see
+	 * RelCacheIsShareable()), so pg_trigger, pg_rewrite and pg_policy need
+	 * nothing here.
+	 */
 	else if (tupleRelId == AttrDefaultRelationId)
 	{
 		Form_pg_attrdef adtup = (Form_pg_attrdef) GETSTRUCT(tuple);
@@ -1594,33 +1600,6 @@ CacheInvalidateHeapTupleCommon(Relation relation,
 		if (!OidIsValid(parttup->partrelid))
 			return;
 		relationId = parttup->partrelid;
-		databaseId = MyDatabaseId;
-	}
-	else if (tupleRelId == TriggerRelationId)
-	{
-		Form_pg_trigger trigtup = (Form_pg_trigger) GETSTRUCT(tuple);
-
-		if (!OidIsValid(trigtup->tgrelid))
-			return;
-		relationId = trigtup->tgrelid;
-		databaseId = MyDatabaseId;
-	}
-	else if (tupleRelId == RewriteRelationId)
-	{
-		Form_pg_rewrite rwtup = (Form_pg_rewrite) GETSTRUCT(tuple);
-
-		if (!OidIsValid(rwtup->ev_class))
-			return;
-		relationId = rwtup->ev_class;
-		databaseId = MyDatabaseId;
-	}
-	else if (tupleRelId == PolicyRelationId)
-	{
-		Form_pg_policy poltup = (Form_pg_policy) GETSTRUCT(tuple);
-
-		if (!OidIsValid(poltup->polrelid))
-			return;
-		relationId = poltup->polrelid;
 		databaseId = MyDatabaseId;
 	}
 	else

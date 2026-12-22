@@ -394,7 +394,7 @@
   options => 'bytea_output_options',
 },
 
-{ name => 'catalog_cache_max_size', type => 'int', context => 'PGC_USERSET', group => 'RESOURCES_MEM',
+{ name => 'catalog_cache_max_size', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
   short_desc => 'Sets a soft limit on the size of the system catalog cache of each backend.',
   long_desc => '0 means no limit.',
   flags => 'GUC_UNIT_KB',
@@ -2564,7 +2564,7 @@
   max => '1000000.0',
 },
 
-{ name => 'relation_cache_max_size', type => 'int', context => 'PGC_USERSET', group => 'RESOURCES_MEM',
+{ name => 'relation_cache_max_size', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
   short_desc => 'Sets a soft limit on the size of the relation cache of each backend.',
   long_desc => '0 means no limit.',
   flags => 'GUC_UNIT_KB',

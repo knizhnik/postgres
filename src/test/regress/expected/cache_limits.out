@@ -27,6 +27,13 @@ SELECT count(*) FROM pg_cache_stats();
 (1 row)
 
 RESET SESSION AUTHORIZATION;
+-- Only superusers may configure L1 eviction limits (PGC_SUSET)
+SET SESSION AUTHORIZATION regress_cachelim_unpriv;
+SET catalog_cache_max_size = '64kB';
+ERROR:  permission denied to set parameter "catalog_cache_max_size"
+SET relation_cache_max_size = '64kB';
+ERROR:  permission denied to set parameter "relation_cache_max_size"
+RESET SESSION AUTHORIZATION;
 -- Pass-by-reference keys of negative CatCTup entries must be counted toward
 -- catalog_cache_max_size so oversized negative lookups trigger eviction.
 SET catalog_cache_max_size = '64kB';
@@ -122,6 +129,15 @@ SELECT count(*) FROM cachelim_part;
  count 
 -------
     40
+(1 row)
+
+-- Confirm both L1 limits actually evicted entries during the workload
+SELECT catcache_evictions > 0 AS ok_cevict,
+       relcache_evictions > 0 AS ok_revict
+FROM pg_cache_stats();
+ ok_cevict | ok_revict 
+-----------+-----------
+ t         | t
 (1 row)
 
 DROP TABLE cachelim_part;

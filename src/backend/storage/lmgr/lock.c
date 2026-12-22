@@ -330,7 +330,9 @@ static HTAB *LockMethodLocalHash;
 
 /* private state for error cleanup */
 static LOCALLOCK *StrongLockInProgress;
-static int	MyStrongLockCount = 0;
+
+/* count of relation locks > ShareUpdateExclusiveLock (holdsStrongLockCount) */
+static int	MyFastPathStrongLockCount = 0;
 static LOCALLOCK *awaitedLock;
 static ResourceOwner awaitedOwner;
 
@@ -1543,8 +1545,8 @@ RemoveLocalLock(LOCALLOCK *locallock)
 		Assert(pg_atomic_read_u32(&FastPathStrongRelationLocks[fasthashcode]) > 0);
 		pg_atomic_fetch_sub_u32(&FastPathStrongRelationLocks[fasthashcode], 1);
 		locallock->holdsStrongLockCount = false;
-		Assert(MyStrongLockCount > 0);
-		MyStrongLockCount--;
+		Assert(MyFastPathStrongLockCount > 0);
+		MyFastPathStrongLockCount--;
 	}
 
 	if (!hash_search(LockMethodLocalHash,
@@ -1875,7 +1877,7 @@ BeginStrongLockAcquire(LOCALLOCK *locallock, uint32 fasthashcode)
 
 	pg_atomic_fetch_add_u32(&FastPathStrongRelationLocks[fasthashcode], 1);
 	locallock->holdsStrongLockCount = true;
-	MyStrongLockCount++;
+	MyFastPathStrongLockCount++;
 	StrongLockInProgress = locallock;
 }
 
@@ -1907,8 +1909,8 @@ AbortStrongLockAcquire(void)
 	Assert(pg_atomic_read_u32(&FastPathStrongRelationLocks[fasthashcode]) > 0);
 	pg_atomic_fetch_sub_u32(&FastPathStrongRelationLocks[fasthashcode], 1);
 	locallock->holdsStrongLockCount = false;
-	Assert(MyStrongLockCount > 0);
-	MyStrongLockCount--;
+	Assert(MyFastPathStrongLockCount > 0);
+	MyFastPathStrongLockCount--;
 	StrongLockInProgress = NULL;
 }
 
@@ -3577,8 +3579,8 @@ AtPrepare_Locks(void)
 		 */
 		if (locallock->holdsStrongLockCount)
 		{
-			Assert(MyStrongLockCount > 0);
-			MyStrongLockCount--;
+			Assert(MyFastPathStrongLockCount > 0);
+			MyFastPathStrongLockCount--;
 			locallock->holdsStrongLockCount = false;
 		}
 
@@ -4889,23 +4891,23 @@ LockWaiterCount(const LOCKTAG *locktag)
 }
 
 /*
- * HaveStrongLocksHeld -- does this backend hold any heavyweight lock at or
- * above ShareUpdateExclusiveLock (including on shared catalogs or non-relation
- * lock tags)?
+ * HoldsLockAtOrAboveShareUpdateExclusive -- does this backend hold any
+ * heavyweight lock at or above ShareUpdateExclusiveLock (including on shared
+ * catalogs or non-relation lock tags)?
  *
  * Used by the shared cache singleflight wait path so a waiter never sleeps on
  * a loader that might block on one of the waiter's locks (including
- * self-conflicting ShareUpdateExclusiveLock).  Only called when an active
- * LOADING stub is encountered, so scanning the small per-backend locallock
- * table is negligible.
+ * self-conflicting ShareUpdateExclusiveLock).  MyFastPathStrongLockCount tracks
+ * holdsStrongLockCount (> ShareUpdateExclusiveLock on relations), so > 0 is a
+ * valid O(1) fast path; otherwise scan the small per-backend locallock table.
  */
 bool
-HaveStrongLocksHeld(void)
+HoldsLockAtOrAboveShareUpdateExclusive(void)
 {
 	HASH_SEQ_STATUS status;
 	LOCALLOCK  *locallock;
 
-	if (MyStrongLockCount > 0)
+	if (MyFastPathStrongLockCount > 0)
 		return true;
 
 	if (LockMethodLocalHash == NULL)
