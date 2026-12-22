@@ -31,6 +31,7 @@ tests += {
       't/020_shared_cache_correctness.pl',
       't/021_shared_cache_standby.pl',
       't/022_shared_cache_commit_gap.pl',
+      't/024_plan_cache_limit.pl',
     ],
     # The injection points are cluster-wide, so disable installcheck
     'runningcheck': false,

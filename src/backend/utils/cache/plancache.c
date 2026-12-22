@@ -87,12 +87,25 @@
  */
 static dlist_head saved_plan_list = DLIST_STATIC_INIT(saved_plan_list);
 
+/* Per-backend plan cache size accounting and eviction state */
+static uint64 PlanCacheGPlanBytes = 0;
+static uint64 PlanCacheQueryBytes = 0;
+static bool plancache_evicting = false;
+
+#define PLANCACHE_EVICT_MAX_HEADROOM (1024 * 1024)
+
 /*
  * This is the head of the backend's list of CachedExpressions.
  */
 static dlist_head cached_expression_list = DLIST_STATIC_INIT(cached_expression_list);
 
 static void ReleaseGenericPlan(CachedPlanSource *plansource);
+static void PlanCacheAccountAddGPlan(CachedPlanSource *plansource);
+static void PlanCacheAccountSubGPlan(CachedPlanSource *plansource);
+static void PlanCacheAccountAddQuery(CachedPlanSource *plansource);
+static void PlanCacheAccountSubQuery(CachedPlanSource *plansource);
+static void PlanCacheTouch(CachedPlanSource *plansource);
+static void PlanCacheEvictSome(CachedPlanSource *exclude);
 static bool StmtPlanRequiresRevalidation(CachedPlanSource *plansource);
 static bool BuildingPlanRequiresSnapshot(CachedPlanSource *plansource);
 static List *RevalidateCachedQuery(CachedPlanSource *plansource,
@@ -144,6 +157,7 @@ ResourceOwnerForgetPlanCacheRef(ResourceOwner owner, CachedPlan *plan)
 
 /* GUC parameter */
 int			plan_cache_mode = PLAN_CACHE_MODE_AUTO;
+int			plan_cache_max_size = 0;
 
 /*
  * InitPlanCache: initialize module during InitPostgres.
@@ -586,6 +600,10 @@ SaveCachedPlan(CachedPlanSource *plansource)
 	dlist_push_tail(&saved_plan_list, &plansource->node);
 
 	plansource->is_saved = true;
+	PlanCacheAccountAddQuery(plansource);
+	if (unlikely(plan_cache_max_size > 0) &&
+		PlanCacheGPlanBytes + PlanCacheQueryBytes > (uint64) plan_cache_max_size * 1024)
+		PlanCacheEvictSome(plansource);
 }
 
 /*
@@ -601,15 +619,16 @@ DropCachedPlan(CachedPlanSource *plansource)
 {
 	Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
 
+	/* Decrement generic CachedPlan's refcount and drop if no longer needed */
+	ReleaseGenericPlan(plansource);
+	PlanCacheAccountSubQuery(plansource);
+
 	/* If it's been saved, remove it from the list */
 	if (plansource->is_saved)
 	{
 		dlist_delete(&plansource->node);
 		plansource->is_saved = false;
 	}
-
-	/* Decrement generic CachedPlan's refcount and drop if no longer needed */
-	ReleaseGenericPlan(plansource);
 
 	/* Mark it no longer valid */
 	plansource->magic = 0;
@@ -629,6 +648,7 @@ static void
 ReleaseGenericPlan(CachedPlanSource *plansource)
 {
 	/* Be paranoid about the possibility that ReleaseCachedPlan fails */
+	PlanCacheAccountSubGPlan(plansource);
 	if (plansource->gplan)
 	{
 		CachedPlan *plan = plansource->gplan;
@@ -637,6 +657,131 @@ ReleaseGenericPlan(CachedPlanSource *plansource)
 		plansource->gplan = NULL;
 		ReleaseCachedPlan(plan, NULL);
 	}
+}
+
+static void
+PlanCacheAccountAddGPlan(CachedPlanSource *plansource)
+{
+	PlanCacheAccountSubGPlan(plansource);
+	if (plansource->is_saved && plansource->gplan != NULL)
+	{
+		Size		sz = MemoryContextMemAllocated(plansource->gplan->context, true);
+
+		plansource->gplan_bytes = sz;
+		PlanCacheGPlanBytes += sz;
+	}
+}
+
+static void
+PlanCacheAccountSubGPlan(CachedPlanSource *plansource)
+{
+	if (plansource->gplan_bytes > 0)
+	{
+		Assert(PlanCacheGPlanBytes >= plansource->gplan_bytes);
+		PlanCacheGPlanBytes -= plansource->gplan_bytes;
+		plansource->gplan_bytes = 0;
+	}
+}
+
+static void
+PlanCacheAccountAddQuery(CachedPlanSource *plansource)
+{
+	PlanCacheAccountSubQuery(plansource);
+	if (plansource->is_saved && plansource->query_context != NULL)
+	{
+		Size		sz = MemoryContextMemAllocated(plansource->query_context, true);
+
+		plansource->query_bytes = sz;
+		PlanCacheQueryBytes += sz;
+	}
+}
+
+static void
+PlanCacheAccountSubQuery(CachedPlanSource *plansource)
+{
+	if (plansource->query_bytes > 0)
+	{
+		Assert(PlanCacheQueryBytes >= plansource->query_bytes);
+		PlanCacheQueryBytes -= plansource->query_bytes;
+		plansource->query_bytes = 0;
+	}
+}
+
+static void
+PlanCacheTouch(CachedPlanSource *plansource)
+{
+	if (plansource->is_saved && dlist_has_next(&saved_plan_list, &plansource->node))
+	{
+		dlist_delete(&plansource->node);
+		dlist_push_tail(&saved_plan_list, &plansource->node);
+	}
+}
+
+/*
+ * PlanCacheEvictSome
+ *		Trim backend-local cached generic plans and rewritten query trees to
+ *		stay within plan_cache_max_size (soft limit), evicting least-recently
+ *		used entries first.  Pass 1 drops unpinned generic plans; pass 2 drops
+ *		revalidatable query_contexts if still over target.
+ */
+static void
+PlanCacheEvictSome(CachedPlanSource *exclude)
+{
+	uint64		limit_bytes;
+	uint64		headroom;
+	uint64		target;
+	dlist_iter	iter;
+
+	if (plancache_evicting || plan_cache_max_size <= 0)
+		return;
+
+	limit_bytes = (uint64) plan_cache_max_size * 1024;
+	if (PlanCacheGPlanBytes + PlanCacheQueryBytes <= limit_bytes)
+		return;
+
+	plancache_evicting = true;
+	headroom = Min(limit_bytes / 10, (uint64) PLANCACHE_EVICT_MAX_HEADROOM);
+	target = limit_bytes - headroom;
+
+	/*
+	 * Evict least-recently used entries in a single pass: drop both gplan and
+	 * query_context of each cold entry before touching warmer entries, so cold
+	 * query trees cannot displace hot generic plans.
+	 */
+	dlist_foreach(iter, &saved_plan_list)
+	{
+		CachedPlanSource *ps = dlist_container(CachedPlanSource, node, iter.cur);
+
+		if (PlanCacheGPlanBytes + PlanCacheQueryBytes <= target)
+			break;
+		if (ps == exclude || ps->active_depth > 0)
+			continue;
+		if (ps->gplan != NULL)
+		{
+			if (ps->gplan->refcount > 1)
+				continue;
+			ReleaseGenericPlan(ps);
+		}
+		if (PlanCacheGPlanBytes + PlanCacheQueryBytes > target &&
+			ps->query_context != NULL &&
+			StmtPlanRequiresRevalidation(ps))
+		{
+			ps->is_valid = false;
+			ps->query_list = NIL;
+			ps->relationOids = NIL;
+			ps->invalItems = NIL;
+			ps->search_path = NULL;
+			PlanCacheAccountSubQuery(ps);
+			{
+				MemoryContext qcxt = ps->query_context;
+
+				ps->query_context = NULL;
+				MemoryContextDelete(qcxt);
+			}
+		}
+	}
+
+	plancache_evicting = false;
 }
 
 /*
@@ -782,6 +927,7 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	 * reasonably sane state.  (The generic plan won't get unlinked yet, but
 	 * that's acceptable.)
 	 */
+	PlanCacheAccountSubQuery(plansource);
 	if (plansource->query_context)
 	{
 		MemoryContext qcxt = plansource->query_context;
@@ -793,6 +939,9 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	/* Drop the generic plan reference if any */
 	ReleaseGenericPlan(plansource);
 
+	plansource->active_depth++;
+	PG_TRY();
+	{
 	/*
 	 * Now re-do parse analysis and rewrite.  This not incidentally acquires
 	 * the locks we need to do planning safely.
@@ -932,6 +1081,13 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 
 	plansource->query_context = querytree_context;
 	plansource->query_list = qlist;
+	PlanCacheAccountAddQuery(plansource);
+	}
+	PG_FINALLY();
+	{
+		plansource->active_depth--;
+	}
+	PG_END_TRY();
 
 	/*
 	 * Note: we do not reset generic_cost or total_custom_cost, although we
@@ -1097,8 +1253,17 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
 	/*
 	 * Generate the plan.
 	 */
-	plist = pg_plan_queries(qlist, plansource->query_string,
-							plansource->cursor_options, boundParams);
+	plansource->active_depth++;
+	PG_TRY();
+	{
+		plist = pg_plan_queries(qlist, plansource->query_string,
+								plansource->cursor_options, boundParams);
+	}
+	PG_FINALLY();
+	{
+		plansource->active_depth--;
+	}
+	PG_END_TRY();
 
 	/* Release snapshot if we got one */
 	if (snapshot_set)
@@ -1347,6 +1512,7 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 				/* saved plans all live under CacheMemoryContext */
 				MemoryContextSetParent(plan->context, CacheMemoryContext);
 				plan->is_saved = true;
+				PlanCacheAccountAddGPlan(plansource);
 			}
 			else
 			{
@@ -1420,6 +1586,13 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 		PlannedStmt *pstmt = (PlannedStmt *) lfirst(lc);
 
 		pstmt->planOrigin = customplan ? PLAN_STMT_CACHE_CUSTOM : PLAN_STMT_CACHE_GENERIC;
+	}
+
+	if (unlikely(plan_cache_max_size > 0))
+	{
+		PlanCacheTouch(plansource);
+		if (PlanCacheGPlanBytes + PlanCacheQueryBytes > (uint64) plan_cache_max_size * 1024)
+			PlanCacheEvictSome(plansource);
 	}
 
 	return plan;
@@ -1625,6 +1798,9 @@ CachedPlanIsSimplyValid(CachedPlanSource *plansource, CachedPlan *plan,
 	Assert(plansource->search_path != NULL);
 	if (!SearchPathMatchesCurrentEnvironment(plansource->search_path))
 		return false;
+
+	if (unlikely(plan_cache_max_size > 0))
+		PlanCacheTouch(plansource);
 
 	/* It's still good.  Bump refcount if requested. */
 	if (owner)

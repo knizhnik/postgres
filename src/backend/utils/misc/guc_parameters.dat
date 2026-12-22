@@ -2398,6 +2398,16 @@
   max => 'INT_MAX',
 },
 
+{ name => 'plan_cache_max_size', type => 'int', context => 'PGC_USERSET', group => 'RESOURCES_MEM',
+  short_desc => 'Sets a soft limit on the size of cached query plans of each backend.',
+  long_desc => '0 means no limit.',
+  flags => 'GUC_UNIT_KB',
+  variable => 'plan_cache_max_size',
+  boot_val => '0',
+  min => '0',
+  max => 'MAX_KILOBYTES',
+},
+
 { name => 'plan_cache_mode', type => 'enum', context => 'PGC_USERSET', group => 'QUERY_TUNING_OTHER',
   short_desc => 'Controls the planner\'s selection of custom or generic plan.',
   long_desc => 'Prepared statements can have custom and generic plans, and the planner will attempt to choose which is better.  This can be set to override the default behavior.',

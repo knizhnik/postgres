@@ -37,6 +37,7 @@ typedef enum
 
 /* GUC parameter */
 extern PGDLLIMPORT int plan_cache_mode;
+extern PGDLLIMPORT int plan_cache_max_size;
 
 /* Optional callback to editorialize on rewritten parse trees */
 typedef void (*PostRewriteHook) (List *querytree_list, void *arg);
@@ -139,6 +140,9 @@ typedef struct CachedPlanSource
 	int			generation;		/* increments each time we create a plan */
 	/* If CachedPlanSource has been saved, it is a member of a global list */
 	dlist_node	node;			/* list link, if is_saved */
+	Size		gplan_bytes;	/* accounted gplan->context bytes */
+	Size		query_bytes;	/* accounted query_context bytes */
+	int			active_depth;	/* recursion guard against self-eviction */
 	/* State kept to help decide whether to use custom or generic plans: */
 	double		generic_cost;	/* cost of generic plan, or -1 if not known */
 	double		total_custom_cost;	/* total cost of custom plans so far */
