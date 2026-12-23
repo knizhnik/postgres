@@ -39,6 +39,7 @@
 #include "utils/guc_tables.h"
 #include "utils/json.h"
 #include "utils/lsyscache.h"
+#include "utils/plancache.h"
 #include "utils/rel.h"
 #include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
@@ -224,17 +225,27 @@ ExplainQuery(ParseState *pstate, ExplainStmt *stmt,
 	{
 		ListCell   *l;
 
-		/* Explain every plan */
-		foreach(l, rewritten)
+		/* keep plans built under EXPLAIN out of the shared plan cache */
+		plan_cache_explain_depth++;
+		PG_TRY();
 		{
-			ExplainOneQuery(lfirst_node(Query, l),
-							CURSOR_OPT_PARALLEL_OK, NULL, es,
-							pstate, params);
+			/* Explain every plan */
+			foreach(l, rewritten)
+			{
+				ExplainOneQuery(lfirst_node(Query, l),
+								CURSOR_OPT_PARALLEL_OK, NULL, es,
+								pstate, params);
 
-			/* Separate plans with an appropriate separator */
-			if (lnext(rewritten, l) != NULL)
-				ExplainSeparatePlans(es);
+				/* Separate plans with an appropriate separator */
+				if (lnext(rewritten, l) != NULL)
+					ExplainSeparatePlans(es);
+			}
 		}
+		PG_FINALLY();
+		{
+			plan_cache_explain_depth--;
+		}
+		PG_END_TRY();
 	}
 
 	/* emit closing boilerplate */

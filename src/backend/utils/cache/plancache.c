@@ -163,6 +163,7 @@ ResourceOwnerForgetPlanCacheRef(ResourceOwner owner, CachedPlan *plan)
 int			plan_cache_mode = PLAN_CACHE_MODE_AUTO;
 int			plan_cache_max_size = 0;
 bool		shared_plan_cache = true;
+int			plan_cache_explain_depth = 0;
 
 /*
  * InitPlanCache: initialize module during InitPostgres.
@@ -2102,9 +2103,15 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 	char	   *payload;
 	SharedPlanPayloadHeader *hdr;
 
+	/*
+	 * Don't share a plan built while running EXPLAIN.  Extensions such as
+	 * hypopg then show the planner indexes that don't exist, or hide ones that
+	 * do, and other backends must not execute such a plan.
+	 */
 	if (!plansource->is_valid ||
 		TransactionIdIsValid(plan->saved_xmin) ||
-		plan->stmt_list == NIL)
+		plan->stmt_list == NIL ||
+		plan_cache_explain_depth > 0)
 	{
 		SharedCacheAbortLoad(handle);
 		return;

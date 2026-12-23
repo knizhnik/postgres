@@ -93,6 +93,7 @@ my $exp_default = $node->safe_psql(
 	'postgres', q(
 SET plan_cache_mode = force_generic_plan;
 PREPARE p_scan(int) AS SELECT val FROM t1 WHERE id = $1;
+EXECUTE p_scan(10) \g /dev/null
 EXPLAIN (COSTS OFF) EXECUTE p_scan(10);
 ));
 like($exp_default, qr/Index Scan/, 'default GUC plan uses Index Scan');
@@ -105,6 +106,7 @@ SET enable_bitmapscan = off;
 SET enable_indexonlyscan = off;
 SET plan_cache_mode = force_generic_plan;
 PREPARE p_scan(int) AS SELECT val FROM t1 WHERE id = $1;
+EXECUTE p_scan(10) \g /dev/null
 EXPLAIN (COSTS OFF) EXECUTE p_scan(10);
 ));
 like($exp_no_idx, qr/Seq Scan/, 'enable_indexscan=off gets Seq Scan, not cached Index Scan');
@@ -119,6 +121,7 @@ SET enable_bitmapscan = off;
 SET enable_indexscan = off;
 SET plan_cache_mode = force_generic_plan;
 PREPARE p_scan(int) AS SELECT val FROM t1 WHERE id = $1;
+EXECUTE p_scan(10) \g /dev/null
 EXPLAIN (COSTS OFF) EXECUTE p_scan(10);
 ));
 like($exp_no_idx2, qr/Seq Scan/, 'reversed SET order produces Seq Scan');
@@ -132,6 +135,7 @@ SET work_mem = '64MB';
 RESET work_mem;
 SET plan_cache_mode = force_generic_plan;
 PREPARE p_scan(int) AS SELECT val FROM t1 WHERE id = $1;
+EXECUTE p_scan(10) \g /dev/null
 EXPLAIN (COSTS OFF) EXECUTE p_scan(10);
 ));
 like($exp_reset, qr/Index Scan/, 'SET+RESET returns to Index Scan');
@@ -432,6 +436,21 @@ is($ev_sess->query_safe("EXECUTE p_evm_sp(1)"), 'from_temp_evm',
 	'CREATE TEMP TABLE bypassed EvictedQueryMeta');
 
 $ev_sess->quit;
+
+# A plan built under EXPLAIN may reflect planner tricks (hypothetical or
+# hidden indexes), so it must not be shared.
+my $prep = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_explain(int) AS SELECT \$1 + 41;\n";
+my $hits = 'SELECT shcache_plan_hits FROM pg_cache_stats()';
+$node->safe_psql('postgres', $prep . 'EXPLAIN EXECUTE p_explain(1);');
+my $before = $node->safe_psql('postgres', $hits);
+is($node->safe_psql('postgres', $prep . 'EXECUTE p_explain(1);'),
+	'42', 'statement first planned under EXPLAIN runs');
+is($node->safe_psql('postgres', $hits),
+	$before, 'plan built under EXPLAIN was not shared');
+is($node->safe_psql('postgres', $prep . 'EXECUTE p_explain(1);'), '42');
+cmp_ok($node->safe_psql('postgres', $hits),
+	'>', $before, 'plan built by EXECUTE is shared');
 
 $node->stop;
 done_testing();
