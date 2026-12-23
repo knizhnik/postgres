@@ -318,6 +318,39 @@ EXECUTE p_rec;
 	is($second, "(42,43,44)\n$first", "plan with constant $expr is not shared");
 }
 
+# What a literal means is fixed when the statement is analyzed, which can
+# happen under other settings than planning.  A plan must only be shared with
+# backends whose analyzed query is the same.
+my $dmy = qq(to_char('01/02/2026'::date, 'YYYY-MM-DD'));
+is( $node->safe_psql(
+		'postgres', qq(
+SET plan_cache_mode = force_generic_plan;
+SET datestyle = dmy;
+PREPARE p_ds AS SELECT $dmy;
+SET datestyle = mdy;
+EXECUTE p_ds;
+)),
+	'2026-02-01',
+	'literal keeps the meaning it had at PREPARE');
+is( $node->safe_psql(
+		'postgres', qq(
+SET plan_cache_mode = force_generic_plan;
+SET datestyle = mdy;
+PREPARE p_ds AS SELECT $dmy;
+EXECUTE p_ds;
+)),
+	'2026-01-02',
+	'plan analyzed under another DateStyle is not shared');
+
+my $now_sql = qq(
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_now AS SELECT 'now'::timestamptz;
+EXECUTE p_now;
+);
+my $now1 = $node->safe_psql('postgres', $now_sql);
+my $now2 = $node->safe_psql('postgres', $now_sql);
+isnt($now2, $now1, q(plan with a frozen 'now' literal is not shared));
+
 # 10. EvictedQueryMeta fast path skips RevalidateCachedQuery while still
 #     honoring DDL, function, search_path, and temp-table invalidations.
 $node->safe_psql(

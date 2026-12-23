@@ -1250,6 +1250,7 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	 * is already valid.)
 	 */
 	plansource->search_path = GetSearchPathMatcher(querytree_context);
+	plansource->has_query_hash = false;
 
 	MemoryContextSwitchTo(oldcxt);
 
@@ -1674,6 +1675,37 @@ StaticAssertDecl(sizeof(SharedPlanDep) == MAXALIGN(sizeof(SharedPlanDep)),
 				 "SharedPlanDep must be MAXALIGN'd");
 
 /*
+ * Fingerprint the analyzed and rewritten query tree.
+ *
+ * Parse analysis depends on more than the query text and the objects it
+ * references: DateStyle or TimeZone decide what a literal means, and 'now' is
+ * frozen at analysis time.  The settings in force when the statement is
+ * planned may differ from those, so only the tree itself tells whether two
+ * backends are planning the same query.  nodeToString() omits parse
+ * locations, so equal trees give equal strings in every backend.
+ *
+ * The caller must have checked that query_list is valid.
+ */
+static void
+SharedPlanQueryHash(CachedPlanSource *plansource)
+{
+	char	   *str;
+	int			len;
+
+	if (plansource->has_query_hash)
+		return;
+
+	str = nodeToString(plansource->query_list);
+	len = (int) strlen(str);
+	plansource->query_hash[0] =
+		hash_bytes_extended((const unsigned char *) str, len, 0);
+	plansource->query_hash[1] =
+		hash_bytes_extended((const unsigned char *) str, len, 1);
+	plansource->has_query_hash = true;
+	pfree(str);
+}
+
+/*
  * Build an exact lookup key for a generic CachedPlan in the shared L2 cache.
  * When use_evicted_meta is true, reads search_path/relationOids/invalItems
  * from plansource->evicted_meta instead of plansource's live query_context.
@@ -1720,7 +1752,7 @@ BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
 	if (use_evicted_meta)
 	{
 		meta = plansource->evicted_meta;
-		if (meta == NULL)
+		if (meta == NULL || !plansource->has_query_hash)
 			return false;
 		sp = &meta->search_path;
 	}
@@ -1758,7 +1790,10 @@ BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
 		(uint32) list_length(plansource->invalItems);
 	natts = (plansource->resultDesc != NULL) ? (uint32) plansource->resultDesc->natts : 0;
 
-	need = sizeof(guc_hash) + sizeof(Oid) + sizeof(int) + sizeof(uint32) * 7 +
+	if (!use_evicted_meta)
+		SharedPlanQueryHash(plansource);
+
+	need = sizeof(guc_hash) + sizeof(plansource->query_hash) + sizeof(Oid) + sizeof(int) + sizeof(uint32) * 7 +
 		(Size) nparams * sizeof(Oid) +
 		(Size) nschemas * sizeof(Oid) +
 		(Size) nrels * sizeof(Oid) +
@@ -1783,6 +1818,8 @@ BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
 	p = buf;
 	memcpy(p, guc_hash, sizeof(guc_hash));
 	p += sizeof(guc_hash);
+	memcpy(p, plansource->query_hash, sizeof(plansource->query_hash));
+	p += sizeof(plansource->query_hash);
 	memcpy(p, &role_id, sizeof(role_id));
 	p += sizeof(role_id);
 	memcpy(p, &plansource->cursor_options, sizeof(plansource->cursor_options));
