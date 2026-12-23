@@ -60,11 +60,13 @@ typedef struct FlatCopyState
 	Size		total_bytes;
 	Size		max_bytes;
 
-	void	  **reloc_slots;	/* addresses of non-NULL pointer slots in chunks */
+	void	  **reloc_slots;	/* addresses of non-NULL pointer slots in
+								 * chunks */
 	uint32		nrelocs;
 	uint32		reloc_cap;
 
-	bool		unsupported;	/* set on CustomScan, ExtensibleNode, or oversize */
+	bool		unsupported;	/* set on CustomScan, ExtensibleNode, or
+								 * oversize */
 } FlatCopyState;
 
 static FlatCopyState *flat_state = NULL;
@@ -99,7 +101,7 @@ flat_add_chunk(Size min_size)
 	}
 
 	ch = &flat_state->chunks[flat_state->nchunks++];
-	ch->base = (char *) palloc(cap);
+	ch->base = (char *) palloc0(cap);	/* padding is shared too */
 	ch->used = 0;
 	ch->cap = cap;
 	ch->flat_base = 0;
@@ -123,7 +125,10 @@ flat_alloc_aligned(Size sz)
 	aligned_used = MAXALIGN(ch->used);
 	if (unlikely(aligned_used + aligned_sz > ch->cap))
 	{
-		/* Finalize current chunk's alignment padding so flat_base stays MAXALIGN'd */
+		/*
+		 * Finalize current chunk's alignment padding so flat_base stays
+		 * MAXALIGN'd
+		 */
 		flat_state->total_bytes += (aligned_used - ch->used);
 		ch->used = aligned_used;
 		ch = flat_add_chunk(aligned_sz);
@@ -313,8 +318,8 @@ _copyConst(const Const *from)
 
 	/*
 	 * An anonymous record value carries a typmod that was assigned by the
-	 * backend that built it and means nothing, or something else, in any other
-	 * backend.  Such a tree cannot be moved between backends.
+	 * backend that built it and means nothing, or something else, in any
+	 * other backend.  Such a tree cannot be moved between backends.
 	 */
 	if (!from->constisnull &&
 		(from->consttype == RECORDOID || from->consttype == RECORDARRAYOID))
@@ -524,7 +529,8 @@ flat_copyObject(const void *from)
 				 tag == T_CustomPath ||
 				 tag == T_ExtensibleNode ||
 				 tag == T_PathKey ||
-				 tag == T_RestrictInfo))
+				 tag == T_RestrictInfo ||
+				 tag == T_GroupingExprInfo))
 	{
 		flat_state->unsupported = true;
 		return NULL;
@@ -608,20 +614,20 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len)
 	scratch_ctx = AllocSetContextCreate(caller_ctx,
 										"FlatNodeSerializeScratch",
 										ALLOCSET_DEFAULT_SIZES);
-	MemoryContextSwitchTo(scratch_ctx);
 
 	memset(&st, 0, sizeof(st));
-	st.chunk_cap = 8;
-	st.chunks = (FlatChunk *) palloc(sizeof(FlatChunk) * st.chunk_cap);
-	st.reloc_cap = FLAT_INIT_RELOC_CAP;
-	st.reloc_slots = (void **) palloc(sizeof(void *) * st.reloc_cap);
 	st.max_bytes = max_bytes;
-	flat_state = &st;
-
-	flat_add_chunk(FLAT_INIT_CHUNK_SIZE);
 
 	PG_TRY();
 	{
+		MemoryContextSwitchTo(scratch_ctx);
+		st.chunk_cap = 8;
+		st.chunks = (FlatChunk *) palloc(sizeof(FlatChunk) * st.chunk_cap);
+		st.reloc_cap = FLAT_INIT_RELOC_CAP;
+		st.reloc_slots = (void **) palloc(sizeof(void *) * st.reloc_cap);
+		flat_state = &st;
+		flat_add_chunk(FLAT_INIT_CHUNK_SIZE);
+
 		copied_root = flat_copyObject(root);
 	}
 	PG_CATCH();
@@ -649,10 +655,11 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len)
 		}
 		data_len = off;
 
-		if (data_len <= max_bytes)
+		img_len = sizeof(FlatNodeImage) + data_len +
+			(Size) st.nrelocs * sizeof(uint32);
+
+		if (img_len <= max_bytes)
 		{
-			img_len = sizeof(FlatNodeImage) + data_len +
-				(Size) st.nrelocs * sizeof(uint32);
 
 			img = (FlatNodeImage *) MemoryContextAlloc(caller_ctx, img_len);
 			img->magic = FLAT_NODE_IMAGE_MAGIC;

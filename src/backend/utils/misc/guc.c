@@ -35,6 +35,7 @@
 #include "catalog/pg_authid.h"
 #include "catalog/pg_parameter_acl.h"
 #include "catalog/pg_type.h"
+#include "common/hashfn.h"
 #include "guc_internal.h"
 #include "libpq/pqformat.h"
 #include "libpq/protocol.h"
@@ -42,7 +43,6 @@
 #include "parser/scansup.h"
 #include "port/pg_bitutils.h"
 #include "storage/fd.h"
-#include "common/hashfn.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
 #include "tcop/tcopprot.h"
@@ -1637,7 +1637,10 @@ static void
 RemoveGUCFromLists(struct config_generic *gconf)
 {
 	if (gconf->source != PGC_S_DEFAULT)
+	{
 		dlist_delete(&gconf->nondef_link);
+		plan_guc_hash_dirty = true;
+	}
 	if (gconf->stack != NULL)
 		slist_delete(&guc_stack_list, &gconf->stack_link);
 	if (gconf->status & GUC_NEEDS_REPORT)

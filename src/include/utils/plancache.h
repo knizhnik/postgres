@@ -39,8 +39,10 @@ typedef enum
 extern PGDLLIMPORT int plan_cache_mode;
 extern PGDLLIMPORT int plan_cache_max_size;
 extern PGDLLIMPORT bool shared_plan_cache;
-/* plans built while this is non-zero are not shared */
+/* no shared plan lookup or publishing while this is non-zero */
 extern PGDLLIMPORT int plan_cache_explain_depth;
+/* advanced by the planner for choices only valid in this backend */
+extern PGDLLIMPORT uint64 plan_cache_unshareable_events;
 
 /* Optional callback to editorialize on rewritten parse trees */
 typedef void (*PostRewriteHook) (List *querytree_list, void *arg);

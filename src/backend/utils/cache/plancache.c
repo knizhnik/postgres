@@ -164,6 +164,7 @@ int			plan_cache_mode = PLAN_CACHE_MODE_AUTO;
 int			plan_cache_max_size = 0;
 bool		shared_plan_cache = true;
 int			plan_cache_explain_depth = 0;
+uint64		plan_cache_unshareable_events = 0;
 
 /*
  * InitPlanCache: initialize module during InitPostgres.
@@ -692,6 +693,7 @@ PlanCacheAccountSubGPlan(CachedPlanSource *plansource)
 static void
 PlanCacheAccountAddQuery(CachedPlanSource *plansource)
 {
+	/* drop any earlier count before counting the current tree */
 	PlanCacheAccountSubQuery(plansource);
 	if (plansource->is_saved && plansource->query_context != NULL)
 	{
@@ -1629,24 +1631,6 @@ cached_plan_cost(CachedPlan *plan, bool include_planner)
 }
 
 /*
- * GetCachedPlan: get a cached plan from a CachedPlanSource.
- *
- * This function hides the logic that decides whether to use a generic
- * plan or a custom plan for the given parameters: the caller does not know
- * which it will get.
- *
- * On return, the plan is valid and we have sufficient locks to begin
- * execution.
- *
- * On return, the refcount of the plan has been incremented; a later
- * ReleaseCachedPlan() call is expected.  If "owner" is not NULL then
- * the refcount has been reported to that ResourceOwner (note that this
- * is only supported for "saved" CachedPlanSources).
- *
- * Note: if any replanning activity is required, the caller's memory context
- * is used for that work.
- */
-/*
  * Shared L2 generic plan cache payload format.
  */
 #define SHARED_PLAN_PAYLOAD_MAGIC	0x53504C4E	/* "SPLN" */
@@ -1672,6 +1656,8 @@ typedef struct SharedPlanPayloadHeader
 
 StaticAssertDecl(sizeof(SharedPlanPayloadHeader) == MAXALIGN(sizeof(SharedPlanPayloadHeader)),
 				 "SharedPlanPayloadHeader must be MAXALIGN'd");
+StaticAssertDecl(SHCACHE_PLAN_EPOCH_BUCKETS % 64 == 0,
+				 "dependency bitmap holds whole words");
 StaticAssertDecl(sizeof(SharedPlanDep) == MAXALIGN(sizeof(SharedPlanDep)),
 				 "SharedPlanDep must be MAXALIGN'd");
 
@@ -1738,7 +1724,13 @@ BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
 	char	   *p;
 	ListCell   *lc;
 
-	if (!shared_plan_cache || !SharedCacheCanUse())
+	/*
+	 * Under EXPLAIN, extensions such as hypopg show the planner indexes that
+	 * don't exist, or hide ones that do.  Plan locally: a shared plan would
+	 * ignore them, and a plan using them must not reach other backends.
+	 */
+	if (!shared_plan_cache || plan_cache_explain_depth > 0 ||
+		!SharedCacheCanUse())
 		return false;
 	if (!plansource->is_saved || plansource->is_oneshot)
 		return false;
@@ -1947,12 +1939,13 @@ SharedPlanDepsStillValid(const SharedPlanPayloadHeader *hdr,
 }
 
 static inline void
-SharedPlanAddDepBucket(uint16 bucket, uint64 seen[16],
+SharedPlanAddDepBucket(uint16 bucket, uint64 *seen,
 					   SharedPlanDep *deps, uint16 *ndep)
 {
 	uint64		mask = (uint64) 1 << (bucket & 63);
 	int			word = bucket >> 6;
 
+	Assert(bucket < SHCACHE_PLAN_EPOCH_BUCKETS);
 	if ((seen[word] & mask) != 0)
 		return;
 	seen[word] |= mask;
@@ -1962,6 +1955,56 @@ SharedPlanAddDepBucket(uint16 bucket, uint64 seen[16],
 	deps[*ndep].pad[2] = 0;
 	deps[*ndep].epoch = SharedCachePlanReadDepEpoch(bucket);
 	(*ndep)++;
+}
+
+/*
+ * Give restored statements this backend's positions in query_string.
+ *
+ * The plan may have been built from a longer string holding the same statement
+ * at another offset, and callers such as pg_stat_statements use these to
+ * slice their own query_string.
+ */
+static void
+SharedPlanAdoptStmtLocations(CachedPlanSource *plansource, List *stmt_list)
+{
+	int			location = -1;
+	int			len = 0;
+	ListCell   *lc;
+	ListCell   *lc2;
+
+	if (plansource->is_valid &&
+		list_length(plansource->query_list) == list_length(stmt_list))
+	{
+		forboth(lc, plansource->query_list, lc2, stmt_list)
+		{
+			Query	   *query = lfirst_node(Query, lc);
+			PlannedStmt *pstmt = lfirst_node(PlannedStmt, lc2);
+
+			pstmt->stmt_location = query->stmt_location;
+			pstmt->stmt_len = query->stmt_len;
+			pstmt->queryId = query->queryId;
+		}
+		return;
+	}
+
+	/* The query tree was evicted: all statements share the source position */
+	if (plansource->raw_parse_tree != NULL)
+	{
+		location = plansource->raw_parse_tree->stmt_location;
+		len = plansource->raw_parse_tree->stmt_len;
+	}
+	else if (plansource->analyzed_parse_tree != NULL)
+	{
+		location = plansource->analyzed_parse_tree->stmt_location;
+		len = plansource->analyzed_parse_tree->stmt_len;
+	}
+	foreach(lc, stmt_list)
+	{
+		PlannedStmt *pstmt = lfirst_node(PlannedStmt, lc);
+
+		pstmt->stmt_location = location;
+		pstmt->stmt_len = len;
+	}
 }
 
 /*
@@ -1994,7 +2037,7 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 		return NULL;
 	}
 	hdr = (const SharedPlanPayloadHeader *) payload;
-	if (hdr->magic != SHARED_PLAN_PAYLOAD_MAGIC || hdr->ndep > 1024)
+	if (hdr->magic != SHARED_PLAN_PAYLOAD_MAGIC || hdr->ndep > SHCACHE_PLAN_EPOCH_BUCKETS)
 	{
 		SharedCacheRejectHitInstall(handle);
 		return NULL;
@@ -2027,6 +2070,7 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 		bool		ps_still_valid;
 
 		plist = (List *) FlatNodeRestore(flat_img, hdr->flat_len, plan_context);
+		SharedPlanAdoptStmtLocations(plansource, plist);
 		plan = (CachedPlan *) MemoryContextAlloc(plan_context, sizeof(CachedPlan));
 		plan->magic = CACHEDPLAN_MAGIC;
 		plan->stmt_list = plist;
@@ -2093,8 +2137,8 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 	Size		max_flat;
 	Size		flat_len = 0;
 	FlatNodeImage *flat_img;
-	uint64		seen[16];
-	SharedPlanDep deps[1024];
+	uint64		seen[SHCACHE_PLAN_EPOCH_BUCKETS / 64];
+	SharedPlanDep deps[SHCACHE_PLAN_EPOCH_BUCKETS];
 	uint16		ndep = 0;
 	ListCell   *lc;
 	ListCell   *lc2;
@@ -2104,14 +2148,13 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 	SharedPlanPayloadHeader *hdr;
 
 	/*
-	 * Don't share a plan built while running EXPLAIN.  Extensions such as
-	 * hypopg then show the planner indexes that don't exist, or hide ones that
-	 * do, and other backends must not execute such a plan.
+	 * A query tree revalidated since the key was built (has_query_hash is
+	 * false) must not be published under that key.
 	 */
 	if (!plansource->is_valid ||
+		!plansource->has_query_hash ||
 		TransactionIdIsValid(plan->saved_xmin) ||
-		plan->stmt_list == NIL ||
-		plan_cache_explain_depth > 0)
+		plan->stmt_list == NIL)
 	{
 		SharedCacheAbortLoad(handle);
 		return;
@@ -2187,6 +2230,12 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 
 	deps_bytes = (Size) ndep * sizeof(SharedPlanDep);
 	total_len = sizeof(SharedPlanPayloadHeader) + deps_bytes + flat_len;
+	if (total_len > SharedCacheMaxPlanPayloadBytes())
+	{
+		pfree(flat_img);
+		SharedCacheAbortLoad(handle);
+		return;
+	}
 
 	payload = (char *) MemoryContextAllocExtended(CurrentMemoryContext,
 												  total_len,
@@ -2346,6 +2395,24 @@ TryFastGenericPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 	return plan;
 }
 
+/*
+ * GetCachedPlan: get a cached plan from a CachedPlanSource.
+ *
+ * This function hides the logic that decides whether to use a generic
+ * plan or a custom plan for the given parameters: the caller does not know
+ * which it will get.
+ *
+ * On return, the plan is valid and we have sufficient locks to begin
+ * execution.
+ *
+ * On return, the refcount of the plan has been incremented; a later
+ * ReleaseCachedPlan() call is expected.  If "owner" is not NULL then
+ * the refcount has been reported to that ResourceOwner (note that this
+ * is only supported for "saved" CachedPlanSources).
+ *
+ * Note: if any replanning activity is required, the caller's memory context
+ * is used for that work.
+ */
 CachedPlan *
 GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 			  ResourceOwner owner, QueryEnvironment *queryEnv)
@@ -2401,6 +2468,7 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 			bool		sh_need_publish = false;
 			bool		sh_hit = false;
 			double		sh_generic_cost = -1;
+			uint64		unshareable_events;
 
 			if (BuildSharedPlanKey(plansource, queryEnv,
 								   key_stack, sizeof(key_stack),
@@ -2435,22 +2503,30 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 						SharedCacheInvalidateKey(SHCACHE_KIND_PLAN,
 												 MyDatabaseId, 0,
 												 key_hash, key_buf, key_len);
-						sh_payload = NULL;
-						sh_payload_len = 0;
-						sh_res = SharedCacheLookupOrBeginLoad(SHCACHE_KIND_PLAN,
-															  MyDatabaseId, 0,
-															  key_hash,
-															  key_buf, key_len,
-															  &sh_payload,
-															  &sh_payload_len,
-															  &sh_handle);
-						if (sh_res == SHCACHE_FOUND)
+						/*
+						 * Retry only if the query tree the key describes is
+						 * still current; otherwise it is about to be
+						 * re-analyzed.
+						 */
+						if (plansource->is_valid)
 						{
-							SharedCacheRejectHitInstall(&sh_handle);
-							pfree(sh_payload);
+							sh_payload = NULL;
+							sh_payload_len = 0;
+							sh_res = SharedCacheLookupOrBeginLoad(SHCACHE_KIND_PLAN,
+																  MyDatabaseId, 0,
+																  key_hash,
+																  key_buf, key_len,
+																  &sh_payload,
+																  &sh_payload_len,
+																  &sh_handle);
+							if (sh_res == SHCACHE_FOUND)
+							{
+								SharedCacheRejectHitInstall(&sh_handle);
+								pfree(sh_payload);
+							}
+							else if (sh_res == SHCACHE_MISS_LOAD)
+								sh_need_publish = true;
 						}
-						else if (sh_res == SHCACHE_MISS_LOAD)
-							sh_need_publish = true;
 					}
 				}
 				else if (sh_res == SHCACHE_MISS_LOAD)
@@ -2461,6 +2537,8 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 				if (key_buf != key_stack)
 					pfree(key_buf);
 			}
+
+			unshareable_events = plan_cache_unshareable_events;
 
 			if (!sh_hit)
 			{
@@ -2522,7 +2600,8 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 
 			if (sh_need_publish)
 			{
-				if (!customplan)
+				if (!customplan &&
+					unshareable_events == plan_cache_unshareable_events)
 					PublishSharedPlan(plansource, plan,
 									  plansource->generic_cost, &sh_handle);
 				else

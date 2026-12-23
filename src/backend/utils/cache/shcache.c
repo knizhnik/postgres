@@ -186,7 +186,6 @@ typedef struct ShCacheEntry
 
 #define SHCACHE_NUM_SIZE_CLASSES		11
 
-#define SHCACHE_PLAN_EPOCH_BUCKETS		1024
 #define SHCACHE_PLAN_EPOCH_MASK			(SHCACHE_PLAN_EPOCH_BUCKETS - 1)
 
 typedef struct ShCachePartition
@@ -1538,8 +1537,6 @@ SharedCacheSyncInvalidations(void)
 				{
 					case PROCOID:
 					case TYPEOID:
-					case FOREIGNSERVEROID:
-					case FOREIGNDATAWRAPPEROID:
 						{
 							uint16		b = SharedCachePlanObjBucket(msg->cc.id,
 																	 msg->cc.hashValue);
@@ -1554,6 +1551,8 @@ SharedCacheSyncInvalidations(void)
 						break;
 
 					case NAMESPACEOID:
+					case FOREIGNSERVEROID:
+					case FOREIGNDATAWRAPPEROID:
 					case OPEROID:
 					case AMOPOPID:
 					case DATABASEOID:
@@ -2110,7 +2109,7 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 	 * (CATTUP) misses, so that a working set larger than
 	 * shared_cache_max_size does not keep replacing entries that are still
 	 * hit.  A frequently used key still gets in after a few misses.
-	 * PartitionDescs are always admitted.
+	 * PartitionDescs and plans are always admitted.
 	 */
 	if (kind != SHCACHE_KIND_PARTDESC && kind != SHCACHE_KIND_PLAN)
 	{
@@ -2167,7 +2166,8 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 	 * a LOADING stub so concurrent backends wait rather than stampeding the
 	 * system catalogs, while nested misses never create loader-to-loader wait
 	 * chains.  Skip LOADING stubs for single-tuple CATTUP lookups to halve
-	 * DSA/LWLock traffic on misses.
+	 * DSA/LWLock traffic on misses, and for plans: planning loads catalog
+	 * entries itself and often ends without publishing.
 	 */
 
 	/*

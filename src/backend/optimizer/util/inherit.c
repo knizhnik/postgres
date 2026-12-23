@@ -36,6 +36,7 @@
 #include "parser/parse_relation.h"
 #include "partitioning/partdesc.h"
 #include "partitioning/partprune.h"
+#include "utils/plancache.h"
 #include "utils/rel.h"
 
 
@@ -333,6 +334,13 @@ expand_partitioned_rtentry(PlannerInfo *root, RelOptInfo *relinfo,
 
 	partdesc = PartitionDirectoryLookup(root->glob->partition_directory,
 										parentrel);
+
+	/*
+	 * whether a partition being detached is included depends on the
+	 * snapshot, so don't share such a plan with other backends.
+	 */
+	if (partdesc->detached_exist)
+		plan_cache_unshareable_events++;
 
 	/* A partitioned table should always have a partition descriptor. */
 	Assert(partdesc);

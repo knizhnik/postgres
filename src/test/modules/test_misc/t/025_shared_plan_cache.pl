@@ -2,7 +2,7 @@
 
 # Correctness tests for cross-backend shared generic plan caching
 # (shared_plan_cache + shared_cache_max_size): cross-session hits,
-# GUC isolation and order-independence, DDL/function/role invalidation,
+# GUC isolation and order-independence, DDL/function invalidation,
 # uncommitted DDL isolation, temp-table bypass, search_path isolation,
 # and L1 eviction -> L2 hit behavior.
 
@@ -40,9 +40,6 @@ INSERT INTO s1.shadow VALUES (1, 'from_s1');
 CREATE TABLE s2.shadow (id int, tag text);
 INSERT INTO s2.shadow VALUES (1, 'from_s2');
 
-CREATE ROLE spc_role1 LOGIN;
-CREATE ROLE spc_role2 LOGIN;
-GRANT SELECT ON t1 TO spc_role1, spc_role2;
 ));
 
 sub plan_stats
@@ -171,6 +168,7 @@ my $exp_after_idx = $node->safe_psql(
 	'postgres', q(
 SET plan_cache_mode = force_generic_plan;
 PREPARE p_k(int) AS SELECT count(*) FROM t1 WHERE k = $1;
+EXECUTE p_k(3) \g /dev/null
 EXPLAIN (COSTS OFF) EXECUTE p_k(3);
 ));
 like($exp_after_idx, qr/t1_k_idx/, 'CREATE INDEX invalidated shared plan');
@@ -452,5 +450,156 @@ is($node->safe_psql('postgres', $prep . 'EXECUTE p_explain(1);'), '42');
 cmp_ok($node->safe_psql('postgres', $hits),
 	'>', $before, 'plan built by EXECUTE is shared');
 
+# EXPLAIN plans locally even when a shared plan exists.
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $prep . 'EXPLAIN EXECUTE p_explain(1);');
+is($node->safe_psql('postgres', $hits),
+	$before, 'EXPLAIN did not use the shared plan');
+
+# ALTER SERVER and ALTER FOREIGN DATA WRAPPER discard every plan.
+$node->safe_psql('postgres',
+		'CREATE FOREIGN DATA WRAPPER spc_fdw; '
+	  . 'CREATE SERVER spc_srv FOREIGN DATA WRAPPER spc_fdw;');
+foreach my $ddl (
+	"ALTER SERVER spc_srv OPTIONS (ADD host 'h')",
+	"ALTER FOREIGN DATA WRAPPER spc_fdw OPTIONS (ADD debug 'true')")
+{
+	$node->safe_psql('postgres', $prep . 'EXECUTE p_explain(1);');
+	$node->safe_psql('postgres', $ddl);
+	$before = $node->safe_psql('postgres', $hits);
+	$node->safe_psql('postgres', $prep . 'EXECUTE p_explain(1);');
+	is($node->safe_psql('postgres', $hits), $before, "$ddl discards plans");
+}
+
+# A backend that may use an index with broken HOT chains must not share its
+# plan with one whose snapshot is too old to use that index.  Both sessions
+# run at the same isolation level, which is part of the shared plan key.
+$node->safe_psql(
+	'postgres', q(
+CREATE TABLE hot_t (id int, v int) WITH (autovacuum_enabled = off, fillfactor = 50);
+INSERT INTO hot_t VALUES (1, 10);
+INSERT INTO hot_t SELECT g, g + 100 FROM generate_series(2, 2000) g;
+CREATE INDEX hot_t_id ON hot_t (id);
+ANALYZE hot_t;
+CREATE TABLE hot_other (a int);
+));
+my $old = $node->background_psql('postgres');
+$old->query_safe('SET plan_cache_mode = force_generic_plan');
+$old->query_safe('PREPARE p_hot(int) AS SELECT id FROM hot_t WHERE v = $1');
+$old->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ');
+# Take the snapshot without locking hot_t: the later EXECUTE then processes the
+# pending invalidations and looks into the shared cache.
+$old->query_safe('SELECT * FROM hot_other');
+$node->safe_psql('postgres', 'UPDATE hot_t SET v = 20 WHERE id = 1');
+$node->safe_psql('postgres', 'CREATE INDEX hot_t_v ON hot_t (v)');
+is( $node->safe_psql(
+		'postgres',
+		"SELECT indcheckxmin FROM pg_index WHERE indexrelid = 'hot_t_v'::regclass"
+	),
+	't',
+	'index has broken HOT chains');
+# The same calls as above, since the statement text is part of the key.
+my $new = $node->background_psql('postgres');
+$new->query_safe('SET plan_cache_mode = force_generic_plan');
+$new->query_safe('PREPARE p_hot(int) AS SELECT id FROM hot_t WHERE v = $1');
+$new->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ');
+$new->query_safe('EXECUTE p_hot(20)');
+$new->query_safe('COMMIT');
+$new->quit;
+is($old->query_safe('EXECUTE p_hot(10)'),
+	'1', 'old snapshot still sees its row');
+$old->query_safe('COMMIT');
+$old->quit;
+
+# A partition being detached is visible to some snapshots only.
+$node->safe_psql(
+	'postgres', q(
+CREATE TABLE det (a int) PARTITION BY RANGE (a);
+CREATE TABLE det_1 PARTITION OF det FOR VALUES FROM (0) TO (10);
+CREATE TABLE det_2 PARTITION OF det FOR VALUES FROM (10) TO (20);
+));
+my $reader = $node->background_psql('postgres');
+$reader->query_safe('BEGIN');
+$reader->query_safe('SELECT * FROM det');
+my $detacher = $node->background_psql('postgres');
+$detacher->query_until(qr/detaching/,
+	"\\echo detaching\nALTER TABLE det DETACH PARTITION det_2 CONCURRENTLY;\n");
+$node->poll_query_until('postgres',
+	'SELECT inhdetachpending FROM pg_inherits WHERE inhrelid = \'det_2\'::regclass'
+) or die 'detach did not start';
+my $det = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_det AS SELECT count(*) FROM det;\n"
+  . "EXECUTE p_det;\n";
+$node->safe_psql('postgres', $det);
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $det);
+is($node->safe_psql('postgres', $hits),
+	$before, 'plan made during a detach is not shared');
+$reader->query_safe('COMMIT');
+$reader->quit;
+$detacher->quit;
+
+# A shared plan can be invalidated while a backend locks its tables.  The
+# statement is then analyzed again, under the current settings, and the result
+# must not be published under the key of the old analysis.
+$node->safe_psql(
+	'postgres', q(
+CREATE TABLE race_t (id int);
+INSERT INTO race_t VALUES (1);
+CREATE FUNCTION race_fn() RETURNS TABLE(x int) LANGUAGE sql STABLE
+  AS 'SELECT id FROM race_t';
+));
+my $race = "SET plan_cache_mode = force_generic_plan;\n"
+  . "SET datestyle = 'ISO, DMY';\n"
+  . "PREPARE p_race AS SELECT '01/02/2026'::date AS d, x FROM race_fn();\n"
+  . "SET datestyle = 'ISO, MDY';\n";
+is($node->safe_psql('postgres', $race . 'EXECUTE p_race;'), '2026-02-01|1');
+my $victim = $node->background_psql('postgres');
+$victim->query_safe($race);
+my $locker = $node->background_psql('postgres');
+$locker->query_safe('BEGIN');
+$locker->query_safe('LOCK TABLE race_t IN ACCESS EXCLUSIVE MODE');
+$locker->query_safe(
+	q(CREATE OR REPLACE FUNCTION race_fn() RETURNS TABLE(x int) LANGUAGE sql STABLE
+	  AS 'SELECT id + 10 FROM race_t'));
+$victim->query_until(qr/executing/, "\\echo executing\nEXECUTE p_race;\n");
+$node->poll_query_until('postgres',
+	"SELECT count(*) > 0 FROM pg_stat_activity WHERE wait_event_type = 'Lock'"
+) or die 'victim did not block';
+$locker->query_safe('COMMIT');
+$locker->quit;
+$victim->quit;
+is($node->safe_psql('postgres', $race . 'EXECUTE p_race;'),
+	'2026-02-01|11', 'other sessions keep their analysis');
+
 $node->stop;
+
+# pg_stat_statements slices query_string with the positions in the plan, so a
+# restored plan must carry this backend's positions.
+my $pgss = PostgreSQL::Test::Cluster->new('pgss');
+$pgss->init;
+$pgss->append_conf(
+	'postgresql.conf', q(
+shared_preload_libraries = 'pg_stat_statements'
+shared_cache_max_size = 16MB
+));
+$pgss->start;
+$pgss->safe_psql('postgres', 'CREATE EXTENSION pg_stat_statements');
+my $pgss_hits = 'SELECT shcache_plan_hits FROM pg_cache_stats()';
+my $padding = 'x' x 300;
+$pgss->safe_psql('postgres',
+		"/* $padding */ SET plan_cache_mode = force_generic_plan\\;"
+	  . " PREPARE p_loc(int) AS SELECT \$1 + 5;\n"
+	  . "EXECUTE p_loc(1);");
+$before = $pgss->safe_psql('postgres', $pgss_hits);
+is( $pgss->safe_psql(
+		'postgres',
+		"SET plan_cache_mode = force_generic_plan;\n"
+		  . "PREPARE p_loc(int) AS SELECT \$1 + 5;\n"
+		  . "EXECUTE p_loc(2);"),
+	'7',
+	'plan from a longer query string runs');
+cmp_ok($pgss->safe_psql('postgres', $pgss_hits),
+	'>', $before, 'it was the shared plan');
+$pgss->stop;
 done_testing();

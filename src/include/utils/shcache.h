@@ -87,8 +87,8 @@ typedef struct ShCacheStats
 	uint64		plan_hits;		/* PLAN lookups */
 	uint64		plan_misses;
 	uint64		evictions;		/* live entries evicted for space */
-	uint64		invals;			/* point deletes, db purges (>=1), global or
-								 * relcache epoch resets */
+	uint64		invals;			/* point deletes, db purges (>=1), global,
+								 * relcache or plan-global epoch resets */
 } ShCacheStats;
 
 /* GUC: soft limit on shared L2 cache size, in kB (0 = disabled) */
@@ -165,6 +165,8 @@ extern void SharedCacheInvalidateKey(ShCacheKind kind,
 									 uint16 key_len);
 
 extern Size SharedCacheMaxPlanPayloadBytes(void);
+/* version counters that shared plan dependencies hash into */
+#define SHCACHE_PLAN_EPOCH_BUCKETS	1024
 extern uint16 SharedCachePlanRelBucket(Oid relid);
 extern uint16 SharedCachePlanObjBucket(int16 cache_id, uint32 hashval);
 extern uint64 SharedCachePlanReadRoleEpoch(void);

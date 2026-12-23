@@ -51,6 +51,7 @@
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/partcache.h"
+#include "utils/plancache.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
@@ -265,6 +266,15 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 				index_close(indexRelation, NoLock);
 				continue;
 			}
+
+			/*
+			 * we may use the index, but a backend with an older snapshot
+			 * may not, so such a plan must not be shared with it.
+			 */
+			if (index->indcheckxmin &&
+				!GlobalVisCheckRemovableXid(relation,
+											HeapTupleHeaderGetXmin(indexRelation->rd_indextuple->t_data)))
+				plan_cache_unshareable_events++;
 
 			info = makeNode(IndexOptInfo);
 

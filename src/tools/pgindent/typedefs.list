@@ -768,6 +768,8 @@ EventTriggerData
 EventTriggerEvent
 EventTriggerInfo
 EventTriggerQueryState
+EvictedInvalItem
+EvictedQueryMeta
 ExceptionLabelMap
 ExceptionMap
 ExecAuxRowMark
@@ -870,6 +872,9 @@ FixedParallelState
 FixedParamState
 Fitness
 FlagMode
+FlatChunk
+FlatCopyState
+FlatNodeImage
 Float
 FlushPosition
 FmgrBuiltin
@@ -2885,6 +2890,8 @@ SharedInvalidationMessage
 SharedJitInstrumentation
 SharedMaterialInfo
 SharedMemoizeInfo
+SharedPlanDep
+SharedPlanPayloadHeader
 SharedRecordTableEntry
 SharedRecordTableKey
 SharedRecordTypmodRegistry
