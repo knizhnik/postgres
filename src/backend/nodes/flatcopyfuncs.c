@@ -25,6 +25,7 @@
 
 #include "postgres.h"
 
+#include "catalog/pg_type.h"
 #include "miscadmin.h"
 #include "nodes/bitmapset.h"
 #include "nodes/flatcopy.h"
@@ -309,6 +310,18 @@ _copyConst(const Const *from)
 	COPY_SCALAR_FIELD(consttypmod);
 	COPY_SCALAR_FIELD(constcollid);
 	COPY_SCALAR_FIELD(constlen);
+
+	/*
+	 * An anonymous record value carries a typmod that was assigned by the
+	 * backend that built it and means nothing, or something else, in any other
+	 * backend.  Such a tree cannot be moved between backends.
+	 */
+	if (!from->constisnull &&
+		(from->consttype == RECORDOID || from->consttype == RECORDARRAYOID))
+	{
+		flat_state->unsupported = true;
+		return NULL;
+	}
 
 	if (from->constbyval || from->constisnull)
 	{

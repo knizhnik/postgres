@@ -294,6 +294,30 @@ my ($hoff1, $moff1) = plan_stats();
 is($hoff1, $hoff0, 'shared_plan_cache=off recorded no L2 hits');
 is($moff1, $moff0, 'shared_plan_cache=off recorded no L2 misses');
 
+# Anonymous record constants carry a backend-local typmod, so plans that
+# contain one must not be shared.  Register a different record type first, so
+# that a wrongly shared plan would be read with the wrong descriptor.
+foreach my $expr (q{row(1, 'x'::text)}, q{array[row(1, 'x'::text)]})
+{
+	my $first = $node->safe_psql(
+		'postgres', qq(
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_rec AS SELECT $expr;
+EXECUTE p_rec;
+));
+	my $second = $node->safe_psql(
+		'postgres', qq(
+SET plan_cache_mode = force_generic_plan;
+SET shared_plan_cache = off;
+PREPARE p_other AS SELECT row(42, 43, 44);
+EXECUTE p_other;
+SET shared_plan_cache = on;
+PREPARE p_rec AS SELECT $expr;
+EXECUTE p_rec;
+));
+	is($second, "(42,43,44)\n$first", "plan with constant $expr is not shared");
+}
+
 # 10. EvictedQueryMeta fast path skips RevalidateCachedQuery while still
 #     honoring DDL, function, search_path, and temp-table invalidations.
 $node->safe_psql(
