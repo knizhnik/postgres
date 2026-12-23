@@ -144,6 +144,8 @@ typedef struct CachedPlanSource
 	Size		gplan_bytes;	/* accounted gplan->context bytes */
 	Size		query_bytes;	/* accounted query_context bytes */
 	int			active_depth;	/* recursion guard against self-eviction */
+	struct EvictedQueryMeta *evicted_meta;	/* compact deps kept when
+											 * query_context was evicted */
 	/* State kept to help decide whether to use custom or generic plans: */
 	double		generic_cost;	/* cost of generic plan, or -1 if not known */
 	double		total_custom_cost;	/* total cost of custom plans so far */

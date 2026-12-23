@@ -723,11 +723,164 @@ PlanCacheTouch(CachedPlanSource *plansource)
 }
 
 /*
+ * Compact dependency snapshot retained on a CachedPlanSource when its
+ * query_context is evicted by plan_cache_max_size (not DDL-invalidated).
+ * Allocated as a single palloc chunk inside plansource->context so freeing
+ * it is one pfree() and DropCachedPlan() reclaims it automatically.
+ */
+typedef struct EvictedInvalItem
+{
+	int32		cacheId;
+	uint32		hashValue;
+} EvictedInvalItem;
+
+typedef struct EvictedQueryMeta
+{
+	SearchPathMatcher search_path;	/* schemas points inside this chunk */
+	int			nrels;
+	int			ninvals;
+	Oid		   *rels;
+	EvictedInvalItem *invals;
+} EvictedQueryMeta;
+
+static void
+PlanCacheFreeEvictedMeta(CachedPlanSource *plansource)
+{
+	if (plansource->evicted_meta != NULL)
+	{
+		pfree(plansource->evicted_meta);
+		plansource->evicted_meta = NULL;
+	}
+}
+
+static void
+PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
+{
+	int			nschemas;
+	int			nrels;
+	int			ninvals;
+	Size		meta_sz;
+	Size		rels_sz;
+	Size		invals_sz;
+	Size		list_sz = 0;
+	Size		total_sz;
+	char	   *mem;
+	char	   *p;
+	EvictedQueryMeta *meta;
+	ListCell   *lc;
+	int			idx;
+
+	PlanCacheFreeEvictedMeta(ps);
+
+	if (!ps->is_valid ||
+		!ps->is_saved ||
+		ps->is_oneshot ||
+		ps->parserSetup != NULL ||
+		ps->postRewrite != NULL ||
+		ps->raw_parse_tree == NULL ||
+		ps->query_string == NULL ||
+		ps->search_path == NULL)
+		return;
+
+	nschemas = list_length(ps->search_path->schemas);
+	nrels = list_length(ps->relationOids);
+	ninvals = list_length(ps->invalItems);
+
+	meta_sz = MAXALIGN(sizeof(EvictedQueryMeta));
+	rels_sz = MAXALIGN((Size) nrels * sizeof(Oid));
+	invals_sz = MAXALIGN((Size) ninvals * sizeof(EvictedInvalItem));
+	if (nschemas > 0)
+		list_sz = MAXALIGN(offsetof(List, initial_elements) +
+						   (Size) nschemas * sizeof(ListCell));
+
+	total_sz = meta_sz + rels_sz + invals_sz + list_sz;
+	mem = (char *) MemoryContextAllocExtended(ps->context, total_sz,
+											  MCXT_ALLOC_NO_OOM);
+	if (mem == NULL)
+		return;
+
+	meta = (EvictedQueryMeta *) mem;
+	p = mem + meta_sz;
+
+	meta->search_path.addCatalog = ps->search_path->addCatalog;
+	meta->search_path.addTemp = ps->search_path->addTemp;
+	meta->search_path.generation = ps->search_path->generation;
+	meta->nrels = nrels;
+	meta->ninvals = ninvals;
+
+	if (nrels > 0)
+	{
+		meta->rels = (Oid *) p;
+		idx = 0;
+		foreach(lc, ps->relationOids)
+			meta->rels[idx++] = lfirst_oid(lc);
+		p += rels_sz;
+	}
+	else
+		meta->rels = NULL;
+
+	if (ninvals > 0)
+	{
+		meta->invals = (EvictedInvalItem *) p;
+		idx = 0;
+		foreach(lc, ps->invalItems)
+		{
+			PlanInvalItem *item = (PlanInvalItem *) lfirst(lc);
+
+			meta->invals[idx].cacheId = (int32) item->cacheId;
+			meta->invals[idx].hashValue = item->hashValue;
+			idx++;
+		}
+		p += invals_sz;
+	}
+	else
+		meta->invals = NULL;
+
+	if (nschemas > 0)
+	{
+		List	   *slist = (List *) p;
+
+		slist->type = T_OidList;
+		slist->length = nschemas;
+		slist->max_length = nschemas;
+		slist->elements = slist->initial_elements;
+		idx = 0;
+		foreach(lc, ps->search_path->schemas)
+			slist->elements[idx++].oid_value = lfirst_oid(lc);
+		meta->search_path.schemas = slist;
+	}
+	else
+		meta->search_path.schemas = NIL;
+
+	ps->evicted_meta = meta;
+}
+
+static void
+PlanCacheEvictQueryContext(CachedPlanSource *ps, bool save_meta)
+{
+	MemoryContext qcxt;
+
+	if (save_meta)
+		PlanCacheSaveEvictedMeta(ps);
+	else
+		PlanCacheFreeEvictedMeta(ps);
+
+	ps->is_valid = false;
+	ps->query_list = NIL;
+	ps->relationOids = NIL;
+	ps->invalItems = NIL;
+	ps->search_path = NULL;
+	PlanCacheAccountSubQuery(ps);
+	qcxt = ps->query_context;
+	ps->query_context = NULL;
+	MemoryContextDelete(qcxt);
+}
+
+/*
  * PlanCacheEvictSome
  *		Trim backend-local cached generic plans and rewritten query trees to
  *		stay within plan_cache_max_size (soft limit), evicting least-recently
- *		used entries first.  Pass 1 drops unpinned generic plans; pass 2 drops
- *		revalidatable query_contexts if still over target.
+ *		used entries first.
  */
 static void
 PlanCacheEvictSome(CachedPlanSource *exclude)
@@ -735,6 +888,7 @@ PlanCacheEvictSome(CachedPlanSource *exclude)
 	uint64		limit_bytes;
 	uint64		headroom;
 	uint64		target;
+	bool		use_l2;
 	dlist_iter	iter;
 
 	if (plancache_evicting || plan_cache_max_size <= 0)
@@ -747,11 +901,37 @@ PlanCacheEvictSome(CachedPlanSource *exclude)
 	plancache_evicting = true;
 	headroom = Min(limit_bytes / 10, (uint64) PLANCACHE_EVICT_MAX_HEADROOM);
 	target = limit_bytes - headroom;
+	use_l2 = shared_plan_cache && SharedCacheCanUse();
 
 	/*
-	 * Evict least-recently used entries in a single pass: drop both gplan and
-	 * query_context of each cold entry before touching warmer entries, so cold
-	 * query trees cannot displace hot generic plans.
+	 * Pass 1: drop redundant query_contexts on entries that already have a
+	 * valid, unpinned generic plan, retaining compact EvictedQueryMeta so L1
+	 * generic plans stay resident and future L1 misses can hit shared L2
+	 * without re-running RevalidateCachedQuery().
+	 */
+	dlist_foreach(iter, &saved_plan_list)
+	{
+		CachedPlanSource *ps = dlist_container(CachedPlanSource, node, iter.cur);
+
+		if (PlanCacheGPlanBytes + PlanCacheQueryBytes <= target)
+			break;
+		if (ps == exclude || ps->active_depth > 0)
+			continue;
+		if (!ps->is_valid || ps->gplan == NULL || !ps->gplan->is_valid ||
+			ps->gplan->refcount > 1)
+			continue;
+		if (ps->query_context == NULL || !StmtPlanRequiresRevalidation(ps))
+			continue;
+		if (ps->parserSetup != NULL || ps->postRewrite != NULL ||
+			ps->raw_parse_tree == NULL)
+			continue;
+
+		PlanCacheEvictQueryContext(ps, true);
+	}
+
+	/*
+	 * Pass 2: unified LRU eviction of cold entries (dropping both gplan and
+	 * query_context of each cold entry before touching warmer entries).
 	 */
 	dlist_foreach(iter, &saved_plan_list)
 	{
@@ -766,23 +946,14 @@ PlanCacheEvictSome(CachedPlanSource *exclude)
 			if (ps->gplan->refcount > 1)
 				continue;
 			ReleaseGenericPlan(ps);
+			if (!use_l2)
+				PlanCacheFreeEvictedMeta(ps);
 		}
 		if (PlanCacheGPlanBytes + PlanCacheQueryBytes > target &&
 			ps->query_context != NULL &&
 			StmtPlanRequiresRevalidation(ps))
 		{
-			ps->is_valid = false;
-			ps->query_list = NIL;
-			ps->relationOids = NIL;
-			ps->invalItems = NIL;
-			ps->search_path = NULL;
-			PlanCacheAccountSubQuery(ps);
-			{
-				MemoryContext qcxt = ps->query_context;
-
-				ps->query_context = NULL;
-				MemoryContextDelete(qcxt);
-			}
+			PlanCacheEvictQueryContext(ps, use_l2);
 		}
 	}
 
@@ -921,6 +1092,7 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	 * locks correctly in the race condition case.)
 	 */
 	plansource->is_valid = false;
+	PlanCacheFreeEvictedMeta(plansource);
 	plansource->query_list = NIL;
 	plansource->relationOids = NIL;
 	plansource->invalItems = NIL;
@@ -1503,12 +1675,15 @@ StaticAssertDecl(sizeof(SharedPlanDep) == MAXALIGN(sizeof(SharedPlanDep)),
 
 /*
  * Build an exact lookup key for a generic CachedPlan in the shared L2 cache.
- * Returns false if this plansource is not eligible for L2 sharing.
+ * When use_evicted_meta is true, reads search_path/relationOids/invalItems
+ * from plansource->evicted_meta instead of plansource's live query_context.
  */
 static bool
-BuildSharedPlanKey(CachedPlanSource *plansource, QueryEnvironment *queryEnv,
-				   char *stack_buf, Size stack_cap,
-				   char **key_out, uint16 *key_len_out, uint32 *hash_out)
+BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
+						   QueryEnvironment *queryEnv,
+						   bool use_evicted_meta,
+						   char *stack_buf, Size stack_cap,
+						   char **key_out, uint16 *key_len_out, uint32 *hash_out)
 {
 	Oid			tempNs;
 	Oid			tempToastNs;
@@ -1520,6 +1695,8 @@ BuildSharedPlanKey(CachedPlanSource *plansource, QueryEnvironment *queryEnv,
 	uint32		nrels;
 	uint32		ninvals;
 	uint32		natts;
+	const SearchPathMatcher *sp;
+	const EvictedQueryMeta *meta = NULL;
 	const char *qstr;
 	Size		qlen;
 	Size		full_qlen;
@@ -1530,14 +1707,29 @@ BuildSharedPlanKey(CachedPlanSource *plansource, QueryEnvironment *queryEnv,
 
 	if (!shared_plan_cache || !SharedCacheCanUse())
 		return false;
-	if (!plansource->is_saved || plansource->is_oneshot || !plansource->is_valid)
+	if (!plansource->is_saved || plansource->is_oneshot)
 		return false;
-	if (plansource->parserSetup != NULL || queryEnv != NULL)
+	if (plansource->parserSetup != NULL || plansource->postRewrite != NULL ||
+		queryEnv != NULL)
 		return false;
-	if (plansource->query_string == NULL || plansource->search_path == NULL)
+	if (plansource->query_string == NULL)
 		return false;
 	if (!StmtPlanRequiresRevalidation(plansource))
 		return false;
+
+	if (use_evicted_meta)
+	{
+		meta = plansource->evicted_meta;
+		if (meta == NULL)
+			return false;
+		sp = &meta->search_path;
+	}
+	else
+	{
+		if (!plansource->is_valid || plansource->search_path == NULL)
+			return false;
+		sp = plansource->search_path;
+	}
 
 	/* Never share plans from a backend with temporary objects */
 	GetTempNamespaceState(&tempNs, &tempToastNs);
@@ -1559,9 +1751,11 @@ BuildSharedPlanKey(CachedPlanSource *plansource, QueryEnvironment *queryEnv,
 	}
 
 	nparams = (uint32) plansource->num_params;
-	nschemas = (uint32) list_length(plansource->search_path->schemas);
-	nrels = (uint32) list_length(plansource->relationOids);
-	ninvals = (uint32) list_length(plansource->invalItems);
+	nschemas = (uint32) list_length(sp->schemas);
+	nrels = use_evicted_meta ? (uint32) meta->nrels :
+		(uint32) list_length(plansource->relationOids);
+	ninvals = use_evicted_meta ? (uint32) meta->ninvals :
+		(uint32) list_length(plansource->invalItems);
 	natts = (plansource->resultDesc != NULL) ? (uint32) plansource->resultDesc->natts : 0;
 
 	need = sizeof(guc_hash) + sizeof(Oid) + sizeof(int) + sizeof(uint32) * 7 +
@@ -1582,8 +1776,8 @@ BuildSharedPlanKey(CachedPlanSource *plansource, QueryEnvironment *queryEnv,
 
 	GetPlanCacheGucHash(guc_hash);
 	role_id = GetUserId();
-	flags = (plansource->search_path->addCatalog ? 1U : 0U) |
-		(plansource->search_path->addTemp ? 2U : 0U) |
+	flags = (sp->addCatalog ? 1U : 0U) |
+		(sp->addTemp ? 2U : 0U) |
 		(plansource->dependsOnRLS ? 4U : 0U);
 
 	p = buf;
@@ -1617,30 +1811,51 @@ BuildSharedPlanKey(CachedPlanSource *plansource, QueryEnvironment *queryEnv,
 		memcpy(p, plansource->param_types, (Size) nparams * sizeof(Oid));
 		p += (Size) nparams * sizeof(Oid);
 	}
-	foreach(lc, plansource->search_path->schemas)
+	foreach(lc, sp->schemas)
 	{
 		Oid			oid = lfirst_oid(lc);
 
 		memcpy(p, &oid, sizeof(Oid));
 		p += sizeof(Oid);
 	}
-	foreach(lc, plansource->relationOids)
+	if (use_evicted_meta)
 	{
-		Oid			oid = lfirst_oid(lc);
+		if (nrels > 0)
+		{
+			memcpy(p, meta->rels, (Size) nrels * sizeof(Oid));
+			p += (Size) nrels * sizeof(Oid);
+		}
+		for (uint32 i = 0; i < ninvals; i++)
+		{
+			int32		cid = meta->invals[i].cacheId;
+			uint32		hv = meta->invals[i].hashValue;
 
-		memcpy(p, &oid, sizeof(Oid));
-		p += sizeof(Oid);
+			memcpy(p, &cid, sizeof(cid));
+			p += sizeof(cid);
+			memcpy(p, &hv, sizeof(hv));
+			p += sizeof(hv);
+		}
 	}
-	foreach(lc, plansource->invalItems)
+	else
 	{
-		PlanInvalItem *item = (PlanInvalItem *) lfirst(lc);
-		int32		cid = (int32) item->cacheId;
-		uint32		hv = item->hashValue;
+		foreach(lc, plansource->relationOids)
+		{
+			Oid			oid = lfirst_oid(lc);
 
-		memcpy(p, &cid, sizeof(cid));
-		p += sizeof(cid);
-		memcpy(p, &hv, sizeof(hv));
-		p += sizeof(hv);
+			memcpy(p, &oid, sizeof(Oid));
+			p += sizeof(Oid);
+		}
+		foreach(lc, plansource->invalItems)
+		{
+			PlanInvalItem *item = (PlanInvalItem *) lfirst(lc);
+			int32		cid = (int32) item->cacheId;
+			uint32		hv = item->hashValue;
+
+			memcpy(p, &cid, sizeof(cid));
+			p += sizeof(cid);
+			memcpy(p, &hv, sizeof(hv));
+			p += sizeof(hv);
+		}
 	}
 	for (uint32 i = 0; i < natts; i++)
 	{
@@ -1665,6 +1880,16 @@ BuildSharedPlanKey(CachedPlanSource *plansource, QueryEnvironment *queryEnv,
 	*key_len_out = (uint16) need;
 	*hash_out = hash_bytes((const unsigned char *) buf, (int) need);
 	return true;
+}
+
+static bool
+BuildSharedPlanKey(CachedPlanSource *plansource, QueryEnvironment *queryEnv,
+				   char *stack_buf, Size stack_cap,
+				   char **key_out, uint16 *key_len_out, uint32 *hash_out)
+{
+	return BuildSharedPlanKeyInternal(plansource, queryEnv, false,
+									  stack_buf, stack_cap,
+									  key_out, key_len_out, hash_out);
 }
 
 static bool
@@ -1710,6 +1935,7 @@ static CachedPlan *
 RestoreSharedPlan(CachedPlanSource *plansource,
 				  const void *payload, Size payload_len,
 				  const ShCacheLoadHandle *handle,
+				  bool expect_evicted_meta,
 				  double *generic_cost_out,
 				  bool *stale_deps_out)
 {
@@ -1760,6 +1986,8 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 
 	PG_TRY();
 	{
+		bool		ps_still_valid;
+
 		plist = (List *) FlatNodeRestore(flat_img, hdr->flat_len, plan_context);
 		plan = (CachedPlan *) MemoryContextAlloc(plan_context, sizeof(CachedPlan));
 		plan->magic = CACHEDPLAN_MAGIC;
@@ -1780,9 +2008,14 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 		 * committed while we waited for locks.
 		 */
 		AcquireExecutorLocks(plan->stmt_list, true);
+		AcceptInvalidationMessages();
 		SharedCacheSyncInvalidations();
 
-		if (!plansource->is_valid || !SharedPlanDepsStillValid(hdr, deps))
+		ps_still_valid = expect_evicted_meta ?
+			(plansource->evicted_meta != NULL) :
+			plansource->is_valid;
+
+		if (!ps_still_valid || !SharedPlanDepsStillValid(hdr, deps))
 		{
 			AcquireExecutorLocks(plan->stmt_list, false);
 			SharedCacheRejectHitInstall(handle);
@@ -1941,6 +2174,134 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 	pfree(flat_img);
 }
 
+/*
+ * TryFastGenericPlan
+ *		Fast path when plansource->query_context was evicted by
+ *		plan_cache_max_size (not DDL-invalidated) and plansource->evicted_meta
+ *		holds the compact dependency snapshot.  If a generic plan is wanted
+ *		and search_path/RLS still match, satisfy the call from either the
+ *		local L1 gplan or the shared L2 cache without re-running
+ *		RevalidateCachedQuery() (pg_analyze_and_rewrite).
+ */
+static CachedPlan *
+TryFastGenericPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
+				   QueryEnvironment *queryEnv)
+{
+	EvictedQueryMeta *meta = plansource->evicted_meta;
+	CachedPlan *plan;
+	char		key_stack[1024];
+	char	   *key_buf = NULL;
+	uint16		key_len = 0;
+	uint32		key_hash = 0;
+	ShCacheLoadHandle sh_handle;
+	void	   *sh_payload = NULL;
+	Size		sh_payload_len = 0;
+	ShCacheLookupResult sh_res;
+	double		sh_generic_cost = -1;
+	bool		stale_deps = false;
+
+	if (meta == NULL || queryEnv != NULL ||
+		!plansource->is_saved || plansource->is_oneshot ||
+		plansource->parserSetup != NULL || plansource->postRewrite != NULL)
+		return NULL;
+
+	/* Only applies when a generic plan is wanted */
+	if (choose_custom_plan(plansource, boundParams))
+		return NULL;
+
+	/* Verify search_path and RLS environment still match */
+	if (!SearchPathMatchesCurrentEnvironment(&meta->search_path))
+		return NULL;
+	if (plansource->dependsOnRLS &&
+		(plansource->rewriteRoleId != GetUserId() ||
+		 plansource->rewriteRowSecurity != row_security))
+		return NULL;
+
+	/* Case A: valid L1 gplan is still resident */
+	plan = plansource->gplan;
+	if (plan != NULL && plan->is_valid)
+	{
+		Assert(plan->magic == CACHEDPLAN_MAGIC);
+		Assert(!plan->is_oneshot);
+		Assert(plan->refcount > 0);
+
+		if (plan->dependsOnRole && plan->planRoleId != GetUserId())
+			plan->is_valid = false;
+		else if (TransactionIdIsValid(plan->saved_xmin) &&
+				 !TransactionIdEquals(plan->saved_xmin, TransactionXmin))
+			plan->is_valid = false;
+		else
+		{
+			AcquireExecutorLocks(plan->stmt_list, true);
+			AcceptInvalidationMessages();
+
+			if (plansource->evicted_meta != NULL && plan->is_valid)
+				return plan;
+
+			AcquireExecutorLocks(plan->stmt_list, false);
+			return NULL;
+		}
+	}
+
+	/* Case B: L1 gplan absent or role-mismatched -> try shared plan L2 */
+	if (!BuildSharedPlanKeyInternal(plansource, queryEnv, true,
+									key_stack, sizeof(key_stack),
+									&key_buf, &key_len, &key_hash))
+		return NULL;
+
+	sh_res = SharedCacheLookupOrBeginLoad(SHCACHE_KIND_PLAN,
+										  MyDatabaseId, 0,
+										  key_hash,
+										  key_buf, key_len,
+										  &sh_payload,
+										  &sh_payload_len,
+										  &sh_handle);
+	if (sh_res == SHCACHE_FOUND)
+	{
+		plan = RestoreSharedPlan(plansource, sh_payload, sh_payload_len,
+								 &sh_handle, true,
+								 &sh_generic_cost, &stale_deps);
+		pfree(sh_payload);
+		if (plan == NULL && stale_deps)
+			SharedCacheInvalidateKey(SHCACHE_KIND_PLAN,
+									 MyDatabaseId, 0,
+									 key_hash, key_buf, key_len);
+	}
+	else if (sh_res == SHCACHE_MISS_LOAD)
+	{
+		SharedCacheAbortLoad(&sh_handle);
+		plan = NULL;
+	}
+	else
+	{
+		plan = NULL;
+	}
+
+	if (key_buf != key_stack)
+		pfree(key_buf);
+
+	if (plan == NULL)
+		return NULL;
+
+	/* Link the restored generic plan into plansource */
+	ReleaseGenericPlan(plansource);
+	plansource->gplan = plan;
+	plan->refcount++;
+	MemoryContextSetParent(plan->context, CacheMemoryContext);
+	plan->is_saved = true;
+	PlanCacheAccountAddGPlan(plansource);
+	plansource->generic_cost = sh_generic_cost;
+
+	if (choose_custom_plan(plansource, boundParams))
+	{
+		AcquireExecutorLocks(plan->stmt_list, false);
+		ReleaseGenericPlan(plansource);
+		return NULL;
+	}
+
+	return plan;
+}
+
 CachedPlan *
 GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 			  ResourceOwner owner, QueryEnvironment *queryEnv)
@@ -1956,6 +2317,21 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 	/* This seems worth a real test, though */
 	if (owner && !plansource->is_saved)
 		elog(ERROR, "cannot apply ResourceOwner to non-saved cached plan");
+
+	/*
+	 * Fast path: if query_context was evicted by plan_cache_max_size (not
+	 * DDL-invalidated), try satisfying a generic plan request from L1 gplan
+	 * or shared plan L2 without re-running RevalidateCachedQuery().
+	 */
+	if (!plansource->is_valid && plansource->evicted_meta != NULL)
+	{
+		plan = TryFastGenericPlan(plansource, boundParams, queryEnv);
+		if (plan != NULL)
+		{
+			customplan = false;
+			goto have_plan;
+		}
+	}
 
 	/* Make sure the querytree list is valid and we have parse-time locks */
 	qlist = RevalidateCachedQuery(plansource, queryEnv);
@@ -2002,7 +2378,8 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 					bool		stale_deps = false;
 
 					plan = RestoreSharedPlan(plansource, sh_payload, sh_payload_len,
-											 &sh_handle, &sh_generic_cost,
+											 &sh_handle, false,
+											 &sh_generic_cost,
 											 &stale_deps);
 					pfree(sh_payload);
 					if (plan != NULL)
@@ -2131,6 +2508,7 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 	}
 	else
 	{
+have_plan:
 		plansource->num_generic_plans++;
 	}
 
@@ -2246,7 +2624,8 @@ CachedPlanAllowsSimpleValidityCheck(CachedPlanSource *plansource,
 	Assert(plan->magic == CACHEDPLAN_MAGIC);
 	Assert(plan->is_valid);
 	Assert(plan == plansource->gplan);
-	Assert(plansource->search_path != NULL);
+	if (plansource->search_path == NULL)
+		return false;
 	Assert(SearchPathMatchesCurrentEnvironment(plansource->search_path));
 
 	/* We don't support oneshot plans here. */
@@ -2892,8 +3271,10 @@ PlanCacheRelCallback(Datum arg, Oid relid)
 
 		Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
 
-		/* No work if it's already invalidated */
-		if (!plansource->is_valid)
+		/* No work if it's already invalidated and has no evicted meta / live gplan */
+		if (!plansource->is_valid &&
+			plansource->evicted_meta == NULL &&
+			(plansource->gplan == NULL || !plansource->gplan->is_valid))
 			continue;
 
 		/* Never invalidate if parse/plan would be a no-op anyway */
@@ -2901,15 +3282,42 @@ PlanCacheRelCallback(Datum arg, Oid relid)
 			continue;
 
 		/*
-		 * Check the dependency list for the rewritten querytree.
+		 * Check the dependency list for the rewritten querytree (or its
+		 * compact evicted-meta snapshot).
 		 */
-		if ((relid == InvalidOid) ? plansource->relationOids != NIL :
-			list_member_oid(plansource->relationOids, relid))
+		if (plansource->is_valid &&
+			((relid == InvalidOid) ? plansource->relationOids != NIL :
+			 list_member_oid(plansource->relationOids, relid)))
 		{
 			/* Invalidate the querytree and generic plan */
 			plansource->is_valid = false;
 			if (plansource->gplan)
 				plansource->gplan->is_valid = false;
+		}
+		else if (plansource->evicted_meta != NULL)
+		{
+			EvictedQueryMeta *meta = plansource->evicted_meta;
+			bool		matched = false;
+
+			if (relid == InvalidOid)
+				matched = (meta->nrels > 0);
+			else
+			{
+				for (int i = 0; i < meta->nrels; i++)
+				{
+					if (meta->rels[i] == relid)
+					{
+						matched = true;
+						break;
+					}
+				}
+			}
+			if (matched)
+			{
+				PlanCacheFreeEvictedMeta(plansource);
+				if (plansource->gplan)
+					plansource->gplan->is_valid = false;
+			}
 		}
 
 		/*
@@ -2977,8 +3385,10 @@ PlanCacheObjectCallback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 
 		Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
 
-		/* No work if it's already invalidated */
-		if (!plansource->is_valid)
+		/* No work if it's already invalidated and has no evicted meta / live gplan */
+		if (!plansource->is_valid &&
+			plansource->evicted_meta == NULL &&
+			(plansource->gplan == NULL || !plansource->gplan->is_valid))
 			continue;
 
 		/* Never invalidate if parse/plan would be a no-op anyway */
@@ -2986,22 +3396,44 @@ PlanCacheObjectCallback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 			continue;
 
 		/*
-		 * Check the dependency list for the rewritten querytree.
+		 * Check the dependency list for the rewritten querytree (or its
+		 * compact evicted-meta snapshot).
 		 */
-		foreach(lc, plansource->invalItems)
+		if (plansource->is_valid)
 		{
-			PlanInvalItem *item = (PlanInvalItem *) lfirst(lc);
-
-			if (item->cacheId != cacheid)
-				continue;
-			if (hashvalue == 0 ||
-				item->hashValue == hashvalue)
+			foreach(lc, plansource->invalItems)
 			{
-				/* Invalidate the querytree and generic plan */
-				plansource->is_valid = false;
-				if (plansource->gplan)
-					plansource->gplan->is_valid = false;
-				break;
+				PlanInvalItem *item = (PlanInvalItem *) lfirst(lc);
+
+				if (item->cacheId != cacheid)
+					continue;
+				if (hashvalue == 0 ||
+					item->hashValue == hashvalue)
+				{
+					/* Invalidate the querytree and generic plan */
+					plansource->is_valid = false;
+					if (plansource->gplan)
+						plansource->gplan->is_valid = false;
+					break;
+				}
+			}
+		}
+		else if (plansource->evicted_meta != NULL)
+		{
+			EvictedQueryMeta *meta = plansource->evicted_meta;
+
+			for (int i = 0; i < meta->ninvals; i++)
+			{
+				if (meta->invals[i].cacheId != (int32) cacheid)
+					continue;
+				if (hashvalue == 0 ||
+					meta->invals[i].hashValue == hashvalue)
+				{
+					PlanCacheFreeEvictedMeta(plansource);
+					if (plansource->gplan)
+						plansource->gplan->is_valid = false;
+					break;
+				}
 			}
 		}
 
@@ -3094,8 +3526,10 @@ PlanCacheRoleCallback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 
 		Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
 
-		/* No work if it's already invalidated */
-		if (!plansource->is_valid)
+		/* No work if it's already invalidated and has no evicted meta / live gplan */
+		if (!plansource->is_valid &&
+			plansource->evicted_meta == NULL &&
+			(plansource->gplan == NULL || !plansource->gplan->is_valid))
 			continue;
 
 		/* Never invalidate if parse/plan would be a no-op anyway */
@@ -3106,6 +3540,7 @@ PlanCacheRoleCallback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 		{
 			/* Invalidate the querytree and generic plan */
 			plansource->is_valid = false;
+			PlanCacheFreeEvictedMeta(plansource);
 			if (plansource->gplan)
 				plansource->gplan->is_valid = false;
 		}
@@ -3144,8 +3579,10 @@ ResetPlanCache(void)
 
 		Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
 
-		/* No work if it's already invalidated */
-		if (!plansource->is_valid)
+		/* No work if it's already invalidated and has no evicted meta / live gplan */
+		if (!plansource->is_valid &&
+			plansource->evicted_meta == NULL &&
+			(plansource->gplan == NULL || !plansource->gplan->is_valid))
 			continue;
 
 		/*
@@ -3160,6 +3597,7 @@ ResetPlanCache(void)
 			continue;
 
 		plansource->is_valid = false;
+		PlanCacheFreeEvictedMeta(plansource);
 		if (plansource->gplan)
 			plansource->gplan->is_valid = false;
 	}

@@ -294,5 +294,87 @@ my ($hoff1, $moff1) = plan_stats();
 is($hoff1, $hoff0, 'shared_plan_cache=off recorded no L2 hits');
 is($moff1, $moff0, 'shared_plan_cache=off recorded no L2 misses');
 
+# 10. EvictedQueryMeta fast path skips RevalidateCachedQuery while still
+#     honoring DDL, function, search_path, and temp-table invalidations.
+$node->safe_psql(
+	'postgres', q(
+CREATE TABLE evm_t (id int PRIMARY KEY, v text);
+INSERT INTO evm_t VALUES (1, 'orig');
+CREATE FUNCTION evm_fn(int) RETURNS int LANGUAGE sql AS 'SELECT $1 + 10';
+));
+my $ev_sess = $node->background_psql('postgres');
+$ev_sess->query_safe("SET plan_cache_mode = force_generic_plan");
+$ev_sess->query_safe("SET plan_cache_max_size = '64kB'");
+$ev_sess->query_safe("SET search_path = s1, public");
+$ev_sess->query_safe("PREPARE p_evm_tbl(int) AS SELECT v FROM evm_t WHERE id = \$1");
+$ev_sess->query_safe("PREPARE p_evm_fn(int) AS SELECT evm_fn(\$1)");
+$ev_sess->query_safe("PREPARE p_evm_sp(int) AS SELECT tag FROM shadow WHERE id = \$1");
+is($ev_sess->query_safe("EXECUTE p_evm_tbl(1)"), 'orig', 'evm initial table execute');
+is($ev_sess->query_safe("EXECUTE p_evm_fn(5)"), '15', 'evm initial function execute');
+is($ev_sess->query_safe("EXECUTE p_evm_sp(1)"), 'from_s1', 'evm initial search_path execute');
+
+# Evict their CachedPlanQuery (and L1 CachedPlan) using 25 filler statements.
+for my $i (1 .. 25)
+{
+	$ev_sess->query_safe(
+		"PREPARE p_fill_$i(int) AS SELECT val, $i FROM t1 WHERE id = \$1"
+	);
+	$ev_sess->query_safe("EXECUTE p_fill_$i(1)");
+}
+
+# Confirm CachedPlanQuery was evicted and re-executing p_evm_tbl hits L2
+# without recreating a CachedPlanQuery for it.
+my $qc_before = $ev_sess->query_safe(
+	"SELECT count(*) FROM pg_backend_memory_contexts WHERE name = 'CachedPlanQuery' AND ident LIKE '%evm_t%'"
+);
+is($qc_before, '0', 'p_evm_tbl query_context was evicted under 64kB limit');
+my ($hm0, $mm0) = plan_stats();
+is($ev_sess->query_safe("EXECUTE p_evm_tbl(1)"), 'orig', 'p_evm_tbl fast-path hit after eviction');
+my ($hm1, $mm1) = plan_stats();
+cmp_ok($hm1, '>', $hm0, 'p_evm_tbl hit shared plan L2 via EvictedQueryMeta fast path');
+my $qc_after = $ev_sess->query_safe(
+	"SELECT count(*) FROM pg_backend_memory_contexts WHERE name = 'CachedPlanQuery' AND ident LIKE '%evm_t%'"
+);
+is($qc_after, '0', 'p_evm_tbl skipped RevalidateCachedQuery (no CachedPlanQuery recreated)');
+
+# Re-evict p_evm_tbl and verify DDL (ALTER TABLE) invalidates evicted_meta.
+for my $i (1 .. 15)
+{
+	$ev_sess->query_safe("EXECUTE p_fill_$i(1)");
+}
+$node->safe_psql('postgres', "ALTER TABLE evm_t RENAME COLUMN v TO v2");
+my $ddl_err = $ev_sess->query_safe(q(
+DO $$
+BEGIN
+    EXECUTE 'EXECUTE p_evm_tbl(1)';
+    RAISE EXCEPTION 'expected undefined_column';
+EXCEPTION WHEN undefined_column THEN
+    NULL;
+END $$;
+SELECT 'invalidated_ok';
+));
+is($ddl_err, 'invalidated_ok',
+	'ALTER TABLE RENAME COLUMN invalidated EvictedQueryMeta');
+
+# Verify function replacement invalidates evicted_meta.
+$node->safe_psql('postgres',
+	"CREATE OR REPLACE FUNCTION evm_fn(int) RETURNS int LANGUAGE sql AS 'SELECT \$1 + 100'");
+is($ev_sess->query_safe("EXECUTE p_evm_fn(5)"), '105',
+	'CREATE OR REPLACE FUNCTION invalidated EvictedQueryMeta');
+
+# Verify search_path change bypasses evicted_meta.
+$ev_sess->query_safe("SET search_path = s2, public");
+is($ev_sess->query_safe("EXECUTE p_evm_sp(1)"), 'from_s2',
+	'SET search_path bypassed EvictedQueryMeta');
+
+# Verify CREATE TEMP TABLE shadowing bypasses evicted_meta.
+$ev_sess->query_safe("SET search_path = s1, public");
+$ev_sess->query_safe("CREATE TEMP TABLE shadow (id int, tag text)");
+$ev_sess->query_safe("INSERT INTO shadow VALUES (1, 'from_temp_evm')");
+is($ev_sess->query_safe("EXECUTE p_evm_sp(1)"), 'from_temp_evm',
+	'CREATE TEMP TABLE bypassed EvictedQueryMeta');
+
+$ev_sess->quit;
+
 $node->stop;
 done_testing();
