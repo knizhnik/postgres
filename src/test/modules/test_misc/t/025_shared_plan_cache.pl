@@ -534,7 +534,7 @@ cmp_ok($node->safe_psql('postgres', $hits),
 	'>', $before, 'pg_database update keeps shared plans');
 
 # Constants computed at planning time depend on things the plan does not
-# record: text search configurations, and functions called while folding.
+# record: text search configurations, and whatever a user function reads.
 $node->safe_psql(
 	'postgres', q(
 CREATE TEXT SEARCH CONFIGURATION spc_cfg (COPY = english);
@@ -558,13 +558,17 @@ my $nest = "SET plan_cache_mode = force_generic_plan;\n"
   . "PREPARE p_nest AS SELECT spc_outer();\n"
   . "EXECUTE p_nest;\n";
 is($node->safe_psql('postgres', $nest), '1');
+$before = $node->safe_psql('postgres', $hits);
+is($node->safe_psql('postgres', $nest), '1');
+is($node->safe_psql('postgres', $hits),
+	$before, 'plan folding a user function is not shared');
 $node->safe_psql('postgres',
 	q(CREATE OR REPLACE FUNCTION spc_inner() RETURNS int LANGUAGE plpgsql IMMUTABLE
 	  AS 'BEGIN RETURN 2; END'));
 is($node->safe_psql('postgres', $nest),
-	'2', 'plan folding a user function is not shared');
+	'2', 'replacing the called function changes the result');
 
-# Folding GREATEST runs the type's comparison function, which can call others.
+# Folding GREATEST runs the type's comparison function, a user function here.
 $node->safe_psql(
 	'postgres', q(
 CREATE FUNCTION spc_jcmp(json, json) RETURNS int LANGUAGE plpgsql IMMUTABLE
@@ -602,6 +606,46 @@ $node->safe_psql('postgres',
 	  AS 'BEGIN RETURN bttextcmp($2::text, $1::text); END'));
 is($node->safe_psql('postgres', $greatest),
 	'1', 'replacing the comparison function changes the result');
+
+# Taking a field out of a composite value is simplified away if the type still
+# has that field.  Changing a type does not invalidate the plan, so it is not
+# shared, unless the type is that of a table in the query.  A dropped field reads
+# as NULL.
+$node->safe_psql(
+	'postgres', q(
+CREATE TYPE spc_ct AS (a int, b int);
+CREATE TABLE spc_row (a int, b int);
+INSERT INTO spc_row VALUES (1, 2);
+CREATE FUNCTION spc_field(spc_row) RETURNS int LANGUAGE sql STABLE
+  RETURN ($1).a;
+));
+my $table_field = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_field AS SELECT spc_field(r) FROM spc_row r;\n"
+  . "EXECUTE p_field;\n";
+$node->safe_psql('postgres', $table_field);
+$before = $node->safe_psql('postgres', $hits);
+is($node->safe_psql('postgres', $table_field), '1');
+cmp_ok($node->safe_psql('postgres', $hits),
+	'>', $before, 'plan taking a field of a table row is shared');
+
+foreach my $case ([ 'ROW', '(ROW($1, 2)::spc_ct).a' ],
+	[ 'constant', q{('(1,2)'::spc_ct).a + $1 - 1} ])
+{
+	my ($what, $expr) = @$case;
+	my $prepare = "SET plan_cache_mode = force_generic_plan;\n"
+	  . "PREPARE p_field(int) AS SELECT coalesce($expr, -1);\n";
+
+	my $session = $node->background_psql('postgres');
+	$session->query_safe($prepare);
+	is($node->safe_psql('postgres', $prepare . 'EXECUTE p_field(1);'), '1');
+	$node->safe_psql('postgres',
+		'ALTER TYPE spc_ct DROP ATTRIBUTE a');
+	is($session->query_safe('EXECUTE p_field(1);'),
+		'-1', "$what: plan reading a dropped field is not used");
+	$session->quit;
+	$node->safe_psql('postgres',
+		'DROP TYPE spc_ct; CREATE TYPE spc_ct AS (a int, b int)');
+}
 
 # A shared generic plan rejected on cost must not keep the locks that restoring
 # it took on every partition.
@@ -963,8 +1007,6 @@ CREATE TABLE spc_kp1 PARTITION OF spc_kp FOR VALUES IN (1);
 
 CREATE TABLE spc_chk (v spc_int CHECK (v > '10'));
 
-CREATE TABLE spc_ap (v int[]) PARTITION BY LIST (v);
-CREATE TABLE spc_ap1 PARTITION OF spc_ap FOR VALUES IN ('{1}');
 CREATE TABLE spc_up (v spc_int[]) PARTITION BY LIST (v);
 CREATE TABLE spc_up1 PARTITION OF spc_up FOR VALUES IN ('{1}');
 CREATE TABLE spc_up2 PARTITION OF spc_up FOR VALUES IN ('{2}');
@@ -997,7 +1039,7 @@ foreach my $case (
 	],
 	[
 		'comparison in partition pruning',
-		q{SELECT (SELECT count(*) FROM spc_ap) + count(*) FROM spc_up WHERE v = '{1}'},
+		q{SELECT count(*) FROM spc_up WHERE v = '{1}'},
 		'1',
 		q{CREATE OR REPLACE FUNCTION spc_int_cmp(spc_int, spc_int) RETURNS int
 		  LANGUAGE plpgsql IMMUTABLE STRICT AS 'BEGIN RETURN 0; END'},

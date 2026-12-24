@@ -142,6 +142,8 @@ static bool grouping_check_operand(Node *arg, Oid opno, Oid inputcollid,
 								   grouping_walker_ctx *ctx);
 static void ece_note_folding(Node *node,
 							 eval_const_expressions_context *context);
+static void ece_note_field_selection(Node *arg,
+									 eval_const_expressions_context *context);
 static Node *eval_const_expressions_mutator(Node *node,
 											eval_const_expressions_context *context);
 static bool contain_non_const_walker(Node *node, void *context);
@@ -4181,6 +4183,7 @@ eval_const_expressions_mutator(Node *node,
 						newvar->varreturningtype = ((Var *) arg)->varreturningtype;
 						/* New Var is nullable by same rels as the old one */
 						newvar->varnullingrels = ((Var *) arg)->varnullingrels;
+						ece_note_field_selection(arg, context);
 						return (Node *) newvar;
 					}
 				}
@@ -4202,7 +4205,10 @@ eval_const_expressions_mutator(Node *node,
 							fselect->resulttype == exprType(fld) &&
 							fselect->resulttypmod == exprTypmod(fld) &&
 							fselect->resultcollid == exprCollation(fld))
+						{
+							ece_note_field_selection(arg, context);
 							return fld;
+						}
 					}
 				}
 				newfselect = makeNode(FieldSelect);
@@ -4220,7 +4226,10 @@ eval_const_expressions_mutator(Node *node,
 											  newfselect->resulttype,
 											  newfselect->resulttypmod,
 											  newfselect->resultcollid))
+					{
+						ece_note_field_selection(arg, context);
 						return ece_evaluate_expr(newfselect);
+					}
 				}
 				return (Node *) newfselect;
 			}
@@ -5733,9 +5742,9 @@ record_domain_dependencies(PlannerInfo *root, Oid typid)
 
 /*
  * Folding runs functions whose results can depend on things the plan does
- * not record: anything a user-defined function reads, including the functions
- * it calls, or the support functions of a user-defined type.  Such a plan must
- * not be shared with other backends.
+ * not record: a user-defined function, or a support function of a user-defined
+ * type, can read tables or settings.  Such a plan must not be shared with other
+ * backends.
  */
 typedef struct
 {
@@ -5821,6 +5830,32 @@ ece_note_folding(Node *node, eval_const_expressions_context *context)
 	if (scan.calls_user_function || scan.builds_user_rowtype ||
 		(scan.calls_function && scan.has_user_type))
 		plan_cache_unshareable_events++;
+}
+
+/*
+ * Selecting a field of arg, a composite value, was simplified because
+ * the type still has that field.  Changing the type invalidates only the
+ * type's relation, so the plan must not be shared unless it records that
+ * relation, as it does for a row of a table in the query.
+ */
+static void
+ece_note_field_selection(Node *arg, eval_const_expressions_context *context)
+{
+	/* Estimates are not stored in the plan */
+	if (context->estimate || exprType(arg) < FirstUnpinnedObjectId)
+		return;
+
+	if (IsA(arg, Var) && context->root != NULL)
+	{
+		int			varno = ((Var *) arg)->varno;
+		List	   *rtable = context->root->parse->rtable;
+
+		if (varno > 0 && varno <= list_length(rtable) &&
+			rt_fetch(varno, rtable)->rtekind == RTE_RELATION)
+			return;
+	}
+
+	plan_cache_unshareable_events++;
 }
 
 /*

@@ -173,6 +173,7 @@ extern Size SharedCacheMaxPlanPayloadBytes(void);
 /* version counters that shared plan dependencies hash into */
 #define SHCACHE_PLAN_EPOCH_BUCKETS	1024
 extern uint16 SharedCachePlanRelBucket(Oid relid);
+/* All functions of a database share one bucket; hashval is ignored for them */
 extern uint16 SharedCachePlanObjBucket(Oid db_id, int16 cache_id, uint32 hashval);
 extern uint64 SharedCachePlanReadRoleEpoch(void);
 extern uint64 SharedCachePlanReadDepEpoch(uint16 bucket);
