@@ -51,11 +51,12 @@
  *	PrepareToInvalidateCacheTuple() routine provides the knowledge of which
  *	catcaches may need invalidation for a given tuple.
  *
- *	Also, whenever we see an operation on a pg_class, pg_attribute, or
- *	pg_index tuple, we register a relcache flush operation for the relation
- *	described by that tuple (as specified in CacheInvalidateHeapTuple()).
- *	Likewise for pg_constraint tuples for foreign keys on relations.
- *	Changes to pg_statistic rows of user tables do the same for the table.
+ *	Also, whenever we see an operation on a pg_class, pg_attribute,
+ *	pg_index (for both indexrelid and indrelid), pg_constraint (for any
+ *	relation constraint), pg_attrdef, pg_statistic_ext, pg_inherits (for both
+ *	child and parent), pg_partitioned_table, or pg_statistic tuple of a user
+ *	table, we register a relcache flush operation for the affected relation(s)
+ *	(as specified in CacheInvalidateHeapTupleCommon()).
  *
  *	We keep the relcache flush requests in lists separate from the catcache
  *	tuple flush requests.  This allows us to issue all the pending catcache
@@ -1173,6 +1174,12 @@ ProcessCommittedInvalidationMessages(SharedInvalidationMessage *msgs,
 		}
 	}
 
+	/*
+	 * Cover standby_redo() (XLOG_INVALIDATIONS) and multi-WRITE_QUANTUM
+	 * batches where SendSharedInvalidMessages() acquires SInvalWriteLock
+	 * multiple times; nests safely inside xact_redo_commit() /
+	 * heap_xlog_inplace() via shcacheInvalGapDepth.
+	 */
 	SharedCacheEnterInvalGap();
 	SendSharedInvalidMessages(msgs, nmsgs);
 	SharedCacheExitInvalGap();
@@ -1529,9 +1536,16 @@ CacheInvalidateHeapTupleCommon(Relation relation,
 		Form_pg_index indextup = (Form_pg_index) GETSTRUCT(tuple);
 
 		/*
-		 * When a pg_index row is updated, invalidate both the index relation
-		 * and its owning table (whose relcache / shared L2 image caches
-		 * rd_indexlist, rd_pkindex, and rd_replidindex from pg_index).
+		 * When a pg_index row is updated, we should send out a relcache inval
+		 * for the index relation.  As above, we don't know the shared status
+		 * of the index, but in practice it doesn't matter since indexes of
+		 * shared catalogs can't have such updates.
+		 *
+		 * Also invalidate the owning table unconditionally so L2 relcache
+		 * images (which cache rd_indexlist, rd_pkindex, and rd_replidindex
+		 * eagerly) stay coherent even when L2 is enabled only on a standby
+		 * replaying primary WAL or toggled via PGC_SIGHUP during an open DDL
+		 * transaction.
 		 */
 		if (OidIsValid(indextup->indrelid))
 			RegisterRelcacheInvalidation(info, MyDatabaseId,
@@ -1557,9 +1571,12 @@ CacheInvalidateHeapTupleCommon(Relation relation,
 		Form_pg_constraint constrtup = (Form_pg_constraint) GETSTRUCT(tuple);
 
 		/*
-		 * Table constraints (CHECK, NOT NULL, FK, PK/UNIQUE/EXCLUSION)
-		 * contribute to TupleConstr and rd_fkeylist in relcache / shared L2,
-		 * so send out a relcache inval for any table constraint.
+		 * Foreign keys are part of relcache entries, too, so send out an
+		 * inval for the table that the FK applies to.
+		 *
+		 * Invalidate all table constraint changes unconditionally so L2
+		 * relcache images (which cache TupleConstr and rd_fkeylist eagerly)
+		 * stay coherent on standbys and across dynamic L2 enablement.
 		 */
 		if (OidIsValid(constrtup->conrelid))
 		{
@@ -1571,12 +1588,12 @@ CacheInvalidateHeapTupleCommon(Relation relation,
 	}
 
 	/*
-	 * The remaining catalogs feed relcache and PartitionDesc images in the
-	 * shared L2 cache.  These are sent even if L2 is disabled here, because a
-	 * standby replaying our WAL may have it enabled.  Relations with
-	 * triggers, rules or policies are never shared (see
-	 * RelCacheIsShareable()), so pg_trigger, pg_rewrite and pg_policy need
-	 * nothing here.
+	 * Extended relcache invalidations for metadata eagerly cached in L2
+	 * relcache/partdesc images (defaults, extended stats, inheritance, and
+	 * partitioning), emitted unconditionally for standby L2 coherence and
+	 * open-DDL reload safety.  Relations with triggers, rules, or RLS
+	 * policies are excluded by RelCacheIsShareable() and invalidated
+	 * explicitly by DDL.
 	 */
 	else if (tupleRelId == AttrDefaultRelationId)
 	{

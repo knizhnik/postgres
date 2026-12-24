@@ -2445,8 +2445,8 @@ CommitTransaction(void)
 	 * must be done _before_ releasing locks we hold and _after_
 	 * RecordTransactionCommit.
 	 *
-	 * If this transaction has catalog invalidations to send, guard the window
-	 * from ProcArrayEndTransaction() until AtEOXact_Inval(true) finishes
+	 * If this transaction has catalog invalidations to send, guard the inval
+	 * gap from ProcArrayEndTransaction() until AtEOXact_Inval(true) finishes
 	 * inserting all sinval messages, so concurrent backends never serve
 	 * pre-commit entries from the shared L2 cache once the commit is visible.
 	 */
@@ -6327,8 +6327,8 @@ xact_redo_commit(xl_xact_parsed_commit *parsed,
 		RecordKnownAssignedTransactionIds(max_xid);
 
 		/*
-		 * Guard the visibility-to-invalidation window on Hot Standby just as
-		 * CommitTransaction() does on the primary.
+		 * Guard the inval gap on Hot Standby just as CommitTransaction() does
+		 * on the primary.
 		 */
 		if (parsed->nmsgs > 0)
 			SharedCacheEnterInvalGap();
@@ -6353,6 +6353,7 @@ xact_redo_commit(xl_xact_parsed_commit *parsed,
 											 XactCompletionRelcacheInitFileInval(parsed->xinfo),
 											 parsed->dbId, parsed->tsId);
 
+		/* exit inval gap across standby commit redo */
 		if (parsed->nmsgs > 0)
 			SharedCacheExitInvalGap();
 

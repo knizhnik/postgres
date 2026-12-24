@@ -1277,6 +1277,7 @@ heap_xlog_inplace(XLogReaderState *record)
 		PageSetLSN(page, lsn);
 		MarkBufferDirty(buffer);
 	}
+	/* enter inval gap across inplace replay */
 	if (xlrec->nmsgs > 0)
 		SharedCacheEnterInvalGap();
 
@@ -1289,6 +1290,7 @@ heap_xlog_inplace(XLogReaderState *record)
 										 xlrec->dbId,
 										 xlrec->tsId);
 
+	/* exit inval gap across inplace replay */
 	if (xlrec->nmsgs > 0)
 		SharedCacheExitInvalGap();
 }

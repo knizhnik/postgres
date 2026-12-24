@@ -1708,6 +1708,7 @@ createdb_failure_callback(int code, Datum arg)
 	if (fparms->strategy == CREATEDB_WAL_LOG)
 	{
 		DropDatabaseBuffers(fparms->dest_dboid);
+		/* symmetric with DropDatabaseBuffers; non-throwing in error callback */
 		SharedCacheInvalidateAll();
 		ForgetDatabaseSyncRequests(fparms->dest_dboid);
 

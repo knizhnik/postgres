@@ -878,7 +878,7 @@ InitPostgres(const char *in_dbname, Oid dboid,
 	 */
 	before_shmem_exit(ShutdownPostgres, 0);
 
-	/* Must follow ShutdownPostgres, so that it runs first at exit */
+	/* must follow ShutdownPostgres, so that it runs first at exit */
 	SharedCacheInitBackend();
 
 	/* The autovacuum launcher is done here */

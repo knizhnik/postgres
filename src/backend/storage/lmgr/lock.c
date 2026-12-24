@@ -1545,6 +1545,7 @@ RemoveLocalLock(LOCALLOCK *locallock)
 		Assert(pg_atomic_read_u32(&FastPathStrongRelationLocks[fasthashcode]) > 0);
 		pg_atomic_fetch_sub_u32(&FastPathStrongRelationLocks[fasthashcode], 1);
 		locallock->holdsStrongLockCount = false;
+		/* maintain MyFastPathStrongLockCount */
 		Assert(MyFastPathStrongLockCount > 0);
 		MyFastPathStrongLockCount--;
 	}
@@ -1909,6 +1910,7 @@ AbortStrongLockAcquire(void)
 	Assert(pg_atomic_read_u32(&FastPathStrongRelationLocks[fasthashcode]) > 0);
 	pg_atomic_fetch_sub_u32(&FastPathStrongRelationLocks[fasthashcode], 1);
 	locallock->holdsStrongLockCount = false;
+	/* maintain MyFastPathStrongLockCount */
 	Assert(MyFastPathStrongLockCount > 0);
 	MyFastPathStrongLockCount--;
 	StrongLockInProgress = NULL;
@@ -3576,6 +3578,9 @@ AtPrepare_Locks(void)
 		 * Arrange to not release any strong lock count held by this lock
 		 * entry.  We must retain the count until the prepared transaction is
 		 * committed or rolled back.
+		 *
+		 * Keep MyFastPathStrongLockCount consistent when transferring lock
+		 * ownership to 2PC.
 		 */
 		if (locallock->holdsStrongLockCount)
 		{

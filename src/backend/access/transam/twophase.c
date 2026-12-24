@@ -1594,6 +1594,7 @@ FinishPreparedTransaction(const char *gid, bool isCommit)
 									   abortstats,
 									   gid);
 
+	/* guard inval gap across 2PC commit */
 	if (isCommit && hdr->ninvalmsgs > 0)
 		SharedCacheEnterInvalGap();
 
@@ -1644,6 +1645,7 @@ FinishPreparedTransaction(const char *gid, bool isCommit)
 	 */
 	if (isCommit)
 	{
+		/* test hook inside the inval gap */
 		INJECTION_POINT("twophase-commit-before-invalidation", NULL);
 		if (hdr->initfileinval)
 			RelationCacheInitFilePreInvalidate();

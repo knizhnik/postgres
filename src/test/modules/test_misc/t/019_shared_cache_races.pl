@@ -2,8 +2,9 @@
 
 # Race tests for the shared L2 metadata cache, using injection points:
 #
-# - a backend that is terminated or crashes while it owns a LOADING stub
-#   must not leave the stub behind;
+# - a backend that is terminated or canceled while it owns a LOADING stub
+#   must not leave the stub behind (crash recovery via SIGKILL is tested
+#   separately in 023_shared_cache_crash_recovery.pl);
 # - an entry built from data that was invalidated while the load was in
 #   flight must not be published, whatever the position of the DDL relative
 #   to the individual loads of a query, including when the invalidation queue
@@ -32,7 +33,6 @@ autovacuum = off
 shared_cache_max_size = $l2_limit
 catalog_cache_max_size = 128kB
 relation_cache_max_size = 128kB
-restart_after_crash = on
 });
 $node->start;
 
@@ -250,40 +250,6 @@ $node->safe_psql('postgres', 'SELECT * FROM cancel_t');
 is(session_misses('SELECT * FROM cancel_t'), $control,
 	'entries owned by a canceled loader are published');
 eval { $canceler->quit };
-
-# ---------------------------------------------------------------------------
-# kill -9 of a backend that owns a stub: crash recovery re-initializes the
-# cache.
-
-$node->safe_psql('postgres',
-	q{CREATE TABLE crash_t (a int PRIMARY KEY, b text DEFAULT 'y')});
-$node->safe_psql('postgres', q{INSERT INTO crash_t VALUES (2)});
-flush_l2();
-my ($crasher, $crash_pid) = paused_session('shcache-load-started');
-$crasher->query_until(qr/started/, "\\echo started\nSELECT * FROM crash_t;\n");
-ok(wait_paused($crash_pid, 'shcache-load-started', 'SELECT * FROM crash_t;'),
-	'second loader is paused with its stub visible');
-
-my $log_offset = -s $node->logfile;
-PostgreSQL::Test::Utils::system_log('pg_ctl', 'kill', 'KILL', $crash_pid);
-$node->wait_for_log(qr/all server processes terminated; reinitializing/,
-	$log_offset);
-$node->poll_query_until('postgres', 'SELECT true')
-  or die 'server did not restart';
-eval { $crasher->quit };
-
-is($node->safe_psql('postgres', 'SELECT * FROM crash_t'),
-	'2|y', 'server works after a backend crash with a stub in L2');
-is( $node->safe_psql(
-		'postgres', 'SELECT shcache_entries > 0 FROM pg_cache_stats()'),
-	't', 'L2 is repopulated after crash recovery');
-$node->safe_psql('postgres', 'SELECT * FROM crash_t');
-is(session_misses('SELECT * FROM crash_t'), $control,
-	'L2 serves entries after crash recovery');
-
-# The restart reset the extension's state, so create it again if needed
-$node->safe_psql('postgres',
-	'CREATE EXTENSION IF NOT EXISTS injection_points');
 
 # ---------------------------------------------------------------------------
 # A load that is in flight while a conflicting DDL commits must not publish

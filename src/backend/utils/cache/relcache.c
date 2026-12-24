@@ -235,6 +235,7 @@ static uint64 OpClassAmprocGen = 1;
 
 static Size RelationEstimateSize(Relation relation);
 static void RelationCacheEvictSome(bool at_eoxact);
+static bool RelCacheClassIsShareable(Form_pg_class relp);
 static bool RelCacheIsShareable(Relation relation);
 static char *RelCacheSerializeImage(Relation relation, Size *len_out);
 static Relation RelCacheMaterializeImage(Oid relationId, const char *data,
@@ -363,7 +364,8 @@ static HeapTuple ScanPgRelation(Oid targetRelId, bool indexOK, bool force_non_hi
 static Relation AllocateRelationDesc(Form_pg_class relp);
 static void RelationParseRelOptions(Relation relation, HeapTuple tuple);
 static void RelationBuildTupleDesc(Relation relation);
-static Relation RelationBuildDesc(Oid targetRelId, bool insertIt);
+static Relation RelationBuildDesc(Oid targetRelId, bool insertIt,
+								  ShCacheLoadHandle *load);
 static void RelationInitPhysicalAddr(Relation relation);
 static void load_critical_index(Oid indexoid, Oid heapoid);
 static TupleDesc GetPgClassDescriptor(void);
@@ -1147,12 +1149,15 @@ equalRSDesc(RowSecurityDesc *rsdesc1, RowSecurityDesc *rsdesc2)
  *
  *		The new descriptor is inserted into the hash table if insertIt is true.
  *
+ *		load is the shared cache load that this build is for, or NULL.
+ *		It is given up early if the relation turns out not to be shareable.
+ *
  *		Returns NULL if no pg_class row could be found for the given relid
  *		(suggesting we are trying to access a just-deleted relation).
  *		Any other error is reported via elog.
  */
 static Relation
-RelationBuildDesc(Oid targetRelId, bool insertIt)
+RelationBuildDesc(Oid targetRelId, bool insertIt, ShCacheLoadHandle *load)
 {
 	int			in_progress_offset;
 	Relation	relation;
@@ -1231,6 +1236,13 @@ retry:
 	relp = (Form_pg_class) GETSTRUCT(pg_class_tuple);
 	relid = relp->oid;
 	Assert(relid == targetRelId);
+
+	/*
+	 * Backends that miss on the same relation wait for our load.  If we won't
+	 * publish it, let them go now rather than after the whole build.
+	 */
+	if (load != NULL && !RelCacheClassIsShareable(relp))
+		SharedCacheAbortLoad(load);
 
 	/*
 	 * allocate storage for the relation descriptor, and copy pg_class_tuple
@@ -2396,7 +2408,7 @@ RelationIdGetRelation(Oid relationId)
 			RelCacheBuilds++;
 			PG_TRY();
 			{
-				built_rd = RelationBuildDesc(relationId, true);
+				built_rd = RelationBuildDesc(relationId, true, &sh_handle);
 
 				/* Pin first: anything below may process invalidations */
 				if (RelationIsValid(built_rd))
@@ -2467,7 +2479,7 @@ RelationIdGetRelation(Oid relationId)
 	}
 
 	RelCacheBuilds++;
-	rd = RelationBuildDesc(relationId, true);
+	rd = RelationBuildDesc(relationId, true, NULL);
 	if (RelationIsValid(rd))
 		RelationIncrementReferenceCount(rd);
 	return rd;
@@ -3004,7 +3016,7 @@ RelationRebuildRelation(Relation relation)
 		bool		keep_partkey;
 
 		/* Build temporary entry, but don't link it into hashtable */
-		newrel = RelationBuildDesc(save_relid, false);
+		newrel = RelationBuildDesc(save_relid, false, NULL);
 
 		/*
 		 * Between here and the end of the swap, don't add code that does or
@@ -5014,7 +5026,7 @@ load_critical_index(Oid indexoid, Oid heapoid)
 	 */
 	LockRelationOid(heapoid, AccessShareLock);
 	LockRelationOid(indexoid, AccessShareLock);
-	ird = RelationBuildDesc(indexoid, true);
+	ird = RelationBuildDesc(indexoid, true, NULL);
 	if (ird == NULL)
 		ereport(PANIC,
 				errcode(ERRCODE_DATA_CORRUPTED),
@@ -7772,31 +7784,35 @@ rcimg_read_u32(const char **cur, const char *end, uint32 *val_out)
 	return rcimg_read_bytes(cur, end, val_out, sizeof(uint32));
 }
 
+/*
+ * The part of RelCacheIsShareable() that the pg_class row alone decides.
+ */
+static bool
+RelCacheClassIsShareable(Form_pg_class relp)
+{
+	return !relp->relisshared &&
+		relp->relpersistence != RELPERSISTENCE_TEMP &&
+		!relp->relhasrules &&
+		!relp->relhastriggers &&
+		!relp->relrowsecurity &&
+		relp->relkind != RELKIND_FOREIGN_TABLE &&
+		relp->relkind != RELKIND_VIEW &&
+		relp->relkind != RELKIND_MATVIEW;
+}
+
 static bool
 RelCacheIsShareable(Relation relation)
 {
-	char		relkind;
-
 	if (relation == NULL ||
 		!relation->rd_isvalid ||
 		relation->rd_isnailed ||
 		RelationGetRelid(relation) < FirstNormalObjectId ||
 		IsSharedRelation(RelationGetRelid(relation)) ||
-		relation->rd_rel->relisshared ||
-		relation->rd_rel->relpersistence == RELPERSISTENCE_TEMP ||
 		relation->rd_createSubid != InvalidSubTransactionId ||
 		relation->rd_firstRelfilelocatorSubid != InvalidSubTransactionId ||
 		relation->rd_newRelfilelocatorSubid != InvalidSubTransactionId ||
 		relation->rd_droppedSubid != InvalidSubTransactionId ||
-		relation->rd_rel->relhasrules ||
-		relation->rd_rel->relhastriggers ||
-		relation->rd_rel->relrowsecurity)
-		return false;
-
-	relkind = relation->rd_rel->relkind;
-	if (relkind == RELKIND_FOREIGN_TABLE ||
-		relkind == RELKIND_VIEW ||
-		relkind == RELKIND_MATVIEW)
+		!RelCacheClassIsShareable(relation->rd_rel))
 		return false;
 
 	/* Only built-in AM handlers avoid catalog lookups on materialization */

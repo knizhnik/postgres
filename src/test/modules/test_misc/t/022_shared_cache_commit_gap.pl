@@ -300,11 +300,12 @@ $node->safe_psql('postgres', 'DROP EXTENSION xid_wraparound');
 
 # ---------------------------------------------------------------------------
 # 4. Committer errors inside twophase-commit-before-invalidation while a reader
-#    has already memcpy'd an L2 hit (no per-object sinval is ever sent),
-#    followed by SIGKILL inside commit-before-invalidation.
+#    has already memcpy'd an L2 hit (no per-object sinval is ever sent).
+#    SIGKILL inside commit-before-invalidation is covered separately in
+#    023_shared_cache_crash_recovery.pl.
 # Prepare all three 2PC transactions up front so each occupies its own dummy
 # PGPROC slot (aborting COMMIT PREPARED after gxact->valid = false leaves its
-# dummy PGPROC's PROCLOCKs until the crash-recovery subtest below).
+# dummy PGPROC's PROCLOCKs behind for the rest of the server lifetime).
 $node->safe_psql(
 	'postgres', q{
 CREATE FUNCTION gap_kill_fn() RETURNS int LANGUAGE sql AS 'SELECT 11';
@@ -491,42 +492,6 @@ is($rel_hits_post_install, $rel_hits_pre_install,
 	'discarded pre-install relcache hit did not increment shcache_rel_hits');
 ok($rel_install_reader->quit, 'rel_install_reader quit cleanly');
 
-# Now SIGKILL (kill -9) a committer paused inside commit-before-invalidation and
-# verify crash recovery reinitializes L2 cleanly with inval_gap_count == 0.
-$node->safe_psql(
-	'postgres', q{
-CREATE TABLE gap_sigkill_tbl (a int);
-INSERT INTO gap_sigkill_tbl VALUES (1);
-});
-my $sigkill_writer = $node->background_psql('postgres');
-my $sigkill_pid = $sigkill_writer->query_safe('SELECT pg_backend_pid()');
-$sigkill_writer->query_until(
-	qr/sigkill_ready/, qq{\\echo sigkill_ready
-BEGIN;
-SELECT injection_points_set_local();
-SELECT injection_points_attach('$point', 'wait');
-ALTER TABLE gap_sigkill_tbl ADD COLUMN after_sigkill int DEFAULT 88;
-COMMIT;
-});
-wait_paused($point);
-
-my $log_offset = -s $node->logfile;
-PostgreSQL::Test::Utils::system_log('pg_ctl', 'kill', 'KILL', $sigkill_pid);
-$node->wait_for_log(qr/all server processes terminated; reinitializing/,
-	$log_offset);
-$node->poll_query_until('postgres', 'SELECT true')
-  or die 'server did not restart after SIGKILL inside inval gap';
-eval { $sigkill_writer->quit };
-
-is(fresh_backend('SELECT a, after_sigkill FROM gap_sigkill_tbl'),
-	'1|88', 'committed DDL visible after SIGKILL inside inval gap');
-my $hits_post_kill_b4 = $node->safe_psql('postgres',
-	'SELECT shcache_rel_hits FROM pg_cache_stats()');
-is(fresh_backend('SELECT a, after_sigkill FROM gap_sigkill_tbl'),
-	'1|88', 'second lookup after SIGKILL recovery');
-my $hits_post_kill_af = $node->safe_psql('postgres',
-	'SELECT shcache_rel_hits FROM pg_cache_stats()');
-cmp_ok($hits_post_kill_af, '>', $hits_post_kill_b4,
-	'L2 serves hits normally after SIGKILL inside inval gap');
+$node->stop;
 
 done_testing();

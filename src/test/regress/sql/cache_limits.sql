@@ -10,17 +10,17 @@ SELECT catcache_bytes >= 0 AS ok_cbytes,
        shcache_bytes >= 0 AS ok_sbytes
 FROM pg_cache_stats();
 
-CREATE ROLE regress_cachelim_unpriv;
-SET SESSION AUTHORIZATION regress_cachelim_unpriv;
+CREATE ROLE regress_cachelim_nonsuper;
+SET SESSION AUTHORIZATION regress_cachelim_nonsuper;
 SELECT count(*) FROM pg_cache_stats();
 RESET SESSION AUTHORIZATION;
-GRANT pg_read_all_stats TO regress_cachelim_unpriv;
-SET SESSION AUTHORIZATION regress_cachelim_unpriv;
+GRANT pg_read_all_stats TO regress_cachelim_nonsuper;
+SET SESSION AUTHORIZATION regress_cachelim_nonsuper;
 SELECT count(*) FROM pg_cache_stats();
 RESET SESSION AUTHORIZATION;
 
 -- Only superusers may configure L1 eviction limits (PGC_SUSET)
-SET SESSION AUTHORIZATION regress_cachelim_unpriv;
+SET SESSION AUTHORIZATION regress_cachelim_nonsuper;
 SET catalog_cache_max_size = '64kB';
 SET relation_cache_max_size = '64kB';
 RESET SESSION AUTHORIZATION;
@@ -28,7 +28,7 @@ RESET SESSION AUTHORIZATION;
 -- Pass-by-reference keys of negative CatCTup entries must be counted toward
 -- catalog_cache_max_size so oversized negative lookups trigger eviction.
 SET catalog_cache_max_size = '64kB';
-SELECT count(has_parameter_privilege('regress_cachelim_unpriv',
+SELECT count(has_parameter_privilege('regress_cachelim_nonsuper',
                                      'cachelim_neg_' || g || repeat('x', 8192),
                                      'SET'))
 FROM generate_series(1, 200) g;
@@ -37,7 +37,7 @@ SELECT catcache_bytes <= 262144 AS bounded_neg_bytes,
 FROM pg_cache_stats();
 RESET catalog_cache_max_size;
 
-DROP ROLE regress_cachelim_unpriv;
+DROP ROLE regress_cachelim_nonsuper;
 
 -- Tight limits, so that the entries below are evicted and rebuilt
 SET catalog_cache_max_size = '128kB';

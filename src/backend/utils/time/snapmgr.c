@@ -1756,6 +1756,7 @@ SetupHistoricSnapshot(Snapshot historic_snapshot, HTAB *tuplecids)
 void
 TeardownHistoricSnapshot(bool is_error)
 {
+	/* prevent L2 reuse while historic entries linger in L1 */
 	SharedCacheMarkHistoricTaint();
 	HistoricSnapshot = NULL;
 	HistoricTupleCidHash = NULL;
