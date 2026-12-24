@@ -15,6 +15,7 @@
  */
 #include "postgres.h"
 
+#include "access/transam.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
@@ -28,6 +29,7 @@
 #include "utils/hsearch.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
+#include "utils/plancache.h"
 #include "utils/syscache.h"
 
 
@@ -1998,6 +2000,15 @@ operator_predicate_proof(Expr *predicate, Node *clause,
 
 	/* Fill in opfuncids */
 	fix_opfuncids((Node *) test_expr);
+
+	/*
+	 * The plan does not record this operator, nor the functions that a
+	 * built-in operator calls for a user-defined type.
+	 */
+	if (((OpExpr *) test_expr)->opfuncid >= FirstUnpinnedObjectId ||
+		pred_const->consttype >= FirstUnpinnedObjectId ||
+		clause_const->consttype >= FirstUnpinnedObjectId)
+		plan_cache_unshareable_events++;
 
 	/* Prepare it for execution */
 	test_exprstate = ExecInitExpr(test_expr, NULL);

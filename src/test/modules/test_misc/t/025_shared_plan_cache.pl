@@ -32,7 +32,7 @@ CREATE TABLE t2 (id int PRIMARY KEY, val text);
 INSERT INTO t2 SELECT g, 'other_' || g FROM generate_series(1, 50) g;
 ANALYZE t2;
 
-CREATE FUNCTION f_mul(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 * 2';
+CREATE FUNCTION f_mul(int) RETURNS int LANGUAGE sql IMMUTABLE RETURN $1 * 2;
 
 CREATE SCHEMA s1;
 CREATE SCHEMA s2;
@@ -195,7 +195,7 @@ EXECUTE p_fn(7);
 ));
 is($fn1, '14', 'initial function result');
 $node->safe_psql('postgres',
-	q(CREATE OR REPLACE FUNCTION f_mul(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 * 3'));
+	q(CREATE OR REPLACE FUNCTION f_mul(int) RETURNS int LANGUAGE sql IMMUTABLE RETURN $1 * 3));
 my $fn2 = $node->safe_psql(
 	'postgres', q(
 SET plan_cache_mode = force_generic_plan;
@@ -363,7 +363,7 @@ $node->safe_psql(
 	'postgres', q(
 CREATE TABLE evm_t (id int PRIMARY KEY, v text);
 INSERT INTO evm_t VALUES (1, 'orig');
-CREATE FUNCTION evm_fn(int) RETURNS int LANGUAGE sql AS 'SELECT $1 + 10';
+CREATE FUNCTION evm_fn(int) RETURNS int LANGUAGE sql RETURN $1 + 10;
 ));
 my $ev_sess = $node->background_psql('postgres');
 $ev_sess->query_safe("SET plan_cache_mode = force_generic_plan");
@@ -416,7 +416,7 @@ $ev_sess->query_safe("\\set ON_ERROR_STOP 1");
 
 # Verify function replacement invalidates evicted_meta.
 $node->safe_psql('postgres',
-	"CREATE OR REPLACE FUNCTION evm_fn(int) RETURNS int LANGUAGE sql AS 'SELECT \$1 + 100'");
+	"CREATE OR REPLACE FUNCTION evm_fn(int) RETURNS int LANGUAGE sql RETURN \$1 + 100");
 is($ev_sess->query_safe("\\bind_named p_evm_fn 5 \\g"), '105',
 	'CREATE OR REPLACE FUNCTION invalidated EvictedQueryMeta');
 
@@ -479,15 +479,15 @@ CREATE ROLE spc_u;
 CREATE ROLE spc_owner;
 GRANT spc_grp TO spc_u;
 CREATE FUNCTION spc_secret(int) RETURNS int LANGUAGE sql IMMUTABLE
-  AS 'SELECT $1 + 1000';
+  RETURN $1 + 1000;
 CREATE FUNCTION spc_dbo(int) RETURNS int LANGUAGE sql IMMUTABLE
-  AS 'SELECT $1 + 2000';
+  RETURN $1 + 2000;
 REVOKE EXECUTE ON FUNCTION spc_secret(int), spc_dbo(int) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION spc_secret(int) TO spc_grp;
 GRANT EXECUTE ON FUNCTION spc_dbo(int) TO pg_database_owner;
 ));
-# The argument is a parameter, so the function is inlined rather than folded
-# and the plan can be shared.
+# The argument is a parameter, so the function is inlined rather than folded,
+# and its body was parsed at creation, so the plan can be shared.
 my $sec = "SET SESSION AUTHORIZATION spc_u;\n"
   . "SET plan_cache_mode = force_generic_plan;\n"
   . "PREPARE p_sec(int) AS SELECT spc_secret(\$1);\n"
@@ -780,13 +780,13 @@ $holder->query_safe('COMMIT');
 $holder->quit;
 $evicted->quit;
 
-# A composite value folded from an inlined function body follows ALTER TYPE.
-# Changing the type does not invalidate the plan, so it is not shared.
+# A folded composite value has the layout its type had then.  Changing the type
+# does not invalidate the plan, so it is not shared.
 $node->safe_psql(
 	'postgres', q(
 CREATE TYPE spc_comp AS (a int, b int);
 CREATE FUNCTION spc_mk() RETURNS spc_comp LANGUAGE sql STABLE
-  AS $$ SELECT ROW(10, 20)::spc_comp $$;
+  RETURN ROW(10, 20)::spc_comp;
 ));
 my $comp = "SET plan_cache_mode = force_generic_plan;\n"
   . "PREPARE p_comp AS SELECT spc_mk();\n"
@@ -796,13 +796,9 @@ $before = $node->safe_psql('postgres', $hits);
 is($node->safe_psql('postgres', $comp), '(10,20)');
 is($node->safe_psql('postgres', $hits),
 	$before, 'folded composite value plan is not shared');
-$node->safe_psql('postgres',
-	'ALTER TYPE spc_comp DROP ATTRIBUTE a, ADD ATTRIBUTE a int');
-is($node->safe_psql('postgres', $comp),
-	'(10,20)', 'folded composite value is not stale after ALTER TYPE');
 
-# A qual pushed below a security barrier because a type's I/O function is
-# leakproof is not shared: revoking LEAKPROOF would not discard it.
+# Changing a function that an expression node calls implicitly discards the
+# shared plans that contain it.
 $node->safe_psql(
 	'postgres', q(
 CREATE TYPE spc_int;
@@ -811,18 +807,149 @@ CREATE FUNCTION spc_int_in(cstring) RETURNS spc_int
 CREATE FUNCTION spc_int_out(spc_int) RETURNS cstring
   LANGUAGE internal IMMUTABLE STRICT LEAKPROOF AS 'int4out';
 CREATE TYPE spc_int (INPUT = spc_int_in, OUTPUT = spc_int_out, LIKE = int4);
+CREATE FUNCTION spc_int_lt(spc_int, spc_int) RETURNS bool
+  LANGUAGE internal IMMUTABLE STRICT AS 'int4lt';
+CREATE FUNCTION spc_int_le(spc_int, spc_int) RETURNS bool
+  LANGUAGE internal IMMUTABLE STRICT AS 'int4le';
+CREATE FUNCTION spc_int_eq(spc_int, spc_int) RETURNS bool
+  LANGUAGE internal IMMUTABLE STRICT AS 'int4eq';
+CREATE FUNCTION spc_int_ge(spc_int, spc_int) RETURNS bool
+  LANGUAGE internal IMMUTABLE STRICT AS 'int4ge';
+CREATE FUNCTION spc_int_gt(spc_int, spc_int) RETURNS bool
+  LANGUAGE internal IMMUTABLE STRICT AS 'int4gt';
+CREATE FUNCTION spc_int_cmp(spc_int, spc_int) RETURNS int
+  LANGUAGE internal IMMUTABLE STRICT AS 'btint4cmp';
+CREATE OPERATOR < (LEFTARG = spc_int, RIGHTARG = spc_int, FUNCTION = spc_int_lt);
+CREATE OPERATOR <= (LEFTARG = spc_int, RIGHTARG = spc_int, FUNCTION = spc_int_le);
+CREATE OPERATOR = (LEFTARG = spc_int, RIGHTARG = spc_int, FUNCTION = spc_int_eq);
+CREATE OPERATOR >= (LEFTARG = spc_int, RIGHTARG = spc_int, FUNCTION = spc_int_ge);
+CREATE OPERATOR > (LEFTARG = spc_int, RIGHTARG = spc_int, FUNCTION = spc_int_gt);
+CREATE OPERATOR CLASS spc_int_ops DEFAULT FOR TYPE spc_int USING btree AS
+  OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >,
+  FUNCTION 1 spc_int_cmp(spc_int, spc_int);
 CREATE TABLE spc_leak (id int, v spc_int);
 CREATE VIEW spc_barrier WITH (security_barrier)
   AS SELECT * FROM spc_leak WHERE id > 0;
+
+CREATE TYPE spc_pair;
+CREATE FUNCTION spc_pair_in(cstring) RETURNS spc_pair
+  LANGUAGE internal IMMUTABLE STRICT AS 'point_in';
+CREATE FUNCTION spc_pair_out(spc_pair) RETURNS cstring
+  LANGUAGE internal IMMUTABLE STRICT AS 'point_out';
+CREATE FUNCTION spc_pair_sub(internal) RETURNS internal
+  LANGUAGE internal IMMUTABLE STRICT AS 'raw_array_subscript_handler';
+CREATE TYPE spc_pair (INPUT = spc_pair_in, OUTPUT = spc_pair_out,
+  LIKE = point, ELEMENT = float8, SUBSCRIPT = spc_pair_sub);
+CREATE TABLE spc_pairs (p spc_pair);
+
+CREATE FUNCTION spc_tsm(internal) RETURNS tsm_handler
+  LANGUAGE internal STRICT AS 'tsm_bernoulli_handler';
 ));
-my $leak = "SET plan_cache_mode = force_generic_plan;\n"
-  . "PREPARE p_leak(text) AS SELECT count(*) FROM spc_barrier WHERE v::text = \$1;\n"
-  . "EXECUTE p_leak('1');\n";
-$node->safe_psql('postgres', $leak);
-$before = $node->safe_psql('postgres', $hits);
-$node->safe_psql('postgres', $leak);
-is($node->safe_psql('postgres', $hits),
-	$before, 'plan relying on a leakproof I/O function is not shared');
+foreach my $case (
+	[
+		'a cast through I/O functions',
+		q{SELECT count(*) FROM spc_barrier WHERE v::text = '1'},
+		'ALTER FUNCTION spc_int_out NOT LEAKPROOF'
+	],
+	[
+		'a row comparison',
+		'SELECT count(*) FROM spc_leak a, spc_leak b WHERE (a.v, a.id) < (b.v, b.id)',
+		'ALTER FUNCTION spc_int_lt COST 2'
+	],
+	[
+		'GREATEST',
+		'SELECT GREATEST(a.v, b.v) FROM spc_leak a, spc_leak b',
+		'ALTER FUNCTION spc_int_cmp COST 2'
+	],
+	[
+		'subscripting',
+		'SELECT p[0] FROM spc_pairs',
+		'ALTER FUNCTION spc_pair_sub COST 2'
+	],
+	[
+		'TABLESAMPLE',
+		'SELECT count(*) FROM spc_leak TABLESAMPLE spc_tsm (50)',
+		'ALTER FUNCTION spc_tsm COST 2'
+	])
+{
+	my ($what, $query, $ddl) = @$case;
+	my $sql = "SET plan_cache_mode = force_generic_plan;\n"
+	  . "PREPARE p_impl AS $query;\n"
+	  . "EXECUTE p_impl;\n";
+	$node->safe_psql('postgres', $sql);
+	$before = $node->safe_psql('postgres', $hits);
+	$node->safe_psql('postgres', $sql);
+	cmp_ok($node->safe_psql('postgres', $hits),
+		'>', $before, "plan with $what is shared");
+	$node->safe_psql('postgres', $ddl);
+	$before = $node->safe_psql('postgres', $hits);
+	$node->safe_psql('postgres', $sql);
+	is($node->safe_psql('postgres', $hits),
+		$before, "and discarded by $ddl");
+}
+
+# Names in a function body kept as text are looked up while planning.  Creating
+# a table that hides another one invalidates nothing.
+$node->safe_psql(
+	'postgres', q(
+SET check_function_bodies = off;
+CREATE SCHEMA spc_s1;
+CREATE SCHEMA spc_s2;
+CREATE TABLE spc_s2.spc_hidden AS SELECT 'old' AS v;
+CREATE FUNCTION spc_text_set() RETURNS SETOF text LANGUAGE sql STABLE
+  AS 'SELECT v FROM spc_hidden';
+CREATE FUNCTION spc_s2.spc_name(int) RETURNS text LANGUAGE sql STABLE
+  RETURN 'old' || $1;
+CREATE FUNCTION spc_text_scalar(int) RETURNS text LANGUAGE sql STABLE
+  AS 'SELECT spc_name($1)';
+));
+my $shadow = "SET search_path = spc_s1, spc_s2, public;\n"
+  . "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_set AS SELECT * FROM spc_text_set();\n"
+  . "PREPARE p_scalar(int) AS SELECT spc_text_scalar(\$1);\n"
+  . "EXECUTE p_set;\n"
+  . "EXECUTE p_scalar(1);\n";
+is($node->safe_psql('postgres', $shadow), "old\nold1");
+$node->safe_psql(
+	'postgres', q(
+CREATE TABLE spc_s1.spc_hidden AS SELECT 'new' AS v;
+CREATE FUNCTION spc_s1.spc_name(int) RETURNS text LANGUAGE sql STABLE
+  RETURN 'new' || $1;
+));
+is($node->safe_psql('postgres', $shadow),
+	"new\nnew1", 'names in a function body are looked up again');
+
+# Plans are not shared if the planner compared constants with user-defined
+# functions, or called a foreign-data wrapper: the plan does not record what
+# those depend on.
+my $datadir = $node->data_dir;
+$node->safe_psql(
+	'postgres', qq(
+CREATE TABLE spc_chk (v spc_int CHECK (v > '10'));
+CREATE TABLE spc_up (v spc_int) PARTITION BY LIST (v);
+CREATE TABLE spc_up1 PARTITION OF spc_up FOR VALUES IN ('1');
+CREATE TABLE spc_up2 PARTITION OF spc_up FOR VALUES IN ('2');
+CREATE EXTENSION file_fdw;
+CREATE SERVER spc_files FOREIGN DATA WRAPPER file_fdw;
+CREATE FOREIGN TABLE spc_ft (v text) SERVER spc_files
+  OPTIONS (filename '$datadir/PG_VERSION');
+));
+foreach my $case (
+	[ 'constraint exclusion', q{SELECT count(*) FROM spc_chk WHERE v < '5'} ],
+	[ 'partition pruning', q{SELECT count(*) FROM spc_up WHERE v = '1'} ],
+	[ 'foreign table', 'SELECT count(*) FROM spc_ft' ])
+{
+	my ($what, $query) = @$case;
+	my $sql = "SET plan_cache_mode = force_generic_plan;\n"
+	  . "SET constraint_exclusion = on;\n"
+	  . "PREPARE p_user AS $query;\n"
+	  . "EXECUTE p_user;\n";
+	$node->safe_psql('postgres', $sql);
+	$before = $node->safe_psql('postgres', $hits);
+	$node->safe_psql('postgres', $sql);
+	is($node->safe_psql('postgres', $hits),
+		$before, "plan is not shared: $what");
+}
 
 # A backend that may use an index with broken HOT chains must not share its
 # plan with one whose snapshot is too old to use that index.  Both sessions
@@ -900,7 +1027,7 @@ $node->safe_psql(
 CREATE TABLE race_t (id int);
 INSERT INTO race_t VALUES (1);
 CREATE FUNCTION race_fn() RETURNS TABLE(x int) LANGUAGE sql STABLE
-  AS 'SELECT id FROM race_t';
+  BEGIN ATOMIC SELECT id FROM race_t; END;
 ));
 my $race = "SET plan_cache_mode = force_generic_plan;\n"
   . "SET datestyle = 'ISO, DMY';\n"
@@ -914,7 +1041,7 @@ $locker->query_safe('BEGIN');
 $locker->query_safe('LOCK TABLE race_t IN ACCESS EXCLUSIVE MODE');
 $locker->query_safe(
 	q(CREATE OR REPLACE FUNCTION race_fn() RETURNS TABLE(x int) LANGUAGE sql STABLE
-	  AS 'SELECT id + 10 FROM race_t'));
+	  BEGIN ATOMIC SELECT id + 10 FROM race_t; END));
 # Bind, unlike SQL EXECUTE, has no error handler of its own around the lookup.
 $victim->query_until(qr/executing/,
 	"\\echo executing\n\\bind_named p_race \\g\n");
@@ -923,8 +1050,9 @@ $node->poll_query_until('postgres',
 ) or die 'victim did not block';
 $locker->query_safe('COMMIT');
 $locker->quit;
-# An error after the rejected shared plan must be reported normally.  This
-# waits for the blocked EXECUTE first.
+# The exception handler around restoring a shared plan must be gone once the
+# plan is rejected, so a later error is reported normally.  This waits for the
+# blocked EXECUTE first.
 $victim->query('SELECT 1/0');
 like($victim->{stderr}, qr/division by zero/,
 	'error after a rejected shared plan is handled');

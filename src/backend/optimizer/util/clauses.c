@@ -117,7 +117,6 @@ typedef struct
 } grouping_walker_ctx;
 
 static void record_domain_dependencies(PlannerInfo *root, Oid typid);
-static void note_planning_parse(Query *querytree);
 static bool contain_agg_clause_walker(Node *node, void *context);
 static bool find_window_functions_walker(Node *node, WindowFuncLists *lists);
 static bool contain_subplans_walker(Node *node, void *context);
@@ -132,7 +131,6 @@ static bool contain_exec_param_walker(Node *node, List *param_ids);
 static bool contain_context_dependent_node(Node *clause);
 static bool contain_context_dependent_node_walker(Node *node, int *flags);
 static bool contain_leaked_vars_walker(Node *node, void *context);
-static bool user_function_checker(Oid funcid, void *context);
 static Relids find_nonnullable_rels_walker(Node *node, bool top_level);
 static List *find_nonnullable_vars_walker(Node *node, bool top_level);
 static bool is_strict_saop(ScalarArrayOpExpr *expr, bool falseOK);
@@ -1632,15 +1630,6 @@ contain_leaked_vars_walker(Node *node, void *context)
 		case T_ArrayCoerceExpr:
 
 			/*
-			 * setrefs.c records no dependency on I/O functions, so
-			 * ALTER FUNCTION ... NOT LEAKPROOF would leave a shared plan in
-			 * use.
-			 */
-			if (IsA(node, CoerceViaIO) &&
-				check_functions_in_node(node, user_function_checker, NULL))
-				plan_cache_unshareable_events++;
-
-			/*
 			 * If node contains a leaky function call, and there's any Var or
 			 * Var-representative node underneath it, reject.
 			 */
@@ -1688,10 +1677,6 @@ contain_leaked_vars_walker(Node *node, void *context)
 				{
 					Oid			funcid = get_opcode(lfirst_oid(opid));
 
-					/* as for CoerceViaIO above */
-					if (funcid >= FirstUnpinnedObjectId)
-						plan_cache_unshareable_events++;
-
 					if (!get_func_leakproof(funcid) &&
 						(contain_var_or_representative((Node *) lfirst(larg)) ||
 						 contain_var_or_representative((Node *) lfirst(rarg))))
@@ -1713,10 +1698,6 @@ contain_leaked_vars_walker(Node *node, void *context)
 				/* Look up the btree comparison function for the datatype */
 				typentry = lookup_type_cache(minmaxexpr->minmaxtype,
 											 TYPECACHE_CMP_PROC);
-				/* as for CoerceViaIO above */
-				if (typentry->cmp_proc >= FirstUnpinnedObjectId)
-					plan_cache_unshareable_events++;
-
 				if (OidIsValid(typentry->cmp_proc))
 					leakproof = get_func_leakproof(typentry->cmp_proc);
 				else
@@ -5751,40 +5732,6 @@ record_domain_dependencies(PlannerInfo *root, Oid typid)
 }
 
 /*
- * A literal in a function body parsed during planning is converted then,
- * after the shared plan key was built.  Unless its input function is immutable
- * ('now' or 'today' for dates and times), the result is only valid here.
- */
-static bool
-unstable_literal_walker(Node *node, void *context)
-{
-	if (node == NULL)
-		return false;
-	if (IsA(node, Const))
-	{
-		Const	   *con = (Const *) node;
-		Oid			typinput;
-		Oid			typioparam;
-
-		if (con->constisnull)
-			return false;
-		getTypeInputInfo(con->consttype, &typinput, &typioparam);
-		return func_volatile(typinput) != PROVOLATILE_IMMUTABLE;
-	}
-	if (IsA(node, Query))
-		return query_tree_walker((Query *) node, unstable_literal_walker,
-								 context, 0);
-	return expression_tree_walker(node, unstable_literal_walker, context);
-}
-
-static void
-note_planning_parse(Query *querytree)
-{
-	if (unstable_literal_walker((Node *) querytree, NULL))
-		plan_cache_unshareable_events++;
-}
-
-/*
  * Folding runs functions whose results can depend on things the plan does
  * not record: anything a user-defined function reads, including the functions
  * it calls, or the support functions of a user-defined type.  Such a plan must
@@ -6049,7 +5996,6 @@ inline_function(Oid funcid, Oid result_type, Oid result_collid,
 		querytree = transformTopLevelStmt(pstate, linitial(raw_parsetree_list));
 
 		free_parsestate(pstate);
-		note_planning_parse(querytree);
 	}
 
 	/*
@@ -6200,6 +6146,16 @@ inline_function(Oid funcid, Oid result_type, Oid result_collid,
 		}
 		i++;
 	}
+
+	/*
+	 * A body kept as text was parsed just now, after the shared plan
+	 * key was built.  What its names and literals mean depends on state that
+	 * neither the key nor the plan records, such as which objects exist in
+	 * the schemas of search_path.  A BEGIN ATOMIC body was parsed when the
+	 * function was created.
+	 */
+	if (isNull && !context->estimate)
+		plan_cache_unshareable_events++;
 
 	/*
 	 * Whew --- we can make the substitution.  Copy the modified expression
@@ -6727,7 +6683,6 @@ inline_sql_function_in_from(PlannerInfo *root,
 		if (list_length(querytree_list) != 1)
 			return NULL;
 		querytree = linitial(querytree_list);
-		note_planning_parse(querytree);
 	}
 
 	/*
@@ -6780,6 +6735,10 @@ inline_sql_function_in_from(PlannerInfo *root,
 	 * fine; just make sure we use the upper Query.
 	 */
 	querytree = linitial_node(Query, querytree_list);
+
+	/* as in inline_function() */
+	if (isNull)
+		plan_cache_unshareable_events++;
 
 	return querytree;
 }

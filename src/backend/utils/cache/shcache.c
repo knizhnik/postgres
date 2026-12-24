@@ -52,7 +52,8 @@
  * flushes and sinval queue resets are O(1) bumps of global_epoch,
  * relcache_epoch or catlist_epoch.  Plan entries are not deleted when an
  * object they use changes: invalidations advance per-object, role or
- * plan-global epochs, which plancache.c compares when it reads an entry.
+ * plan-global epochs.  A lookup here rejects entries with an old plan-global
+ * epoch; plancache.c compares the other two when it reads an entry.
  *
  * Memory.  Entries live in a DSA area rooted in a 256 kB in-place header in
  * fixed shared memory; when shared_cache_max_size starts at 0, buckets and the

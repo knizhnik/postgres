@@ -37,6 +37,7 @@
 
 #include "access/hash.h"
 #include "access/nbtree.h"
+#include "access/transam.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_opfamily.h"
 #include "catalog/pg_proc.h"
@@ -56,6 +57,7 @@
 #include "partitioning/partprune.h"
 #include "utils/array.h"
 #include "utils/lsyscache.h"
+#include "utils/plancache.h"
 
 
 /*
@@ -3551,6 +3553,15 @@ perform_pruning_base_step(PartitionPruneContext *context,
 			/* Set up the stepcmpfuncs entry, unless we already did */
 			cmpfn = lfirst_oid(lc2);
 			Assert(OidIsValid(cmpfn));
+
+			/*
+			 * A plan pruned at plan time does not record the comparison
+			 * function.  User-defined key types are handled where the
+			 * partition scheme is built.
+			 */
+			if (context->planstate == NULL && cmpfn >= FirstUnpinnedObjectId)
+				plan_cache_unshareable_events++;
+
 			if (cmpfn != context->stepcmpfuncs[stateidx].fn_oid)
 			{
 				/*
