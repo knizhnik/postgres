@@ -225,7 +225,7 @@ ExplainQuery(ParseState *pstate, ExplainStmt *stmt,
 	{
 		ListCell   *l;
 
-		/* keep plans built under EXPLAIN out of the shared plan cache */
+		/* bypass the shared plan cache under EXPLAIN */
 		plan_cache_explain_depth++;
 		PG_TRY();
 		{

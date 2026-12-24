@@ -176,6 +176,10 @@ typedef struct CachedPlanSource
 	/* fingerprint of query_list, computed when first needed for sharing */
 	uint64		query_hash[2];
 	bool		has_query_hash;
+	/* what planning query_list locks, in the query_context; see plancache.c */
+	struct EvictedRelLock *planner_locks;
+	int			nplanner_locks;
+	bool		has_planner_locks;
 } CachedPlanSource;
 
 /*

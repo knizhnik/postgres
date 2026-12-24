@@ -124,6 +124,7 @@ static void PlanCacheAccountSubQuery(CachedPlanSource *plansource);
 static void PlanCacheLruUpdate(CachedPlanSource *plansource);
 static void PlanCacheTouch(CachedPlanSource *plansource);
 static void PlanCacheEvictSome(CachedPlanSource *exclude);
+static void PlanCacheListPlannerLocks(CachedPlanSource *ps);
 static bool StmtPlanRequiresRevalidation(CachedPlanSource *plansource);
 static bool BuildingPlanRequiresSnapshot(CachedPlanSource *plansource);
 static List *RevalidateCachedQuery(CachedPlanSource *plansource,
@@ -505,6 +506,7 @@ CompleteCachedPlan(CachedPlanSource *plansource,
 		 * commands, because this could result in catalog accesses.
 		 */
 		plansource->search_path = GetSearchPathMatcher(querytree_context);
+		PlanCacheListPlannerLocks(plansource);
 	}
 
 	/*
@@ -792,36 +794,106 @@ typedef struct CollectLocksContext
 	int			nlocks;
 } CollectLocksContext;
 
+static bool CollectPlannerLocksWalker(Node *node, void *context);
+
+static void
+CollectPlannerLock(CollectLocksContext *cxt, RangeTblEntry *rte)
+{
+	if (cxt->locks != NULL)
+	{
+		cxt->locks[cxt->nlocks].relid = rte->relid;
+		cxt->locks[cxt->nlocks].lockmode = rte->rellockmode;
+	}
+	cxt->nlocks++;
+}
+
 /*
- * Visit every relation ScanQueryForLocks() would lock, without allocating.
+ * List what ScanQueryForLocks() would lock, in the same order to avoid new
+ * deadlocks, without allocating.
+ */
+static void
+CollectPlannerLocks(Query *parsetree, CollectLocksContext *cxt)
+{
+	ListCell   *lc;
+
+	foreach(lc, parsetree->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_RELATION)
+			CollectPlannerLock(cxt, rte);
+		else if (rte->rtekind == RTE_SUBQUERY)
+		{
+			/* a view */
+			if (OidIsValid(rte->relid))
+				CollectPlannerLock(cxt, rte);
+			CollectPlannerLocks(rte->subquery, cxt);
+		}
+	}
+
+	foreach(lc, parsetree->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+		CollectPlannerLocks(castNode(Query, cte->ctequery), cxt);
+	}
+
+	if (parsetree->hasSubLinks)
+		query_tree_walker(parsetree, CollectPlannerLocksWalker, cxt,
+						  QTW_IGNORE_RC_SUBQUERIES);
+}
+
+/*
+ * Walker to find sublinks for CollectPlannerLocks()
  */
 static bool
 CollectPlannerLocksWalker(Node *node, void *context)
 {
-	CollectLocksContext *cxt = (CollectLocksContext *) context;
-
 	if (node == NULL)
 		return false;
-	if (IsA(node, RangeTblEntry))
-	{
-		RangeTblEntry *rte = (RangeTblEntry *) node;
-
-		if (rte->rtekind == RTE_RELATION ||
-			(rte->rtekind == RTE_SUBQUERY && OidIsValid(rte->relid)))
-		{
-			if (cxt->locks != NULL)
-			{
-				cxt->locks[cxt->nlocks].relid = rte->relid;
-				cxt->locks[cxt->nlocks].lockmode = rte->rellockmode;
-			}
-			cxt->nlocks++;
-		}
-		return false;
-	}
-	if (IsA(node, Query))
-		return query_tree_walker((Query *) node, CollectPlannerLocksWalker,
-								 context, QTW_EXAMINE_RTES_BEFORE);
+	if (IsA(node, SubLink))
+		CollectPlannerLocks(castNode(Query, ((SubLink *) node)->subselect),
+							(CollectLocksContext *) context);
 	return expression_tree_walker(node, CollectPlannerLocksWalker, context);
+}
+
+/*
+ * List the planner locks of a new query tree for PlanCacheSaveEvictedMeta().
+ * That also runs from SaveCachedPlan(), which must not throw, and walking a
+ * query tree can run out of stack.
+ */
+static void
+PlanCacheListPlannerLocks(CachedPlanSource *ps)
+{
+	CollectLocksContext cxt = {0};
+	ListCell   *lc;
+
+	ps->has_planner_locks = false;
+	ps->planner_locks = NULL;
+	if (plan_cache_max_size <= 0 || ps->is_oneshot)
+		return;
+
+	foreach(lc, ps->query_list)
+	{
+		Query	   *query = lfirst_node(Query, lc);
+
+		/* Utility statements lock differently; don't bother */
+		if (query->commandType == CMD_UTILITY)
+			return;
+		CollectPlannerLocks(query, &cxt);
+	}
+
+	ps->nplanner_locks = cxt.nlocks;
+	cxt.locks = (EvictedRelLock *)
+		MemoryContextAlloc(ps->query_context,
+						   Max(cxt.nlocks, 1) * sizeof(EvictedRelLock));
+	cxt.nlocks = 0;
+	foreach(lc, ps->query_list)
+		CollectPlannerLocks(lfirst_node(Query, lc), &cxt);
+	Assert(cxt.nlocks == ps->nplanner_locks);
+
+	ps->planner_locks = cxt.locks;
+	ps->has_planner_locks = true;
 }
 
 static void
@@ -850,7 +922,6 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 	EvictedQueryMeta *meta;
 	ListCell   *lc;
 	int			idx;
-	CollectLocksContext lockcxt = {0};
 	Size		locks_sz;
 
 	PlanCacheFreeEvictedMeta(ps);
@@ -863,18 +934,9 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 		ps->raw_parse_tree == NULL ||
 		ps->query_string == NULL ||
 		ps->search_path == NULL ||
-		(ps->gplan == NULL && !ps->has_query_hash))
+		(ps->gplan == NULL && !ps->has_query_hash) ||
+		!ps->has_planner_locks)
 		return;
-
-	foreach(lc, ps->query_list)
-	{
-		Query	   *query = lfirst_node(Query, lc);
-
-		/* Utility statements lock differently; don't bother */
-		if (query->commandType == CMD_UTILITY)
-			return;
-		(void) CollectPlannerLocksWalker((Node *) query, &lockcxt);
-	}
 
 	nschemas = list_length(ps->search_path->schemas);
 	nrels = list_length(ps->relationOids);
@@ -887,7 +949,7 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 		list_sz = MAXALIGN(offsetof(List, initial_elements) +
 						   (Size) nschemas * sizeof(ListCell));
 
-	locks_sz = MAXALIGN((Size) lockcxt.nlocks * sizeof(EvictedRelLock));
+	locks_sz = MAXALIGN((Size) ps->nplanner_locks * sizeof(EvictedRelLock));
 
 	total_sz = meta_sz + rels_sz + invals_sz + list_sz + locks_sz;
 	mem = (char *) MemoryContextAllocExtended(ps->context, total_sz,
@@ -949,13 +1011,15 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 	else
 		meta->search_path.schemas = NIL;
 
-	meta->nlocks = lockcxt.nlocks;
-	meta->locks = (EvictedRelLock *) p;
-	lockcxt.locks = meta->locks;
-	lockcxt.nlocks = 0;
-	foreach(lc, ps->query_list)
-		(void) CollectPlannerLocksWalker((Node *) lfirst(lc), &lockcxt);
-	Assert(lockcxt.nlocks == meta->nlocks);
+	meta->nlocks = ps->nplanner_locks;
+	if (meta->nlocks > 0)
+	{
+		meta->locks = (EvictedRelLock *) p;
+		memcpy(meta->locks, ps->planner_locks,
+			   meta->nlocks * sizeof(EvictedRelLock));
+	}
+	else
+		meta->locks = NULL;
 
 	ps->evicted_meta = meta;
 }
@@ -973,6 +1037,8 @@ PlanCacheEvictQueryContext(CachedPlanSource *ps)
 	ps->relationOids = NIL;
 	ps->invalItems = NIL;
 	ps->search_path = NULL;
+	ps->has_planner_locks = false;
+	ps->planner_locks = NULL;
 	PlanCacheAccountSubQuery(ps);
 	qcxt = ps->query_context;
 	ps->query_context = NULL;
@@ -1006,9 +1072,8 @@ PlanCacheEvictSome(CachedPlanSource *exclude)
 
 	/*
 	 * use_l2: keep dependency summaries after dropping generic plans, to
-	 * restore them from the shared cache.  Eviction should not throw, since
-	 * SaveCachedPlan() promises not to; only running out of stack while walking
-	 * a query tree would.
+	 * restore them from the shared cache.  Eviction must not throw, since
+	 * SaveCachedPlan() promises not to.
 	 */
 	use_l2 = shared_plan_cache && shared_cache_max_size > 0;
 
@@ -1210,6 +1275,8 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	plansource->is_valid = false;
 	/* The tree is rebuilt below, with new dependencies */
 	PlanCacheFreeEvictedMeta(plansource);
+	plansource->has_planner_locks = false;
+	plansource->planner_locks = NULL;
 	plansource->query_list = NIL;
 	plansource->relationOids = NIL;
 	plansource->invalItems = NIL;
@@ -1377,6 +1444,7 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 
 	plansource->query_context = querytree_context;
 	plansource->query_list = qlist;
+	PlanCacheListPlannerLocks(plansource);
 	PlanCacheAccountAddQuery(plansource);
 	}
 	PG_FINALLY();
@@ -2350,6 +2418,10 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 
 	memset(seen, 0, sizeof(seen));
 
+	/*
+	 * Reading the epochs after planning is safe: SharedCacheFinishLoad()
+	 * publishes nothing if any invalidation arrived since the lookup.
+	 */
 	foreach(lc, plansource->relationOids)
 		SharedPlanAddDepBucket(SharedCachePlanRelBucket(lfirst_oid(lc)),
 							   seen, deps, &ndep);
@@ -2363,6 +2435,7 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 							   seen, deps, &ndep);
 	}
 
+	/* Also depend on result column types, in case neither list names one */
 	if (plansource->resultDesc != NULL)
 	{
 		for (int i = 0; i < plansource->resultDesc->natts; i++)
@@ -3243,6 +3316,18 @@ CopyCachedPlan(CachedPlanSource *plansource)
 	if (plansource->search_path)
 		newsource->search_path = CopySearchPathMatcher(plansource->search_path);
 	newsource->query_context = querytree_context;
+	if (plansource->has_planner_locks)
+	{
+		newsource->nplanner_locks = plansource->nplanner_locks;
+		newsource->planner_locks = (EvictedRelLock *)
+			MemoryContextAlloc(querytree_context,
+							   Max(plansource->nplanner_locks, 1) *
+							   sizeof(EvictedRelLock));
+		if (plansource->nplanner_locks > 0)
+			memcpy(newsource->planner_locks, plansource->planner_locks,
+				   plansource->nplanner_locks * sizeof(EvictedRelLock));
+		newsource->has_planner_locks = true;
+	}
 	newsource->rewriteRoleId = plansource->rewriteRoleId;
 	newsource->rewriteRowSecurity = plansource->rewriteRowSecurity;
 	newsource->dependsOnRLS = plansource->dependsOnRLS;

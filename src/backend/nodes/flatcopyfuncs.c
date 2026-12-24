@@ -592,8 +592,9 @@ flat_ptr_to_offset(const FlatCopyState *st, const void *ptr)
  * FlatNodeSerialize
  *		Serialize a Node tree into a relocatable FlatNodeImage allocated in
  *		CurrentMemoryContext.  Returns NULL if root is NULL, holds an
- *		unsupported node or an anonymous record constant, or exceeds
- *		max_bytes.
+ *		unsupported node, an anonymous record constant or an external TOAST
+ *		pointer, or exceeds max_bytes (0, and anything above 64MB, means
+ *		64MB).
  */
 FlatNodeImage *
 FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len)

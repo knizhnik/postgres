@@ -750,6 +750,80 @@ is($evicted->query_safe("\\bind_named p_lk \\g"),
 $holder->quit;
 $evicted->quit;
 
+# An evicted statement locks relations in the order planning does.
+$node->safe_psql('postgres',
+		'CREATE TABLE spc_lo1 (k int); CREATE TABLE spc_lo2 (k int);'
+	  . 'INSERT INTO spc_lo1 VALUES (1)');
+$holder = $node->background_psql('postgres');
+$evicted = $node->background_psql('postgres');
+$evicted->query_safe("SET plan_cache_mode = force_generic_plan");
+$evicted->query_safe("SET plan_cache_max_size = '1kB'");
+$evicted->query_safe(
+	"PREPARE p_lo AS SELECT (SELECT count(*) FROM spc_lo2) FROM spc_lo1");
+$evicted->query_safe("EXECUTE p_lo");
+$evicted->query_safe("PREPARE p_push AS SELECT count(*) FROM spc_am");
+$evicted->query_safe("EXECUTE p_push");
+$holder->query_safe("BEGIN; LOCK TABLE spc_lo2");
+$evicted->query_until(qr/sent/, "\\echo sent\n\\bind_named p_lo \\g\n");
+$node->poll_query_until('postgres',
+		"SELECT count(*) = 1 FROM pg_locks "
+	  . "WHERE relation = 'spc_lo2'::regclass AND NOT granted")
+  or die "statement did not block";
+is( $node->safe_psql(
+		'postgres',
+		"SELECT count(*) FROM pg_locks l JOIN pg_locks w USING (pid) "
+		  . "WHERE w.relation = 'spc_lo2'::regclass AND NOT w.granted "
+		  . "AND l.relation = 'spc_lo1'::regclass AND l.granted"),
+	'1',
+	'evicted statement locks the outer relation before the sublink one');
+$holder->query_safe('COMMIT');
+$holder->quit;
+$evicted->quit;
+
+# A composite value folded from an inlined function body follows ALTER TYPE.
+# Changing the type does not invalidate the plan, so it is not shared.
+$node->safe_psql(
+	'postgres', q(
+CREATE TYPE spc_comp AS (a int, b int);
+CREATE FUNCTION spc_mk() RETURNS spc_comp LANGUAGE sql STABLE
+  AS $$ SELECT ROW(10, 20)::spc_comp $$;
+));
+my $comp = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_comp AS SELECT spc_mk();\n"
+  . "EXECUTE p_comp;\n";
+is($node->safe_psql('postgres', $comp), '(10,20)');
+$before = $node->safe_psql('postgres', $hits);
+is($node->safe_psql('postgres', $comp), '(10,20)');
+is($node->safe_psql('postgres', $hits),
+	$before, 'folded composite value plan is not shared');
+$node->safe_psql('postgres',
+	'ALTER TYPE spc_comp DROP ATTRIBUTE a, ADD ATTRIBUTE a int');
+is($node->safe_psql('postgres', $comp),
+	'(10,20)', 'folded composite value is not stale after ALTER TYPE');
+
+# A qual pushed below a security barrier because a type's I/O function is
+# leakproof is not shared: revoking LEAKPROOF would not discard it.
+$node->safe_psql(
+	'postgres', q(
+CREATE TYPE spc_int;
+CREATE FUNCTION spc_int_in(cstring) RETURNS spc_int
+  LANGUAGE internal IMMUTABLE STRICT LEAKPROOF AS 'int4in';
+CREATE FUNCTION spc_int_out(spc_int) RETURNS cstring
+  LANGUAGE internal IMMUTABLE STRICT LEAKPROOF AS 'int4out';
+CREATE TYPE spc_int (INPUT = spc_int_in, OUTPUT = spc_int_out, LIKE = int4);
+CREATE TABLE spc_leak (id int, v spc_int);
+CREATE VIEW spc_barrier WITH (security_barrier)
+  AS SELECT * FROM spc_leak WHERE id > 0;
+));
+my $leak = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_leak(text) AS SELECT count(*) FROM spc_barrier WHERE v::text = \$1;\n"
+  . "EXECUTE p_leak('1');\n";
+$node->safe_psql('postgres', $leak);
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $leak);
+is($node->safe_psql('postgres', $hits),
+	$before, 'plan relying on a leakproof I/O function is not shared');
+
 # A backend that may use an index with broken HOT chains must not share its
 # plan with one whose snapshot is too old to use that index.  Both sessions
 # run at the same isolation level.

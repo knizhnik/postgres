@@ -132,6 +132,7 @@ static bool contain_exec_param_walker(Node *node, List *param_ids);
 static bool contain_context_dependent_node(Node *clause);
 static bool contain_context_dependent_node_walker(Node *node, int *flags);
 static bool contain_leaked_vars_walker(Node *node, void *context);
+static bool user_function_checker(Oid funcid, void *context);
 static Relids find_nonnullable_rels_walker(Node *node, bool top_level);
 static List *find_nonnullable_vars_walker(Node *node, bool top_level);
 static bool is_strict_saop(ScalarArrayOpExpr *expr, bool falseOK);
@@ -1631,6 +1632,15 @@ contain_leaked_vars_walker(Node *node, void *context)
 		case T_ArrayCoerceExpr:
 
 			/*
+			 * setrefs.c records no dependency on I/O functions, so
+			 * ALTER FUNCTION ... NOT LEAKPROOF would leave a shared plan in
+			 * use.
+			 */
+			if (IsA(node, CoerceViaIO) &&
+				check_functions_in_node(node, user_function_checker, NULL))
+				plan_cache_unshareable_events++;
+
+			/*
 			 * If node contains a leaky function call, and there's any Var or
 			 * Var-representative node underneath it, reject.
 			 */
@@ -1678,6 +1688,10 @@ contain_leaked_vars_walker(Node *node, void *context)
 				{
 					Oid			funcid = get_opcode(lfirst_oid(opid));
 
+					/* as for CoerceViaIO above */
+					if (funcid >= FirstUnpinnedObjectId)
+						plan_cache_unshareable_events++;
+
 					if (!get_func_leakproof(funcid) &&
 						(contain_var_or_representative((Node *) lfirst(larg)) ||
 						 contain_var_or_representative((Node *) lfirst(rarg))))
@@ -1699,6 +1713,10 @@ contain_leaked_vars_walker(Node *node, void *context)
 				/* Look up the btree comparison function for the datatype */
 				typentry = lookup_type_cache(minmaxexpr->minmaxtype,
 											 TYPECACHE_CMP_PROC);
+				/* as for CoerceViaIO above */
+				if (typentry->cmp_proc >= FirstUnpinnedObjectId)
+					plan_cache_unshareable_events++;
+
 				if (OidIsValid(typentry->cmp_proc))
 					leakproof = get_func_leakproof(typentry->cmp_proc);
 				else
@@ -5777,6 +5795,7 @@ typedef struct
 	bool		calls_function;
 	bool		calls_user_function;
 	bool		has_user_type;
+	bool		builds_user_rowtype;
 } folding_scan_context;
 
 static bool
@@ -5805,6 +5824,16 @@ folding_scan_walker(Node *node, void *context)
 	if (IsA(node, Const) &&
 		((Const *) node)->consttype >= FirstUnpinnedObjectId)
 		scan->has_user_type = true;
+
+	/*
+	 * A folded composite value has its type's current layout.  Changing that
+	 * invalidates only the type's relation, which the plan does not record.
+	 */
+	if ((IsA(node, RowExpr) &&
+		 ((RowExpr *) node)->row_typeid >= FirstUnpinnedObjectId) ||
+		(IsA(node, ConvertRowtypeExpr) &&
+		 ((ConvertRowtypeExpr *) node)->resulttype >= FirstUnpinnedObjectId))
+		scan->builds_user_rowtype = true;
 
 	/*
 	 * check_functions_in_node() does not report the functions these two call.
@@ -5842,7 +5871,7 @@ ece_note_folding(Node *node, eval_const_expressions_context *context)
 		return;
 
 	folding_scan_walker(node, &scan);
-	if (scan.calls_user_function ||
+	if (scan.calls_user_function || scan.builds_user_rowtype ||
 		(scan.calls_function && scan.has_user_type))
 		plan_cache_unshareable_events++;
 }
