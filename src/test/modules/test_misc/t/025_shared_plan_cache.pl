@@ -608,9 +608,9 @@ is($node->safe_psql('postgres', $greatest),
 	'1', 'replacing the comparison function changes the result');
 
 # Taking a field out of a composite value is simplified away if the type still
-# has that field.  Changing the attributes of a composite type does not
-# invalidate the plan, so it is not shared unless the value is a row of a table in
-# the query.  A dropped field reads as NULL.
+# has that field.  The composite type may no longer appear in the finished plan,
+# so it is not shared unless the value is a row of a table in the query.  A
+# dropped field reads as NULL.
 $node->safe_psql(
 	'postgres', q(
 CREATE TYPE spc_ct AS (a int, b int);
@@ -824,35 +824,49 @@ cmp_ok($node->safe_psql('postgres', $hits),
 
 # A plan depends on the columns of the composite types it uses, also of nested
 # ones: they decide whether the type can be hashed or sorted, and a function
-# scan returns all of them.
+# scan returns all of them.  Use a separate table for each wrapper type so the
+# scan's physical target list does not expose spc_in directly.
 $node->safe_psql(
 	'postgres', q(
 CREATE TYPE spc_in AS (a int, b int);
 CREATE TYPE spc_out AS (x spc_in);
 CREATE DOMAIN spc_dom AS spc_in;
+CREATE TYPE spc_rng AS RANGE (subtype = spc_in, multirange_type_name = spc_mrng);
 CREATE TABLE spc_rowt (a int, b int);
-CREATE TABLE spc_j (id int, c spc_in, n spc_out, d spc_dom, r spc_rowt);
-INSERT INTO spc_j SELECT g, ROW(g, g)::spc_in, ROW(ROW(g, g)::spc_in)::spc_out,
-  ROW(g, g)::spc_in, ROW(g, g)::spc_rowt FROM generate_series(1, 1000) g;
-ANALYZE spc_j;
+CREATE TABLE spc_jc (c spc_in);
+CREATE TABLE spc_jn (n spc_out);
+CREATE TABLE spc_jd (d spc_dom);
+CREATE TABLE spc_ja (a spc_in[]);
+CREATE TABLE spc_jrg (rg spc_rng);
+CREATE TABLE spc_jmrg (mrg spc_mrng);
+CREATE TABLE spc_jr (r spc_rowt);
+INSERT INTO spc_jc SELECT ROW(g, g)::spc_in FROM generate_series(1, 1000) g;
+INSERT INTO spc_jn SELECT ROW(ROW(g, g)::spc_in)::spc_out FROM generate_series(1, 1000) g;
+INSERT INTO spc_jd SELECT ROW(g, g)::spc_in FROM generate_series(1, 1000) g;
+INSERT INTO spc_ja SELECT ARRAY[ROW(g, g)::spc_in] FROM generate_series(1, 1000) g;
+INSERT INTO spc_jrg SELECT spc_rng(ROW(g, g)::spc_in, ROW(g + 1, g)::spc_in) FROM generate_series(1, 1000) g;
+INSERT INTO spc_jmrg SELECT spc_mrng(spc_rng(ROW(g, g)::spc_in, ROW(g + 1, g)::spc_in)) FROM generate_series(1, 1000) g;
+INSERT INTO spc_jr SELECT ROW(g, g)::spc_rowt FROM generate_series(1, 1000) g;
+ANALYZE spc_jc, spc_jn, spc_jd, spc_ja, spc_jrg, spc_jmrg, spc_jr;
 CREATE FUNCTION spc_join() RETURNS SETOF bigint LANGUAGE sql STABLE
-  BEGIN ATOMIC SELECT count(*) FROM spc_j x JOIN spc_j y ON x.c = y.c; END;
+  BEGIN ATOMIC SELECT count(*) FROM spc_jc x JOIN spc_jc y ON x.c = y.c; END;
 CREATE TYPE spc_fr AS (a int, b int);
 CREATE FUNCTION spc_fscan(int) RETURNS SETOF spc_fr LANGUAGE plpgsql
   AS 'DECLARE r spc_fr; BEGIN r.a := $1; RETURN NEXT r; END';
 ));
 my $add = 'ALTER TYPE spc_in ADD ATTRIBUTE h bit(3)';
 my $del = 'ALTER TYPE spc_in DROP ATTRIBUTE h';
-my $join = 'SELECT count(*) FROM spc_j x JOIN spc_j y ON';
 foreach my $case (
-	[ 'hash join', "$join x.c = y.c", '1000', $add, $del ],
-	[ 'nested type', "$join x.n = y.n", '1000', $add, $del ],
-	[ 'domain', "$join x.d = y.d", '1000', $add, $del ],
-	[ 'array', "$join ARRAY[x.c] = ARRAY[y.c]", '1000', $add, $del ],
+	[ 'hash join', 'SELECT count(*) FROM spc_jc x JOIN spc_jc y ON x.c = y.c', '1000', $add, $del ],
+	[ 'nested type', 'SELECT count(*) FROM spc_jn x JOIN spc_jn y ON x.n = y.n', '1000', $add, $del ],
+	[ 'domain', 'SELECT count(*) FROM spc_jd x JOIN spc_jd y ON x.d = y.d', '1000', $add, $del ],
+	[ 'array', 'SELECT count(*) FROM spc_ja x JOIN spc_ja y ON x.a = y.a', '1000', $add, $del ],
+	[ 'range', 'SELECT count(*) FROM spc_jrg x JOIN spc_jrg y ON x.rg = y.rg', '1000', $add, $del ],
+	[ 'multirange', 'SELECT count(*) FROM spc_jmrg x JOIN spc_jmrg y ON x.mrg = y.mrg', '1000', $add, $del ],
 	[ 'inlined function', 'SELECT * FROM spc_join()', '1000', $add, $del ],
 	[
 		'table row',
-		"$join x.r = y.r",
+		'SELECT count(*) FROM spc_jr x JOIN spc_jr y ON x.r = y.r',
 		'1000',
 		'ALTER TABLE spc_rowt ADD COLUMN h bit(3)',
 		'ALTER TABLE spc_rowt DROP COLUMN h'
@@ -876,9 +890,12 @@ foreach my $case (
 	cmp_ok($node->safe_psql('postgres', $hits),
 		'>', $before, "$what: plan using a composite type is shared");
 	$node->safe_psql('postgres', $ddl);
+	$before = $node->safe_psql('postgres', $hits);
 	my ($ret, $out, $err) = $node->psql('postgres', $sql);
 	is($out, $expected, "$what: changing the type discards the plan")
 	  or diag($err);
+	is($node->safe_psql('postgres', $hits),
+		$before, "$what: old plan was not reused");
 	$node->safe_psql('postgres', $undo);
 }
 
@@ -1087,8 +1104,9 @@ $holder->query_safe('COMMIT');
 $holder->quit;
 $evicted->quit;
 
-# A folded composite value has the layout its type had then.  Changing the type
-# does not invalidate the plan, so it is not shared.
+# A folded composite value has the layout its type had then.  Further
+# simplification can remove the type from the finished plan, so it is not
+# shared.
 $node->safe_psql(
 	'postgres', q(
 CREATE TYPE spc_comp AS (a int, b int);

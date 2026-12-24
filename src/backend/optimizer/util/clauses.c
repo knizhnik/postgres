@@ -5788,8 +5788,8 @@ folding_scan_walker(Node *node, void *context)
 	}
 
 	/*
-	 * A folded composite value has its type's current layout.  Changing that
-	 * invalidates only the type's relation, which the plan does not record.
+	 * A folded composite value has its type's current layout.  If it is
+	 * simplified further, the type may no longer appear in the finished plan.
 	 */
 	if ((IsA(node, RowExpr) &&
 		 ((RowExpr *) node)->row_typeid >= FirstUnpinnedObjectId) ||
@@ -5839,9 +5839,9 @@ ece_note_folding(Node *node, eval_const_expressions_context *context)
 }
 
 /*
- * Selecting a field of arg, a composite value, was simplified because
- * the type still has that field.  Changing the type invalidates only the
- * type's relation, so the plan must not be shared unless it records that
+ * Selecting a field of arg, a composite value, was simplified because the type
+ * still has that field.  The composite type may no longer appear in the
+ * finished plan, so the plan must not be shared unless it records the type's
  * relation, as it does for a row of a table in the query.
  */
 static void

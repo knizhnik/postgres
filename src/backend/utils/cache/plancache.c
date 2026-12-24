@@ -67,6 +67,7 @@
 #include <limits.h>
 
 #include "access/htup_details.h"
+#include "access/parallel.h"
 #include "access/transam.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_class.h"
@@ -1926,8 +1927,9 @@ BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
 	 * don't exist, or hide ones that do.  Plan locally: a shared plan would
 	 * ignore them, and a plan using them must not reach other backends.
 	 */
+	/* Parallel workers cannot run a leader's Gather plan */
 	if (!shared_plan_cache || plan_cache_explain_depth > 0 ||
-		!SharedCacheCanUse())
+		IsParallelWorker() || !SharedCacheCanUse())
 		return false;
 	if (!plansource->is_saved || plansource->is_oneshot)
 		return false;
@@ -2392,6 +2394,7 @@ SharedPlanExpandTypes(List **types, List **relids)
 		Form_pg_type typform;
 		Oid			part = InvalidOid;
 		Oid			relid = InvalidOid;
+		bool		missing = false;
 		int			natts;
 
 		tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(typid));
@@ -2405,9 +2408,11 @@ SharedPlanExpandTypes(List **types, List **relids)
 				break;
 			case TYPTYPE_RANGE:
 				part = get_range_subtype(typid);
+				missing = !OidIsValid(part);
 				break;
 			case TYPTYPE_MULTIRANGE:
 				part = get_multirange_range(typid);
+				missing = !OidIsValid(part);
 				break;
 			case TYPTYPE_COMPOSITE:
 				relid = typform->typrelid;
@@ -2417,6 +2422,8 @@ SharedPlanExpandTypes(List **types, List **relids)
 				break;
 		}
 		ReleaseSysCache(tup);
+		if (missing)
+			return false;
 
 		if (part >= FirstUnpinnedObjectId)
 			*types = list_append_unique_oid(*types, part);
@@ -2496,8 +2503,22 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 		SharedCacheAbortLoad(handle);
 		return;
 	}
+	/* Also depend on result column types, in case no expression names one */
+	if (plansource->resultDesc != NULL)
+	{
+		for (int i = 0; i < plansource->resultDesc->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(plansource->resultDesc, i);
+
+			if (att->atttypid >= FirstUnpinnedObjectId)
+				user_types = list_append_unique_oid(user_types, att->atttypid);
+		}
+	}
+
 	if (!SharedPlanExpandTypes(&user_types, &type_relids))
 	{
+		list_free(user_types);
+		list_free(type_relids);
 		pfree(flat_img);
 		SharedCacheAbortLoad(handle);
 		return;
@@ -2542,24 +2563,8 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 	foreach(lc, type_relids)
 		SharedPlanAddDepBucket(SharedCachePlanRelBucket(lfirst_oid(lc)),
 							   seen, deps, &ndep);
-
-	/* Also depend on result column types, in case neither list names one */
-	if (plansource->resultDesc != NULL)
-	{
-		for (int i = 0; i < plansource->resultDesc->natts; i++)
-		{
-			Form_pg_attribute att = TupleDescAttr(plansource->resultDesc, i);
-
-			if (att->atttypid >= FirstUnpinnedObjectId)
-			{
-				uint32		hv = GetSysCacheHashValue1(TYPEOID,
-													   ObjectIdGetDatum(att->atttypid));
-
-				SharedPlanAddDepBucket(SharedCachePlanObjBucket(MyDatabaseId, TYPEOID, hv),
-									   seen, deps, &ndep);
-			}
-		}
-	}
+	list_free(user_types);
+	list_free(type_relids);
 
 	foreach(lc, plan->stmt_list)
 	{

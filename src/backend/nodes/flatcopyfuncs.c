@@ -68,7 +68,6 @@ typedef struct FlatCopyState
 	uint32		reloc_cap;
 
 	List	   *user_types;		/* user-defined types of expressions */
-	MemoryContext user_types_ctx;
 
 	bool		unsupported;	/* tree cannot be moved between backends, or
 								 * is too large */
@@ -517,10 +516,24 @@ static void
 flat_note_type(const Node *node)
 {
 	Oid			typid;
-	MemoryContext oldcxt;
 
 	switch (nodeTag(node))
 	{
+		case T_SubPlan:
+			{
+				const SubPlan *subplan = (const SubPlan *) node;
+
+				/*
+				 * Read firstColType directly: exprType() looks up the array
+				 * type for ARRAY_SUBLINK and errors if it was dropped.
+				 */
+				if (subplan->subLinkType == EXPR_SUBLINK ||
+					subplan->subLinkType == ARRAY_SUBLINK)
+					typid = subplan->firstColType;
+				else
+					return;
+			}
+			break;
 		case T_Var:
 		case T_Const:
 		case T_Param:
@@ -529,7 +542,6 @@ flat_note_type(const Node *node)
 		case T_SubscriptingRef:
 		case T_FuncExpr:
 		case T_OpExpr:
-		case T_SubPlan:
 		case T_FieldSelect:
 		case T_FieldStore:
 		case T_RelabelType:
@@ -556,10 +568,8 @@ flat_note_type(const Node *node)
 	if (typid < FirstUnpinnedObjectId)
 		return;
 
-	oldcxt = MemoryContextSwitchTo(flat_state->user_types_ctx);
 	flat_state->user_types = list_append_unique_oid(flat_state->user_types,
 													typid);
-	MemoryContextSwitchTo(oldcxt);
 }
 
 static void *
@@ -686,7 +696,6 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len,
 
 	memset(&st, 0, sizeof(st));
 	st.max_bytes = max_bytes;
-	st.user_types_ctx = caller_ctx;
 
 	PG_TRY();
 	{
@@ -747,7 +756,13 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len,
 
 				if (out_len != NULL)
 					*out_len = img_len;
-				*user_types = st.user_types;
+				if (st.user_types != NIL)
+				{
+					MemoryContext oldcxt = MemoryContextSwitchTo(caller_ctx);
+
+					*user_types = list_copy(st.user_types);
+					MemoryContextSwitchTo(oldcxt);
+				}
 			}
 		}
 	}
