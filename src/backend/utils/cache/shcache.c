@@ -1558,14 +1558,12 @@ SharedCacheSyncInvalidations(void)
 					case FOREIGNDATAWRAPPEROID:
 					case OPEROID:
 					case AMOPOPID:
-						/* Built-in functions fold these into plan constants */
-					case TSCONFIGOID:
-					case TSCONFIGMAP:
+					case TSCONFIGOID:	/* TS objects are folded into */
+					case TSCONFIGMAP:	/* plan constants */
 					case TSDICTOID:
 					case TSPARSEROID:
 					case TSTEMPLATEOID:
-						/* Planner cost parameters */
-					case TABLESPACEOID:
+					case TABLESPACEOID: /* planner cost parameters */
 						pg_atomic_fetch_add_u64(&shcache_ctl->plan_global_epoch, 1);
 						pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
 						break;

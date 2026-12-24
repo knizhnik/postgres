@@ -2083,6 +2083,21 @@ exec_bind_message(StringInfo input_message)
 
 	INJECTION_POINT("bind-portal-defined", NULL);
 
+	/*
+	 * The query tree, which gave the query ID above, may have been
+	 * evicted from the plan cache.
+	 */
+	foreach(lc, portal->stmts)
+	{
+		PlannedStmt *plan = lfirst_node(PlannedStmt, lc);
+
+		if (plan->queryId != INT64CONST(0))
+		{
+			pgstat_report_query_id(plan->queryId, false);
+			break;
+		}
+	}
+
 	/* Portal is defined, set the plan ID based on its contents. */
 	foreach(lc, portal->stmts)
 	{

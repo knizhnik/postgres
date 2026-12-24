@@ -5378,6 +5378,9 @@ guc_ignored_for_plan_cache(const char *name)
 		"cluster_name",
 		"commit_delay",
 		"commit_siblings",
+		"default_transaction_deferrable",
+		"default_transaction_isolation",
+		"default_transaction_read_only",
 		"idle_in_transaction_session_timeout",
 		"idle_session_timeout",
 		"lock_timeout",
@@ -5401,6 +5404,9 @@ guc_ignored_for_plan_cache(const char *name)
 		"shared_plan_cache",
 		"statement_timeout",
 		"synchronous_commit",
+		"transaction_deferrable",
+		"transaction_isolation",
+		"transaction_read_only",
 		"transaction_timeout",
 	};
 	int			lo = 0;

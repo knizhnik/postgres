@@ -4990,6 +4990,11 @@ simplify_function(Oid funcid, Oid result_type, int32 result_typmod,
 
 		/* catch a possible API misunderstanding */
 		Assert(newexpr != (Expr *) &fexpr);
+
+		/* What an extension's support function read is not recorded */
+		if (newexpr && !context->estimate &&
+			func_form->prosupport >= FirstUnpinnedObjectId)
+			plan_cache_unshareable_events++;
 	}
 
 	if (!newexpr && allow_non_const)
@@ -5040,7 +5045,12 @@ simplify_aggref(Aggref *aggref, eval_const_expressions_context *context)
 		Assert(newnode != (Node *) aggref || newnode == NULL);
 
 		if (newnode != NULL)
+		{
+			/* As for SupportRequestSimplify */
+			if (!context->estimate && prosupport >= FirstUnpinnedObjectId)
+				plan_cache_unshareable_events++;
 			return newnode;
+		}
 	}
 
 	return (Node *) aggref;
@@ -5692,10 +5702,24 @@ evaluate_function(Oid funcid, Oid result_type, int32 result_typmod,
 }
 
 /*
- * A folded call to a user-defined function leaves a constant that depends
- * on anything the function reads, including functions it calls, none of which
- * the plan records.  Such a plan must not be shared with other backends.
+ * Folding runs functions whose results can depend on things the plan does
+ * not record: anything a user-defined function reads, including the functions
+ * it calls, or the support functions of a user-defined type.  Such a plan must
+ * not be shared with other backends.
  */
+typedef struct
+{
+	bool		calls_function;
+	bool		calls_user_function;
+	bool		has_user_type;
+}			folding_scan_context;
+
+static bool
+any_function_checker(Oid funcid, void *context)
+{
+	return true;
+}
+
 static bool
 user_function_checker(Oid funcid, void *context)
 {
@@ -5703,20 +5727,54 @@ user_function_checker(Oid funcid, void *context)
 }
 
 static bool
-contain_user_function_walker(Node *node, void *context)
+folding_scan_walker(Node *node, void *context)
 {
+	folding_scan_context *scan = (folding_scan_context *) context;
+
 	if (node == NULL)
 		return false;
-	if (check_functions_in_node(node, user_function_checker, context))
-		return true;
-	return expression_tree_walker(node, contain_user_function_walker, context);
+	if (check_functions_in_node(node, any_function_checker, NULL))
+		scan->calls_function = true;
+	if (check_functions_in_node(node, user_function_checker, NULL))
+		scan->calls_user_function = true;
+	if (IsA(node, Const) &&
+		((Const *) node)->consttype >= FirstUnpinnedObjectId)
+		scan->has_user_type = true;
+
+	/* check_functions_in_node() ignores these two */
+	if (IsA(node, MinMaxExpr))
+	{
+		Oid			type = ((MinMaxExpr *) node)->minmaxtype;
+
+		scan->calls_function = true;
+		if (lookup_type_cache(type, TYPECACHE_CMP_PROC)->cmp_proc >=
+			FirstUnpinnedObjectId)
+			scan->calls_user_function = true;
+	}
+	else if (IsA(node, SubscriptingRef))
+	{
+		Oid			type = ((SubscriptingRef *) node)->refcontainertype;
+
+		scan->calls_function = true;
+		if (get_typsubscript(type, NULL) >= FirstUnpinnedObjectId)
+			scan->calls_user_function = true;
+	}
+
+	return expression_tree_walker(node, folding_scan_walker, context);
 }
 
 static void
 ece_note_folding(Node *node, eval_const_expressions_context *context)
 {
+	folding_scan_context scan = {0};
+
 	/* Estimates are not stored in the plan */
-	if (!context->estimate && contain_user_function_walker(node, NULL))
+	if (context->estimate)
+		return;
+
+	folding_scan_walker(node, &scan);
+	if (scan.calls_user_function ||
+		(scan.calls_function && scan.has_user_type))
 		plan_cache_unshareable_events++;
 }
 
@@ -6372,6 +6430,10 @@ inline_function_in_from(PlannerInfo *root, RangeTblEntry *rte)
 		querytree = (Query *)
 			DatumGetPointer(OidFunctionCall1(funcform->prosupport,
 											 PointerGetDatum(&req)));
+
+		/* What an extension's support function read is not recorded */
+		if (querytree && funcform->prosupport >= FirstUnpinnedObjectId)
+			plan_cache_unshareable_events++;
 	}
 
 	/*

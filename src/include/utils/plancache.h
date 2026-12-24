@@ -41,7 +41,10 @@ extern PGDLLIMPORT int plan_cache_max_size;
 extern PGDLLIMPORT bool shared_plan_cache;
 /* no shared plan lookup or publishing while this is non-zero */
 extern PGDLLIMPORT int plan_cache_explain_depth;
-/* advanced by the planner for choices only valid in this backend */
+/*
+ * Advanced when the plan being built must not be shared: it is valid
+ * only for this backend's snapshot, or depends on something it does not record
+ */
 extern PGDLLIMPORT uint64 plan_cache_unshareable_events;
 
 /* Optional callback to editorialize on rewritten parse trees */
@@ -162,8 +165,9 @@ typedef struct CachedPlanSource
 	int			active_depth;	/* builds in progress; not evicted while > 0 */
 
 	/*
-	 * Set when the query tree was dropped for memory.  is_valid is then false,
-	 * but nothing has invalidated the statement.
+	 * Dependencies of a query tree dropped for memory: is_valid is false, but
+	 * nothing has invalidated the statement.  Optional; without it (sharing
+	 * off, parser hooks, out of memory) the statement is treated as invalid.
 	 */
 	struct EvictedQueryMeta *evicted_meta;
 	/* fingerprint of query_list, computed when first needed for sharing */

@@ -3820,6 +3820,7 @@ float8KEY
 floating_decimal_32
 floating_decimal_64
 fmgr_hook_type
+folding_scan_context
 foreign_glob_cxt
 foreign_loc_cxt
 freefunc

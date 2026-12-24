@@ -814,7 +814,8 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 		ps->postRewrite != NULL ||
 		ps->raw_parse_tree == NULL ||
 		ps->query_string == NULL ||
-		ps->search_path == NULL)
+		ps->search_path == NULL ||
+		(ps->gplan == NULL && !ps->has_query_hash))
 		return;
 
 	nschemas = list_length(ps->search_path->schemas);
@@ -1131,6 +1132,7 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	 * locks correctly in the race condition case.)
 	 */
 	plansource->is_valid = false;
+	/* The tree is rebuilt below, with new dependencies */
 	PlanCacheFreeEvictedMeta(plansource);
 	plansource->query_list = NIL;
 	plansource->relationOids = NIL;
@@ -1837,9 +1839,6 @@ BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
 		(uint32) list_length(plansource->invalItems);
 	natts = (plansource->resultDesc != NULL) ? (uint32) plansource->resultDesc->natts : 0;
 
-	if (!use_evicted_meta)
-		SharedPlanQueryHash(plansource);
-
 	need = sizeof(guc_hash) + sizeof(plansource->query_hash) + sizeof(Oid) * 2 + sizeof(int) + sizeof(uint32) * 7 +
 		(Size) nparams * sizeof(Oid) +
 		(Size) nschemas * sizeof(Oid) +
@@ -1850,6 +1849,10 @@ BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
 
 	if (need > PG_UINT16_MAX)
 		return false;
+
+	/* Hashing serializes the tree, so only do it for keys that fit */
+	if (!use_evicted_meta)
+		SharedPlanQueryHash(plansource);
 
 	if (need <= stack_cap)
 		buf = stack_buf;
@@ -2073,6 +2076,8 @@ SharedPlanAdoptStmtLocations(CachedPlanSource *plansource, List *stmt_list)
  * Attempt to restore a generic CachedPlan from an SHCACHE_FOUND payload.
  * Returns a valid, executor-locked CachedPlan on success (after calling
  * SharedCacheConfirmHitInstall), or NULL on stale/race failure.
+ * *stale_deps_out is set when the entry's dependencies have changed, so the
+ * caller should delete it.
  */
 static CachedPlan *
 RestoreSharedPlan(CachedPlanSource *plansource,
@@ -2089,7 +2094,7 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 	MemoryContext plan_context;
 	MemoryContext oldcxt = CurrentMemoryContext;
 	List	   *plist;
-	CachedPlan *plan;
+	CachedPlan *plan = NULL;
 
 	*stale_deps_out = false;
 
@@ -2135,60 +2140,57 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 										 ALLOCSET_START_SMALL_SIZES);
 	MemoryContextCopyAndSetIdentifier(plan_context, plansource->query_string);
 
+	/* Do not return from inside PG_TRY: it would leave the handler installed */
 	PG_TRY();
 	{
-		bool		ps_still_valid;
-
 		plist = (List *) FlatNodeRestore(flat_img, hdr->flat_len, plan_context);
 		if (plist == NULL)
-		{
 			SharedCacheRejectHitInstall(handle);
-			MemoryContextDelete(plan_context);
-			return NULL;
-		}
-		SharedPlanAdoptStmtLocations(plansource, plist);
-		plan = (CachedPlan *) MemoryContextAlloc(plan_context, sizeof(CachedPlan));
-		plan->magic = CACHEDPLAN_MAGIC;
-		plan->stmt_list = plist;
-		plan->planRoleId = GetUserId();
-		plan->dependsOnRole = (hdr->depends_on_role != 0);
-		plan->saved_xmin = InvalidTransactionId;
-		plan->refcount = 0;
-		plan->context = plan_context;
-		plan->is_oneshot = false;
-		plan->is_saved = false;
-		plan->is_valid = true;
-		plan->generation = ++(plansource->generation);
-
-		/*
-		 * Acquire executor locks on all tables/indexes/partitions referenced
-		 * by the restored plan, then re-verify invalidation state in case DDL
-		 * committed while we waited for locks.
-		 */
-		AcquireExecutorLocks(plan->stmt_list, true);
-		AcceptInvalidationMessages();
-		SharedCacheSyncInvalidations();
-
-		ps_still_valid = expect_evicted_meta ?
-			(plansource->evicted_meta != NULL) :
-			plansource->is_valid;
-
-		if (!ps_still_valid || !SharedPlanDepsStillValid(hdr, deps))
+		else
 		{
-			AcquireExecutorLocks(plan->stmt_list, false);
-			SharedCacheRejectHitInstall(handle);
-			MemoryContextSwitchTo(oldcxt);
-			MemoryContextDelete(plan_context);
-			*stale_deps_out = true;
-			return NULL;
-		}
+			CachedPlan *restored;
+			bool		deps_valid;
+			bool		ps_still_valid;
 
-		if (!SharedCacheConfirmHitInstall(handle))
-		{
-			AcquireExecutorLocks(plan->stmt_list, false);
-			MemoryContextSwitchTo(oldcxt);
-			MemoryContextDelete(plan_context);
-			return NULL;
+			SharedPlanAdoptStmtLocations(plansource, plist);
+			restored = (CachedPlan *) MemoryContextAlloc(plan_context,
+														 sizeof(CachedPlan));
+			restored->magic = CACHEDPLAN_MAGIC;
+			restored->stmt_list = plist;
+			restored->planRoleId = GetUserId();
+			restored->dependsOnRole = (hdr->depends_on_role != 0);
+			restored->saved_xmin = InvalidTransactionId;
+			restored->refcount = 0;
+			restored->context = plan_context;
+			restored->is_oneshot = false;
+			restored->is_saved = false;
+			restored->is_valid = true;
+			restored->generation = ++(plansource->generation);
+
+			/*
+			 * Acquire executor locks on all tables/indexes/partitions
+			 * referenced by the restored plan, then re-verify invalidation
+			 * state in case DDL committed while we waited for locks.
+			 */
+			AcquireExecutorLocks(restored->stmt_list, true);
+			AcceptInvalidationMessages();
+			SharedCacheSyncInvalidations();
+
+			ps_still_valid = expect_evicted_meta ?
+				(plansource->evicted_meta != NULL) :
+				plansource->is_valid;
+			deps_valid = SharedPlanDepsStillValid(hdr, deps);
+
+			if (!ps_still_valid || !deps_valid)
+			{
+				*stale_deps_out = !deps_valid;
+				SharedCacheRejectHitInstall(handle);
+				AcquireExecutorLocks(restored->stmt_list, false);
+			}
+			else if (!SharedCacheConfirmHitInstall(handle))
+				AcquireExecutorLocks(restored->stmt_list, false);
+			else
+				plan = restored;
 		}
 	}
 	PG_CATCH();
@@ -2198,6 +2200,12 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	if (plan == NULL)
+	{
+		MemoryContextDelete(plan_context);
+		return NULL;
+	}
 
 	*generic_cost_out = hdr->generic_cost;
 	return plan;
@@ -2387,7 +2395,11 @@ TryFastGenericPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 	search_path = meta->search_path;
 	search_path.schemas = list_copy(search_path.schemas);
 	if (!SearchPathMatchesCurrentEnvironment(&search_path))
+	{
+		list_free(search_path.schemas);
 		return NULL;
+	}
+	list_free(search_path.schemas);
 	meta = plansource->evicted_meta;
 	if (meta == NULL)
 		return NULL;
@@ -2708,7 +2720,12 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 			}
 
 			if (customplan)
+			{
+				/* A restored plan arrives with its executor locks held */
+				if (sh_hit)
+					AcquireExecutorLocks(plan->stmt_list, false);
 				ReleaseGenericPlan(plansource);
+			}
 
 			/*
 			 * If we choose to plan again, we need to re-copy the query_list,

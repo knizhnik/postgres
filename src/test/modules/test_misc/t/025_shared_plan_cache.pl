@@ -488,11 +488,17 @@ REVOKE EXECUTE ON FUNCTION spc_secret(int), spc_dbo(int) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION spc_secret(int) TO spc_grp;
 GRANT EXECUTE ON FUNCTION spc_dbo(int) TO pg_database_owner;
 ));
+# The argument is a parameter, so the function is inlined rather than folded
+# and the plan can be shared.
 my $sec = "SET SESSION AUTHORIZATION spc_u;\n"
   . "SET plan_cache_mode = force_generic_plan;\n"
-  . "PREPARE p_sec AS SELECT spc_secret(7);\n"
-  . "EXECUTE p_sec;\n";
+  . "PREPARE p_sec(int) AS SELECT spc_secret(\$1);\n"
+  . "EXECUTE p_sec(7);\n";
 is($node->safe_psql('postgres', $sec), '1007');
+$before = $node->safe_psql('postgres', $hits);
+is($node->safe_psql('postgres', $sec), '1007');
+cmp_ok($node->safe_psql('postgres', $hits),
+	'>', $before, 'plan with an inlined function is shared');
 $node->safe_psql('postgres', 'REVOKE spc_grp FROM spc_u');
 my ($ret, $stdout, $stderr) = $node->psql('postgres', $sec);
 like(
@@ -503,13 +509,17 @@ like(
 # pg_database_owner membership follows the database owner.
 my $dbo = "SET SESSION AUTHORIZATION spc_owner;\n"
   . "SET plan_cache_mode = force_generic_plan;\n"
-  . "PREPARE p_dbo AS SELECT spc_dbo(7);\n"
-  . "EXECUTE p_dbo;\n";
+  . "PREPARE p_dbo(int) AS SELECT spc_dbo(\$1);\n"
+  . "EXECUTE p_dbo(7);\n";
 my $owner = $node->safe_psql('postgres',
 	q(SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'postgres')
 );
 $node->safe_psql('postgres', 'ALTER DATABASE postgres OWNER TO spc_owner');
 is($node->safe_psql('postgres', $dbo), '2007');
+$before = $node->safe_psql('postgres', $hits);
+is($node->safe_psql('postgres', $dbo), '2007');
+cmp_ok($node->safe_psql('postgres', $hits),
+	'>', $before, 'database owner plan is shared');
 $node->safe_psql('postgres', qq(ALTER DATABASE postgres OWNER TO "$owner"));
 ($ret, $stdout, $stderr) = $node->psql('postgres', $dbo);
 like(
@@ -556,9 +566,71 @@ $node->safe_psql('postgres',
 is($node->safe_psql('postgres', $nest),
 	'2', 'plan folding a user function is not shared');
 
+# GREATEST calls the type's comparison function while folding, which no
+# dependency records.
+$node->safe_psql(
+	'postgres', q(
+CREATE FUNCTION spc_jcmp(json, json) RETURNS int LANGUAGE plpgsql IMMUTABLE
+  AS 'BEGIN RETURN bttextcmp($1::text, $2::text); END';
+CREATE FUNCTION spc_jlt(json, json) RETURNS bool LANGUAGE sql IMMUTABLE
+  AS 'SELECT spc_jcmp($1, $2) < 0';
+CREATE FUNCTION spc_jle(json, json) RETURNS bool LANGUAGE sql IMMUTABLE
+  AS 'SELECT spc_jcmp($1, $2) <= 0';
+CREATE FUNCTION spc_jeq(json, json) RETURNS bool LANGUAGE sql IMMUTABLE
+  AS 'SELECT spc_jcmp($1, $2) = 0';
+CREATE FUNCTION spc_jge(json, json) RETURNS bool LANGUAGE sql IMMUTABLE
+  AS 'SELECT spc_jcmp($1, $2) >= 0';
+CREATE FUNCTION spc_jgt(json, json) RETURNS bool LANGUAGE sql IMMUTABLE
+  AS 'SELECT spc_jcmp($1, $2) > 0';
+CREATE OPERATOR < (LEFTARG = json, RIGHTARG = json, FUNCTION = spc_jlt);
+CREATE OPERATOR <= (LEFTARG = json, RIGHTARG = json, FUNCTION = spc_jle);
+CREATE OPERATOR = (LEFTARG = json, RIGHTARG = json, FUNCTION = spc_jeq);
+CREATE OPERATOR >= (LEFTARG = json, RIGHTARG = json, FUNCTION = spc_jge);
+CREATE OPERATOR > (LEFTARG = json, RIGHTARG = json, FUNCTION = spc_jgt);
+CREATE OPERATOR CLASS spc_json_ops DEFAULT FOR TYPE json USING btree AS
+  OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >,
+  FUNCTION 1 spc_jcmp(json, json);
+));
+my $greatest = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_max AS SELECT GREATEST('1'::json, '2'::json)::text;\n"
+  . "EXECUTE p_max;\n";
+is($node->safe_psql('postgres', $greatest), '2');
+$node->safe_psql('postgres',
+	q(CREATE OR REPLACE FUNCTION spc_jcmp(json, json) RETURNS int
+	  LANGUAGE plpgsql IMMUTABLE
+	  AS 'BEGIN RETURN bttextcmp($2::text, $1::text); END'));
+is($node->safe_psql('postgres', $greatest),
+	'1', 'plan folding a user comparison function is not shared');
+
+# A shared generic plan rejected on cost must not keep the locks that restoring
+# it took on every partition.
+$node->safe_psql(
+	'postgres', q(
+CREATE TABLE spc_pt (k int) PARTITION BY LIST (k);
+CREATE TABLE spc_pt1 PARTITION OF spc_pt FOR VALUES IN (1);
+CREATE TABLE spc_pt2 PARTITION OF spc_pt FOR VALUES IN (2);
+));
+my $prune = "PREPARE p_pt(int) AS SELECT count(*) FROM spc_pt WHERE k = \$1;\n";
+$node->safe_psql('postgres',
+	"SET plan_cache_mode = force_generic_plan;\n" . $prune . "EXECUTE p_pt(1);");
+$before = $node->safe_psql('postgres', $hits);
+is( $node->safe_psql(
+		'postgres',
+		$prune
+		  . ("EXECUTE p_pt(1);\n" x 5)
+		  . "BEGIN;\n"
+		  . "EXECUTE p_pt(1);\n"
+		  . "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid()"
+		  . " AND relation = 'spc_pt2'::regclass;\n"
+		  . "COMMIT;"),
+	join("\n", ('0') x 7),
+	'rejected shared plan leaves no partition locked');
+cmp_ok($node->safe_psql('postgres', $hits),
+	'>', $before, 'the generic plan was restored from the shared cache');
+
 # A backend that may use an index with broken HOT chains must not share its
 # plan with one whose snapshot is too old to use that index.  Both sessions
-# run at the same isolation level, which is part of the shared plan key.
+# run at the same isolation level.
 $node->safe_psql(
 	'postgres', q(
 CREATE TABLE hot_t (id int, v int) WITH (autovacuum_enabled = off, fillfactor = 50);
@@ -639,7 +711,7 @@ my $race = "SET plan_cache_mode = force_generic_plan;\n"
   . "PREPARE p_race AS SELECT '01/02/2026'::date AS d, x FROM race_fn();\n"
   . "SET datestyle = 'ISO, MDY';\n";
 is($node->safe_psql('postgres', $race . 'EXECUTE p_race;'), '2026-02-01|1');
-my $victim = $node->background_psql('postgres');
+my $victim = $node->background_psql('postgres', on_error_stop => 0);
 $victim->query_safe($race);
 my $locker = $node->background_psql('postgres');
 $locker->query_safe('BEGIN');
@@ -647,12 +719,21 @@ $locker->query_safe('LOCK TABLE race_t IN ACCESS EXCLUSIVE MODE');
 $locker->query_safe(
 	q(CREATE OR REPLACE FUNCTION race_fn() RETURNS TABLE(x int) LANGUAGE sql STABLE
 	  AS 'SELECT id + 10 FROM race_t'));
-$victim->query_until(qr/executing/, "\\echo executing\nEXECUTE p_race;\n");
+# Bind, unlike SQL EXECUTE, has no error handler of its own around the lookup.
+$victim->query_until(qr/executing/,
+	"\\echo executing\n\\bind_named p_race \\g\n");
 $node->poll_query_until('postgres',
 	"SELECT count(*) > 0 FROM pg_stat_activity WHERE wait_event_type = 'Lock'"
 ) or die 'victim did not block';
 $locker->query_safe('COMMIT');
 $locker->quit;
+# An error after the rejected shared plan must be reported normally.  This
+# waits for the blocked EXECUTE first.
+$victim->query('SELECT 1/0');
+like($victim->{stderr}, qr/division by zero/,
+	'error after a rejected shared plan is handled');
+$victim->{stderr} = '';
+is($victim->query_safe('SELECT 1'), '1', 'the session is still usable');
 $victim->quit;
 is($node->safe_psql('postgres', $race . 'EXECUTE p_race;'),
 	'2026-02-01|11', 'other sessions keep their analysis');
