@@ -5362,9 +5362,12 @@ get_explain_guc_options(int *num)
 }
 
 /*
- * Provably planner-irrelevant GUCs that commonly differ across sessions.
+ * GUCs left out of the shared plan key: ones that cannot change a plan,
+ * and ones whose effect is already in the key (search_path, role,
+ * session_authorization) or only picks between plans (plan_cache_mode).
  * Everything else (including DateStyle, TimeZone, extension GUCs, cost GUCs,
- * enable_* GUCs, work_mem, etc.) is hashed conservatively.
+ * enable_* GUCs, work_mem, etc.) is hashed.  Keep sorted: it is searched by
+ * bisection.
  */
 static bool
 guc_ignored_for_plan_cache(const char *name)

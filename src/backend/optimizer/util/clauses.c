@@ -20,6 +20,7 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
+#include "access/transam.h"
 #include "access/table.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
@@ -60,6 +61,7 @@
 #include "utils/jsonpath.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/plancache.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
@@ -137,6 +139,8 @@ static bool grouping_check_operands(Oid opno, Oid inputcollid,
 									List *args, grouping_walker_ctx *ctx);
 static bool grouping_check_operand(Node *arg, Oid opno, Oid inputcollid,
 								   grouping_walker_ctx *ctx);
+static void ece_note_folding(Node *node,
+							 eval_const_expressions_context *context);
 static Node *eval_const_expressions_mutator(Node *node,
 											eval_const_expressions_context *context);
 static bool contain_non_const_walker(Node *node, void *context);
@@ -3017,7 +3021,8 @@ estimate_expression_value(PlannerInfo *root, Node *node)
 
 /* Generic macro for applying evaluate_expr */
 #define ece_evaluate_expr(node) \
-	((Node *) evaluate_expr((Expr *) (node), \
+	(ece_note_folding((Node *) (node), context), \
+	 (Node *) evaluate_expr((Expr *) (node), \
 							exprType((Node *) (node)), \
 							exprTypmod((Node *) (node)), \
 							exprCollation((Node *) (node))))
@@ -5680,8 +5685,39 @@ evaluate_function(Oid funcid, Oid result_type, int32 result_typmod,
 	newexpr->args = args;
 	newexpr->location = -1;
 
+	ece_note_folding((Node *) newexpr, context);
+
 	return evaluate_expr((Expr *) newexpr, result_type, result_typmod,
 						 result_collid);
+}
+
+/*
+ * A folded call to a user-defined function leaves a constant that depends
+ * on anything the function reads, including functions it calls, none of which
+ * the plan records.  Such a plan must not be shared with other backends.
+ */
+static bool
+user_function_checker(Oid funcid, void *context)
+{
+	return funcid >= FirstUnpinnedObjectId;
+}
+
+static bool
+contain_user_function_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (check_functions_in_node(node, user_function_checker, context))
+		return true;
+	return expression_tree_walker(node, contain_user_function_walker, context);
+}
+
+static void
+ece_note_folding(Node *node, eval_const_expressions_context *context)
+{
+	/* Estimates are not stored in the plan */
+	if (!context->estimate && contain_user_function_walker(node, NULL))
+		plan_cache_unshareable_events++;
 }
 
 /*

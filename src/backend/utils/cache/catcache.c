@@ -2788,7 +2788,8 @@ CatCacheEvictSome(void)
 				CATCACHE_SWEEP_FRACTION;
 
 			CatCacheClockVisit(cache);
-			while (--nvisits > 0 && CatCacheTotalBytes > target)
+			while (--nvisits > 0 && CatCacheTotalBytes > target &&
+				   step < CATCACHE_EVICT_MAX_STEPS)
 			{
 				CatCacheClockVisit(cache);
 				step++;

@@ -18,6 +18,7 @@ $node->append_conf(
 	'postgresql.conf', qq(
 shared_cache_max_size = '64MB'
 shared_plan_cache = on
+autovacuum = off
 ));
 $node->start;
 
@@ -471,6 +472,90 @@ foreach my $ddl (
 	is($node->safe_psql('postgres', $hits), $before, "$ddl discards plans");
 }
 
+# The planner checks EXECUTE when it inlines a function, so revoking a role
+# membership must discard plans, including for new sessions.
+$node->safe_psql(
+	'postgres', q(
+CREATE ROLE spc_grp;
+CREATE ROLE spc_u;
+CREATE ROLE spc_owner;
+GRANT spc_grp TO spc_u;
+CREATE FUNCTION spc_secret(int) RETURNS int LANGUAGE sql IMMUTABLE
+  AS 'SELECT $1 + 1000';
+CREATE FUNCTION spc_dbo(int) RETURNS int LANGUAGE sql IMMUTABLE
+  AS 'SELECT $1 + 2000';
+REVOKE EXECUTE ON FUNCTION spc_secret(int), spc_dbo(int) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION spc_secret(int) TO spc_grp;
+GRANT EXECUTE ON FUNCTION spc_dbo(int) TO pg_database_owner;
+));
+my $sec = "SET SESSION AUTHORIZATION spc_u;\n"
+  . "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_sec AS SELECT spc_secret(7);\n"
+  . "EXECUTE p_sec;\n";
+is($node->safe_psql('postgres', $sec), '1007');
+$node->safe_psql('postgres', 'REVOKE spc_grp FROM spc_u');
+my ($ret, $stdout, $stderr) = $node->psql('postgres', $sec);
+like(
+	$stderr,
+	qr/permission denied for function spc_secret/,
+	'revoked role membership is enforced on new sessions');
+
+# pg_database_owner membership follows the database owner.
+my $dbo = "SET SESSION AUTHORIZATION spc_owner;\n"
+  . "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_dbo AS SELECT spc_dbo(7);\n"
+  . "EXECUTE p_dbo;\n";
+my $owner = $node->safe_psql('postgres',
+	q(SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'postgres')
+);
+$node->safe_psql('postgres', 'ALTER DATABASE postgres OWNER TO spc_owner');
+is($node->safe_psql('postgres', $dbo), '2007');
+$node->safe_psql('postgres', qq(ALTER DATABASE postgres OWNER TO "$owner"));
+($ret, $stdout, $stderr) = $node->psql('postgres', $dbo);
+like(
+	$stderr,
+	qr/permission denied for function spc_dbo/,
+	'database owner change is enforced on new sessions');
+
+# Other changes to pg_database keep the shared plans.
+$node->safe_psql('postgres', $prep . 'EXECUTE p_explain(1);');
+$node->safe_psql('postgres', 'ALTER DATABASE postgres CONNECTION LIMIT 100');
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $prep . 'EXECUTE p_explain(1);');
+cmp_ok($node->safe_psql('postgres', $hits),
+	'>', $before, 'pg_database update keeps shared plans');
+
+# Constants computed at planning time depend on things the plan does not
+# record: text search configurations, and functions called while folding.
+$node->safe_psql(
+	'postgres', q(
+CREATE TEXT SEARCH CONFIGURATION spc_cfg (COPY = english);
+CREATE FUNCTION spc_inner() RETURNS int LANGUAGE plpgsql IMMUTABLE
+  AS 'BEGIN RETURN 1; END';
+CREATE FUNCTION spc_outer() RETURNS int LANGUAGE plpgsql IMMUTABLE
+  AS 'BEGIN RETURN spc_inner(); END';
+));
+my $ts = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_ts AS SELECT to_tsvector('spc_cfg', 'running dogs');\n"
+  . "EXECUTE p_ts;\n";
+is($node->safe_psql('postgres', $ts), q('dog':2 'run':1));
+$node->safe_psql('postgres',
+	'ALTER TEXT SEARCH CONFIGURATION spc_cfg ALTER MAPPING FOR asciiword WITH simple'
+);
+is($node->safe_psql('postgres', $ts),
+	q('dogs':2 'running':1),
+	'text search configuration change discards plans');
+
+my $nest = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_nest AS SELECT spc_outer();\n"
+  . "EXECUTE p_nest;\n";
+is($node->safe_psql('postgres', $nest), '1');
+$node->safe_psql('postgres',
+	q(CREATE OR REPLACE FUNCTION spc_inner() RETURNS int LANGUAGE plpgsql IMMUTABLE
+	  AS 'BEGIN RETURN 2; END'));
+is($node->safe_psql('postgres', $nest),
+	'2', 'plan folding a user function is not shared');
+
 # A backend that may use an index with broken HOT chains must not share its
 # plan with one whose snapshot is too old to use that index.  Both sessions
 # run at the same isolation level, which is part of the shared plan key.
@@ -582,6 +667,7 @@ $pgss->append_conf(
 	'postgresql.conf', q(
 shared_preload_libraries = 'pg_stat_statements'
 shared_cache_max_size = 16MB
+autovacuum = off
 ));
 $pgss->start;
 $pgss->safe_psql('postgres', 'CREATE EXTENSION pg_stat_statements');

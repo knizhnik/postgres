@@ -268,13 +268,19 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 			}
 
 			/*
-			 * we may use the index, but a backend with an older snapshot
-			 * may not, so such a plan must not be shared with it.
+			 * we may use the index, but a backend with an older
+			 * snapshot may not, so such a plan must not be shared with it.
 			 */
-			if (index->indcheckxmin &&
-				!GlobalVisCheckRemovableXid(relation,
-											HeapTupleHeaderGetXmin(indexRelation->rd_indextuple->t_data)))
-				plan_cache_unshareable_events++;
+			if (index->indcheckxmin)
+			{
+				TransactionId xmin;
+
+				xmin = HeapTupleHeaderGetXmin(indexRelation->rd_indextuple->t_data);
+				/* A frozen xmin is visible to every snapshot */
+				if (TransactionIdIsNormal(xmin) &&
+					!GlobalVisCheckRemovableXid(relation, xmin))
+					plan_cache_unshareable_events++;
+			}
 
 			info = makeNode(IndexOptInfo);
 

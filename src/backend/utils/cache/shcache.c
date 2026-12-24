@@ -15,7 +15,7 @@
  * Cached kinds: positive catcache tuples (CATTUP) and non-empty ordered
  * catcache lists (CATLIST), including those of shared catalogs (with db_id
  * InvalidOid); relation descriptors (RELCACHE) and PartitionDescs (PARTDESC)
- * of user relations.  System catalogs and other shared relations, views,
+ * of user relations; and generic plans (PLAN), keyed by plancache.c.  System catalogs and other shared relations, views,
  * materialized views, foreign tables, temporary relations, relations created
  * or rewritten in the current transaction, and relations with rules,
  * triggers, row security or non-built-in AMs keep their descriptors in L1
@@ -49,7 +49,9 @@
  * flushes (DROP DATABASE, non-shared catalog rewrites) purge only that
  * database's entries; shared catalog flushes, CLOG truncation, CatCList
  * flushes and sinval queue resets are O(1) bumps of global_epoch,
- * relcache_epoch or catlist_epoch.
+ * relcache_epoch or catlist_epoch.  Plan entries are not deleted when an
+ * object they use changes: invalidations advance per-object, role or
+ * plan-global epochs, which plancache.c compares when it reads an entry.
  *
  * Memory.  Entries live in a DSA area rooted in a 256 kB in-place header in
  * fixed shared memory; when shared_cache_max_size starts at 0, buckets and the
@@ -168,12 +170,13 @@ typedef struct ShCacheEntry
 	uint16		pad;
 	pg_atomic_uint32 clock_ref; /* updated under LW_SHARED */
 	Oid			db_id;			/* database OID, or InvalidOid if shared */
-	uint32		obj_hash;		/* CatCache hashValue, or relation OID */
+	uint32		obj_hash;		/* CatCache hashValue, relation OID, or plan
+								 * key hash */
 	ProcNumber	loader_proc;	/* backend owning SHCACHE_FLAG_LOADING */
 	uint32		alloc_size;		/* bytes charged against shared_cache_max_size */
 	uint32		data_len;		/* serialized payload length */
 	uint64		global_epoch;	/* ctl->global_epoch when created */
-	uint64		kind_epoch;		/* catlist_epoch or relcache_epoch when
+	uint64		kind_epoch;		/* catlist, relcache or plan-global epoch when
 								 * created */
 } ShCacheEntry;
 
@@ -1555,7 +1558,14 @@ SharedCacheSyncInvalidations(void)
 					case FOREIGNDATAWRAPPEROID:
 					case OPEROID:
 					case AMOPOPID:
-					case DATABASEOID:
+						/* Built-in functions fold these into plan constants */
+					case TSCONFIGOID:
+					case TSCONFIGMAP:
+					case TSDICTOID:
+					case TSPARSEROID:
+					case TSTEMPLATEOID:
+						/* Planner cost parameters */
+					case TABLESPACEOID:
 						pg_atomic_fetch_add_u64(&shcache_ctl->plan_global_epoch, 1);
 						pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
 						break;

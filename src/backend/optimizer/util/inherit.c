@@ -335,15 +335,15 @@ expand_partitioned_rtentry(PlannerInfo *root, RelOptInfo *relinfo,
 	partdesc = PartitionDirectoryLookup(root->glob->partition_directory,
 										parentrel);
 
+	/* A partitioned table should always have a partition descriptor. */
+	Assert(partdesc);
+
 	/*
 	 * whether a partition being detached is included depends on the
 	 * snapshot, so don't share such a plan with other backends.
 	 */
 	if (partdesc->detached_exist)
 		plan_cache_unshareable_events++;
-
-	/* A partitioned table should always have a partition descriptor. */
-	Assert(partdesc);
 
 	/* Nothing further to do here if there are no partitions. */
 	if (partdesc->nparts == 0)

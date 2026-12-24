@@ -39,7 +39,7 @@
 StaticAssertDecl(sizeof(Datum) == sizeof(uintptr_t),
 				 "Datum must match pointer size for flat relocation");
 
-/* Initial chunk size covers >99% of plans in a single chunk (zero extra copy). */
+/* Large enough that most plans fit in a single chunk */
 #define FLAT_INIT_CHUNK_SIZE	(64 * 1024)
 #define FLAT_MAX_CHUNK_SIZE		(8 * 1024 * 1024)
 #define FLAT_INIT_RELOC_CAP		256
@@ -65,8 +65,8 @@ typedef struct FlatCopyState
 	uint32		nrelocs;
 	uint32		reloc_cap;
 
-	bool		unsupported;	/* set on CustomScan, ExtensibleNode, or
-								 * oversize */
+	bool		unsupported;	/* tree cannot be moved between backends, or
+								 * is too large */
 } FlatCopyState;
 
 static FlatCopyState *flat_state = NULL;
@@ -201,8 +201,6 @@ flat_newNode(Size size, NodeTag tag)
 
 	Assert(size >= sizeof(Node));
 	result = (Node *) flat_alloc_aligned(size);
-	if (unlikely(result == NULL))
-		return NULL;
 	memset(result, 0, size);
 	result->type = tag;
 	return result;
@@ -231,8 +229,6 @@ flat_bms_copy(const Bitmapset *a)
 
 	size = offsetof(Bitmapset, words) + a->nwords * sizeof(bitmapword);
 	result = (Bitmapset *) flat_alloc_aligned(size);
-	if (unlikely(result == NULL))
-		return NULL;
 	memcpy(result, a, size);
 	return result;
 }
@@ -321,8 +317,8 @@ _copyConst(const Const *from)
 	 * backend that built it and means nothing, or something else, in any
 	 * other backend.  Such a tree cannot be moved between backends.
 	 */
-	if (!from->constisnull &&
-		(from->consttype == RECORDOID || from->consttype == RECORDARRAYOID))
+	if ((from->consttype == RECORDOID || from->consttype == RECORDARRAYOID) &&
+		(!from->constisnull || from->consttypmod >= 0))
 	{
 		flat_state->unsupported = true;
 		return NULL;
@@ -589,8 +585,9 @@ flat_ptr_to_offset(const FlatCopyState *st, const void *ptr)
 /*
  * FlatNodeSerialize
  *		Serialize a Node tree into a relocatable FlatNodeImage allocated in
- *		CurrentMemoryContext.  Returns NULL if root is NULL, contains an
- *		unsupported node type, or exceeds max_bytes.
+ *		CurrentMemoryContext.  Returns NULL if root is NULL, holds an
+ *		unsupported node or an anonymous record constant, or exceeds
+ *		max_bytes.
  */
 FlatNodeImage *
 FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len)
@@ -629,69 +626,65 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len)
 		flat_add_chunk(FLAT_INIT_CHUNK_SIZE);
 
 		copied_root = flat_copyObject(root);
+		flat_state = prev_state;
+
+		if (!st.unsupported && copied_root != NULL)
+		{
+			Size		off = 0;
+			char	   *data_dst;
+			uint32	   *reloc_dst;
+
+			for (int i = 0; i < st.nchunks; i++)
+			{
+				st.chunks[i].used = MAXALIGN(st.chunks[i].used);
+				st.chunks[i].flat_base = off;
+				off += st.chunks[i].used;
+			}
+			data_len = off;
+
+			img_len = sizeof(FlatNodeImage) + data_len +
+				(Size) st.nrelocs * sizeof(uint32);
+
+			if (img_len <= max_bytes)
+			{
+
+				img = (FlatNodeImage *) MemoryContextAlloc(caller_ctx, img_len);
+				img->magic = FLAT_NODE_IMAGE_MAGIC;
+				img->data_len = (uint32) data_len;
+				img->nrelocs = st.nrelocs;
+				img->root_off = flat_ptr_to_offset(&st, copied_root);
+
+				data_dst = (char *) img + sizeof(FlatNodeImage);
+				reloc_dst = (uint32 *) (data_dst + data_len);
+
+				for (int i = 0; i < st.nchunks; i++)
+					memcpy(data_dst + st.chunks[i].flat_base,
+						   st.chunks[i].base,
+						   st.chunks[i].used);
+
+				for (uint32 i = 0; i < st.nrelocs; i++)
+				{
+					void	  **slot = (void **) st.reloc_slots[i];
+					uint32		slot_off = flat_ptr_to_offset(&st, slot);
+					uint32		target_off = flat_ptr_to_offset(&st, *slot);
+
+					*(uintptr_t *) (data_dst + slot_off) = (uintptr_t) target_off;
+					reloc_dst[i] = slot_off;
+				}
+
+				if (out_len != NULL)
+					*out_len = img_len;
+			}
+		}
 	}
-	PG_CATCH();
+	PG_FINALLY();
 	{
 		flat_state = prev_state;
 		MemoryContextSwitchTo(caller_ctx);
 		MemoryContextDelete(scratch_ctx);
-		PG_RE_THROW();
 	}
 	PG_END_TRY();
 
-	flat_state = prev_state;
-
-	if (!st.unsupported && copied_root != NULL)
-	{
-		Size		off = 0;
-		char	   *data_dst;
-		uint32	   *reloc_dst;
-
-		for (int i = 0; i < st.nchunks; i++)
-		{
-			st.chunks[i].used = MAXALIGN(st.chunks[i].used);
-			st.chunks[i].flat_base = off;
-			off += st.chunks[i].used;
-		}
-		data_len = off;
-
-		img_len = sizeof(FlatNodeImage) + data_len +
-			(Size) st.nrelocs * sizeof(uint32);
-
-		if (img_len <= max_bytes)
-		{
-
-			img = (FlatNodeImage *) MemoryContextAlloc(caller_ctx, img_len);
-			img->magic = FLAT_NODE_IMAGE_MAGIC;
-			img->data_len = (uint32) data_len;
-			img->nrelocs = st.nrelocs;
-			img->root_off = flat_ptr_to_offset(&st, copied_root);
-
-			data_dst = (char *) img + sizeof(FlatNodeImage);
-			reloc_dst = (uint32 *) (data_dst + data_len);
-
-			for (int i = 0; i < st.nchunks; i++)
-				memcpy(data_dst + st.chunks[i].flat_base,
-					   st.chunks[i].base,
-					   st.chunks[i].used);
-
-			for (uint32 i = 0; i < st.nrelocs; i++)
-			{
-				void	  **slot = (void **) st.reloc_slots[i];
-				uint32		slot_off = flat_ptr_to_offset(&st, slot);
-				uint32		target_off = flat_ptr_to_offset(&st, *slot);
-
-				*(uintptr_t *) (data_dst + slot_off) = (uintptr_t) target_off;
-				reloc_dst[i] = slot_off;
-			}
-
-			if (out_len != NULL)
-				*out_len = img_len;
-		}
-	}
-
-	MemoryContextSwitchTo(caller_ctx);
-	MemoryContextDelete(scratch_ctx);
 	return img;
 }
 
@@ -711,11 +704,17 @@ FlatNodeRestore(const FlatNodeImage *img, Size img_len,
 	uint32		nrelocs;
 
 	Assert(img != NULL);
-	Assert(img_len >= sizeof(FlatNodeImage));
-	Assert(img->magic == FLAT_NODE_IMAGE_MAGIC);
-	Assert(img->data_len == MAXALIGN(img->data_len));
-	Assert(img_len == sizeof(FlatNodeImage) + (Size) img->data_len +
-		   (Size) img->nrelocs * sizeof(uint32));
+
+	/* The image comes from shared memory, so check it before trusting it */
+	if (img_len < sizeof(FlatNodeImage) ||
+		img->magic != FLAT_NODE_IMAGE_MAGIC ||
+		img->data_len == 0 ||
+		img->data_len != MAXALIGN(img->data_len) ||
+		img->root_off >= img->data_len ||
+		img->root_off != MAXALIGN(img->root_off) ||
+		(uint64) img_len != sizeof(FlatNodeImage) + (uint64) img->data_len +
+		(uint64) img->nrelocs * sizeof(uint32))
+		return NULL;
 
 	dst = (char *) MemoryContextAlloc(target_ctx, img->data_len);
 	data_src = (const char *) img + sizeof(FlatNodeImage);
@@ -726,7 +725,20 @@ FlatNodeRestore(const FlatNodeImage *img, Size img_len,
 	base = (uintptr_t) dst;
 	nrelocs = img->nrelocs;
 	for (uint32 i = 0; i < nrelocs; i++)
-		*(uintptr_t *) (dst + relocs[i]) += base;
+	{
+		uint32		off = relocs[i];
+		uintptr_t  *slot;
+
+		/* A target may be an empty array at the very end of the data */
+		if (off % sizeof(uintptr_t) != 0 ||
+			(uint64) off + sizeof(uintptr_t) > img->data_len ||
+			*(slot = (uintptr_t *) (dst + off)) > img->data_len)
+		{
+			pfree(dst);
+			return NULL;
+		}
+		*slot += base;
+	}
 
 	return (void *) (dst + img->root_off);
 }

@@ -46,6 +46,13 @@
  * bare-bones; it's the caller's responsibility to build a new expression
  * if the old one gets invalidated.
  *
+ * With plan_cache_max_size set, a backend drops the least recently used query
+ * trees and generic plans.  A dropped query tree can leave a summary of its
+ * dependencies (evicted_meta) so that a generic plan is still used without
+ * parse analysis, either the backend's own or one from the shared cache.
+ * With the shared cache enabled, generic plans are copied into shared memory,
+ * where other backends with the same settings and query tree can use them.
+ *
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -59,8 +66,10 @@
 
 #include <limits.h>
 
+#include "access/htup_details.h"
 #include "access/transam.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_database.h"
 #include "common/hashfn.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
@@ -91,10 +100,14 @@
  */
 static dlist_head saved_plan_list = DLIST_STATIC_INIT(saved_plan_list);
 
-/* Per-backend plan cache size accounting and eviction state */
+/*
+ * plan_cache_max_size accounting.  plancache_lru holds the saved sources
+ * that have counted bytes, least recently used first, so that eviction does
+ * not walk statements with nothing left to free.
+ */
 static uint64 PlanCacheGPlanBytes = 0;
 static uint64 PlanCacheQueryBytes = 0;
-static bool plancache_evicting = false;
+static dlist_head plancache_lru = DLIST_STATIC_INIT(plancache_lru);
 
 #define PLANCACHE_EVICT_MAX_HEADROOM (1024 * 1024)
 
@@ -108,6 +121,7 @@ static void PlanCacheAccountAddGPlan(CachedPlanSource *plansource);
 static void PlanCacheAccountSubGPlan(CachedPlanSource *plansource);
 static void PlanCacheAccountAddQuery(CachedPlanSource *plansource);
 static void PlanCacheAccountSubQuery(CachedPlanSource *plansource);
+static void PlanCacheLruUpdate(CachedPlanSource *plansource);
 static void PlanCacheTouch(CachedPlanSource *plansource);
 static void PlanCacheEvictSome(CachedPlanSource *exclude);
 static bool StmtPlanRequiresRevalidation(CachedPlanSource *plansource);
@@ -626,16 +640,17 @@ DropCachedPlan(CachedPlanSource *plansource)
 {
 	Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
 
-	/* Decrement generic CachedPlan's refcount and drop if no longer needed */
-	ReleaseGenericPlan(plansource);
-	PlanCacheAccountSubQuery(plansource);
-
 	/* If it's been saved, remove it from the list */
 	if (plansource->is_saved)
 	{
 		dlist_delete(&plansource->node);
 		plansource->is_saved = false;
 	}
+
+	/* Decrement generic CachedPlan's refcount and drop if no longer needed */
+	ReleaseGenericPlan(plansource);
+	/* uncount the query tree */
+	PlanCacheAccountSubQuery(plansource);
 
 	/* Mark it no longer valid */
 	plansource->magic = 0;
@@ -654,8 +669,10 @@ DropCachedPlan(CachedPlanSource *plansource)
 static void
 ReleaseGenericPlan(CachedPlanSource *plansource)
 {
-	/* Be paranoid about the possibility that ReleaseCachedPlan fails */
+	/* uncount the plan */
 	PlanCacheAccountSubGPlan(plansource);
+
+	/* Be paranoid about the possibility that ReleaseCachedPlan fails */
 	if (plansource->gplan)
 	{
 		CachedPlan *plan = plansource->gplan;
@@ -664,6 +681,20 @@ ReleaseGenericPlan(CachedPlanSource *plansource)
 		plansource->gplan = NULL;
 		ReleaseCachedPlan(plan, NULL);
 	}
+}
+
+/*
+ * Keep plansource on plancache_lru exactly while it has counted bytes.
+ */
+static void
+PlanCacheLruUpdate(CachedPlanSource *plansource)
+{
+	bool		counted = plansource->gplan_bytes + plansource->query_bytes > 0;
+
+	if (counted && dlist_node_is_detached(&plansource->lru_node))
+		dlist_push_tail(&plancache_lru, &plansource->lru_node);
+	else if (!counted && !dlist_node_is_detached(&plansource->lru_node))
+		dlist_delete_thoroughly(&plansource->lru_node);
 }
 
 static void
@@ -676,6 +707,7 @@ PlanCacheAccountAddGPlan(CachedPlanSource *plansource)
 
 		plansource->gplan_bytes = sz;
 		PlanCacheGPlanBytes += sz;
+		PlanCacheLruUpdate(plansource);
 	}
 }
 
@@ -687,6 +719,7 @@ PlanCacheAccountSubGPlan(CachedPlanSource *plansource)
 		Assert(PlanCacheGPlanBytes >= plansource->gplan_bytes);
 		PlanCacheGPlanBytes -= plansource->gplan_bytes;
 		plansource->gplan_bytes = 0;
+		PlanCacheLruUpdate(plansource);
 	}
 }
 
@@ -701,6 +734,7 @@ PlanCacheAccountAddQuery(CachedPlanSource *plansource)
 
 		plansource->query_bytes = sz;
 		PlanCacheQueryBytes += sz;
+		PlanCacheLruUpdate(plansource);
 	}
 }
 
@@ -712,17 +746,15 @@ PlanCacheAccountSubQuery(CachedPlanSource *plansource)
 		Assert(PlanCacheQueryBytes >= plansource->query_bytes);
 		PlanCacheQueryBytes -= plansource->query_bytes;
 		plansource->query_bytes = 0;
+		PlanCacheLruUpdate(plansource);
 	}
 }
 
 static void
 PlanCacheTouch(CachedPlanSource *plansource)
 {
-	if (plansource->is_saved && dlist_has_next(&saved_plan_list, &plansource->node))
-	{
-		dlist_delete(&plansource->node);
-		dlist_push_tail(&saved_plan_list, &plansource->node);
-	}
+	if (!dlist_node_is_detached(&plansource->lru_node))
+		dlist_move_tail(&plancache_lru, &plansource->lru_node);
 }
 
 /*
@@ -892,19 +924,23 @@ PlanCacheEvictSome(CachedPlanSource *exclude)
 	uint64		headroom;
 	uint64		target;
 	bool		use_l2;
-	dlist_iter	iter;
+	dlist_mutable_iter iter;
 
-	if (plancache_evicting || plan_cache_max_size <= 0)
+	if (plan_cache_max_size <= 0)
 		return;
 
 	limit_bytes = (uint64) plan_cache_max_size * 1024;
 	if (PlanCacheGPlanBytes + PlanCacheQueryBytes <= limit_bytes)
 		return;
 
-	plancache_evicting = true;
 	headroom = Min(limit_bytes / 10, (uint64) PLANCACHE_EVICT_MAX_HEADROOM);
 	target = limit_bytes - headroom;
-	use_l2 = shared_plan_cache && SharedCacheCanUse();
+
+	/*
+	 * Keep dependency summaries if plans may be shared.  This must not throw,
+	 * since SaveCachedPlan() promises not to.
+	 */
+	use_l2 = shared_plan_cache && shared_cache_max_size > 0;
 
 	/*
 	 * Pass 1: drop redundant query_contexts on entries that already have a
@@ -912,9 +948,10 @@ PlanCacheEvictSome(CachedPlanSource *exclude)
 	 * generic plans stay resident and future L1 misses can hit shared L2
 	 * without re-running RevalidateCachedQuery().
 	 */
-	dlist_foreach(iter, &saved_plan_list)
+	dlist_foreach_modify(iter, &plancache_lru)
 	{
-		CachedPlanSource *ps = dlist_container(CachedPlanSource, node, iter.cur);
+		CachedPlanSource *ps = dlist_container(CachedPlanSource, lru_node,
+											   iter.cur);
 
 		if (PlanCacheGPlanBytes + PlanCacheQueryBytes <= target)
 			break;
@@ -936,9 +973,10 @@ PlanCacheEvictSome(CachedPlanSource *exclude)
 	 * Pass 2: unified LRU eviction of cold entries (dropping both gplan and
 	 * query_context of each cold entry before touching warmer entries).
 	 */
-	dlist_foreach(iter, &saved_plan_list)
+	dlist_foreach_modify(iter, &plancache_lru)
 	{
-		CachedPlanSource *ps = dlist_container(CachedPlanSource, node, iter.cur);
+		CachedPlanSource *ps = dlist_container(CachedPlanSource, lru_node,
+											   iter.cur);
 
 		if (PlanCacheGPlanBytes + PlanCacheQueryBytes <= target)
 			break;
@@ -959,8 +997,6 @@ PlanCacheEvictSome(CachedPlanSource *exclude)
 			PlanCacheEvictQueryContext(ps, use_l2);
 		}
 	}
-
-	plancache_evicting = false;
 }
 
 /*
@@ -1688,12 +1724,17 @@ SharedPlanQueryHash(CachedPlanSource *plansource)
 		hash_bytes_extended((const unsigned char *) str, len, 0);
 	plansource->query_hash[1] =
 		hash_bytes_extended((const unsigned char *) str, len, 1);
+	/* nodeToString() omits queryId, which restored plans carry */
+	foreach_node(Query, query, plansource->query_list)
+		plansource->query_hash[0] = hash_combine64(plansource->query_hash[0],
+												   (uint64) query->queryId);
 	plansource->has_query_hash = true;
 	pfree(str);
 }
 
 /*
- * Build an exact lookup key for a generic CachedPlan in the shared L2 cache.
+ * Build the lookup key for a generic CachedPlan in the shared L2 cache.
+ * Keys are compared byte for byte; settings and the query tree enter as hashes.
  * When use_evicted_meta is true, reads search_path/relationOids/invalItems
  * from plansource->evicted_meta instead of plansource's live query_context.
  */
@@ -1708,6 +1749,8 @@ BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
 	Oid			tempToastNs;
 	uint64		guc_hash[2];
 	Oid			role_id;
+	Oid			db_owner;
+	HeapTuple	dbtup;
 	uint32		flags;
 	uint32		nparams;
 	uint32		nschemas;
@@ -1741,6 +1784,17 @@ BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
 		return false;
 	if (!StmtPlanRequiresRevalidation(plansource))
 		return false;
+
+	/*
+	 * The database owner holds pg_database_owner, which planning-time
+	 * permission checks and row security see.  Read it before evicted_meta,
+	 * which invalidation callbacks may free during a catalog lookup.
+	 */
+	dbtup = SearchSysCache1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
+	if (!HeapTupleIsValid(dbtup))
+		return false;
+	db_owner = ((Form_pg_database) GETSTRUCT(dbtup))->datdba;
+	ReleaseSysCache(dbtup);
 
 	if (use_evicted_meta)
 	{
@@ -1786,7 +1840,7 @@ BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
 	if (!use_evicted_meta)
 		SharedPlanQueryHash(plansource);
 
-	need = sizeof(guc_hash) + sizeof(plansource->query_hash) + sizeof(Oid) + sizeof(int) + sizeof(uint32) * 7 +
+	need = sizeof(guc_hash) + sizeof(plansource->query_hash) + sizeof(Oid) * 2 + sizeof(int) + sizeof(uint32) * 7 +
 		(Size) nparams * sizeof(Oid) +
 		(Size) nschemas * sizeof(Oid) +
 		(Size) nrels * sizeof(Oid) +
@@ -1815,6 +1869,8 @@ BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
 	p += sizeof(plansource->query_hash);
 	memcpy(p, &role_id, sizeof(role_id));
 	p += sizeof(role_id);
+	memcpy(p, &db_owner, sizeof(db_owner));
+	p += sizeof(db_owner);
 	memcpy(p, &plansource->cursor_options, sizeof(plansource->cursor_options));
 	p += sizeof(plansource->cursor_options);
 	memcpy(p, &flags, sizeof(flags));
@@ -1926,8 +1982,12 @@ static bool
 SharedPlanDepsStillValid(const SharedPlanPayloadHeader *hdr,
 						 const SharedPlanDep *deps)
 {
-	if (hdr->depends_on_role &&
-		SharedCachePlanReadRoleEpoch() != hdr->plan_role_epoch)
+	/*
+	 * Every plan depends on role definitions: the planner checks EXECUTE when
+	 * it inlines or constant-folds a function, leaving nothing for the
+	 * executor to check.
+	 */
+	if (SharedCachePlanReadRoleEpoch() != hdr->plan_role_epoch)
 		return false;
 
 	for (uint16 i = 0; i < hdr->ndep; i++)
@@ -1982,7 +2042,6 @@ SharedPlanAdoptStmtLocations(CachedPlanSource *plansource, List *stmt_list)
 
 			pstmt->stmt_location = query->stmt_location;
 			pstmt->stmt_len = query->stmt_len;
-			pstmt->queryId = query->queryId;
 		}
 		return;
 	}
@@ -2002,6 +2061,9 @@ SharedPlanAdoptStmtLocations(CachedPlanSource *plansource, List *stmt_list)
 	{
 		PlannedStmt *pstmt = lfirst_node(PlannedStmt, lc);
 
+		/* Rule actions have no position in any statement string */
+		if (pstmt->stmt_location < 0)
+			continue;
 		pstmt->stmt_location = location;
 		pstmt->stmt_len = len;
 	}
@@ -2053,6 +2115,14 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 	deps = (const SharedPlanDep *) ((const char *) payload + sizeof(SharedPlanPayloadHeader));
 	flat_img = (const FlatNodeImage *) ((const char *) deps + deps_bytes);
 
+	for (uint16 i = 0; i < hdr->ndep; i++)
+	{
+		if (deps[i].bucket >= SHCACHE_PLAN_EPOCH_BUCKETS)
+		{
+			SharedCacheRejectHitInstall(handle);
+			return NULL;
+		}
+	}
 	if (!SharedPlanDepsStillValid(hdr, deps))
 	{
 		SharedCacheRejectHitInstall(handle);
@@ -2070,6 +2140,12 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 		bool		ps_still_valid;
 
 		plist = (List *) FlatNodeRestore(flat_img, hdr->flat_len, plan_context);
+		if (plist == NULL)
+		{
+			SharedCacheRejectHitInstall(handle);
+			MemoryContextDelete(plan_context);
+			return NULL;
+		}
 		SharedPlanAdoptStmtLocations(plansource, plist);
 		plan = (CachedPlan *) MemoryContextAlloc(plan_context, sizeof(CachedPlan));
 		plan->magic = CACHEDPLAN_MAGIC;
@@ -2252,7 +2328,7 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 	hdr->ndep = ndep;
 	hdr->depends_on_role = plan->dependsOnRole ? 1 : 0;
 	hdr->pad = 0;
-	hdr->plan_role_epoch = plan->dependsOnRole ? SharedCachePlanReadRoleEpoch() : 0;
+	hdr->plan_role_epoch = SharedCachePlanReadRoleEpoch();
 	hdr->generic_cost = generic_cost;
 	hdr->flat_len = (uint32) flat_len;
 	hdr->pad2 = 0;
@@ -2281,6 +2357,7 @@ TryFastGenericPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 				   QueryEnvironment *queryEnv)
 {
 	EvictedQueryMeta *meta = plansource->evicted_meta;
+	SearchPathMatcher search_path;
 	CachedPlan *plan;
 	char		key_stack[1024];
 	char	   *key_buf = NULL;
@@ -2302,9 +2379,19 @@ TryFastGenericPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 	if (choose_custom_plan(plansource, boundParams))
 		return NULL;
 
-	/* Verify search_path and RLS environment still match */
-	if (!SearchPathMatchesCurrentEnvironment(&meta->search_path))
+	/*
+	 * Verify search_path and RLS environment still match.  Matching may read
+	 * catalogs and run invalidation callbacks that free evicted_meta, so match
+	 * a copy and look the metadata up again.
+	 */
+	search_path = meta->search_path;
+	search_path.schemas = list_copy(search_path.schemas);
+	if (!SearchPathMatchesCurrentEnvironment(&search_path))
 		return NULL;
+	meta = plansource->evicted_meta;
+	if (meta == NULL)
+		return NULL;
+	meta->search_path.generation = search_path.generation;
 	if (plansource->dependsOnRLS &&
 		(plansource->rewriteRoleId != GetUserId() ||
 		 plansource->rewriteRowSecurity != row_security))
@@ -2602,8 +2689,20 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 			{
 				if (!customplan &&
 					unshareable_events == plan_cache_unshareable_events)
-					PublishSharedPlan(plansource, plan,
-									  plansource->generic_cost, &sh_handle);
+				{
+					PG_TRY();
+					{
+						PublishSharedPlan(plansource, plan,
+										  plansource->generic_cost,
+										  &sh_handle);
+					}
+					PG_CATCH();
+					{
+						SharedCacheAbortLoadOnError(&sh_handle);
+						PG_RE_THROW();
+					}
+					PG_END_TRY();
+				}
 				else
 					SharedCacheAbortLoad(&sh_handle);
 			}
@@ -3030,7 +3129,8 @@ bool
 CachedPlanIsValid(CachedPlanSource *plansource)
 {
 	Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
-	return plansource->is_valid;
+	/* a query tree dropped for memory was not invalidated */
+	return plansource->is_valid || plansource->evicted_meta != NULL;
 }
 
 /*
