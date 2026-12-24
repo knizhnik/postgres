@@ -5845,7 +5845,8 @@ ece_note_field_selection(Node *arg, eval_const_expressions_context *context)
 	if (context->estimate || exprType(arg) < FirstUnpinnedObjectId)
 		return;
 
-	if (IsA(arg, Var) && context->root != NULL)
+	if (IsA(arg, Var) && ((Var *) arg)->varlevelsup == 0 &&
+		context->root != NULL && context->root->parse != NULL)
 	{
 		int			varno = ((Var *) arg)->varno;
 		List	   *rtable = context->root->parse->rtable;
@@ -6735,6 +6736,14 @@ inline_sql_function_in_from(PlannerInfo *root,
 	}
 	else
 		functypclass = get_expr_result_type((Node *) fexpr, NULL, &rettupdesc);
+
+	/*
+	 * The columns of the result type are not recorded in the plan, and
+	 * check_sql_fn_retval() depends on them.
+	 */
+	if (functypclass == TYPEFUNC_COMPOSITE &&
+		fexpr->funcresulttype >= FirstUnpinnedObjectId)
+		plan_cache_unshareable_events++;
 
 	/*
 	 * The single command must be a plain SELECT.

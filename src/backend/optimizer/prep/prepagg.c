@@ -35,6 +35,7 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
+#include "access/transam.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_type.h"
 #include "nodes/nodeFuncs.h"
@@ -49,6 +50,7 @@
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/plancache.h"
 #include "utils/syscache.h"
 
 static bool preprocess_aggrefs_walker(Node *node, PlannerInfo *root);
@@ -512,7 +514,15 @@ find_compatible_trans(PlannerInfo *root, Aggref *newagg, bool shareable,
 		if (!initValueIsNull && !pertrans->initValueIsNull &&
 			datumIsEqual(initValue, pertrans->initValue,
 						 transtypeByVal, transtypeLen))
+		{
+			/*
+			 * The values may differ once a user type is altered, which the
+			 * plan does not record.
+			 */
+			if (aggtranstype >= FirstUnpinnedObjectId)
+				plan_cache_unshareable_events++;
 			return transno;
+		}
 	}
 	return -1;
 }

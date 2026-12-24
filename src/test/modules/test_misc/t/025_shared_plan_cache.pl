@@ -608,9 +608,9 @@ is($node->safe_psql('postgres', $greatest),
 	'1', 'replacing the comparison function changes the result');
 
 # Taking a field out of a composite value is simplified away if the type still
-# has that field.  Changing a type does not invalidate the plan, so it is not
-# shared, unless the type is that of a table in the query.  A dropped field reads
-# as NULL.
+# has that field.  Changing the attributes of a composite type does not
+# invalidate the plan, so it is not shared unless the value is a row of a table in
+# the query.  A dropped field reads as NULL.
 $node->safe_psql(
 	'postgres', q(
 CREATE TYPE spc_ct AS (a int, b int);
@@ -646,6 +646,68 @@ foreach my $case ([ 'ROW', '(ROW($1, 2)::spc_ct).a' ],
 	$node->safe_psql('postgres',
 		'DROP TYPE spc_ct; CREATE TYPE spc_ct AS (a int, b int)');
 }
+
+# Planning reads catalogs that the finished plan does not mention: the cast that
+# an inlined function applies to its result, the columns of the composite type a
+# set-returning function returns, and the initial values of two aggregates that
+# share a transition state.  Changing them must not leave a stale shared plan.
+$node->safe_psql(
+	'postgres', q(
+CREATE TYPE spc_src AS (x int);
+CREATE TYPE spc_dst AS (x int);
+CREATE FUNCTION spc_cast1(spc_src) RETURNS spc_dst LANGUAGE plpgsql IMMUTABLE
+  AS 'BEGIN RETURN ROW(($1).x + 1)::spc_dst; END';
+CREATE FUNCTION spc_cast2(spc_src) RETURNS spc_dst LANGUAGE plpgsql IMMUTABLE
+  AS 'BEGIN RETURN ROW(($1).x + 100)::spc_dst; END';
+CREATE CAST (spc_src AS spc_dst) WITH FUNCTION spc_cast1(spc_src) AS ASSIGNMENT;
+CREATE FUNCTION spc_conv(spc_src) RETURNS spc_dst LANGUAGE sql STABLE
+  RETURN $1;
+CREATE TYPE spc_ret AS (a int, b int);
+CREATE FUNCTION spc_srf(int) RETURNS SETOF spc_ret LANGUAGE sql STABLE
+  BEGIN ATOMIC SELECT $1, -1; END;
+CREATE TYPE spc_state AS (a int, b int);
+CREATE FUNCTION spc_sfunc(spc_state, int) RETURNS spc_state
+  LANGUAGE plpgsql AS 'BEGIN RETURN $1; END';
+CREATE FUNCTION spc_ffunc(spc_state) RETURNS text
+  LANGUAGE plpgsql AS 'BEGIN RETURN $1::text; END';
+CREATE AGGREGATE spc_agg1(int)
+  (SFUNC = spc_sfunc, STYPE = spc_state, FINALFUNC = spc_ffunc,
+   INITCOND = '(1,01)');
+CREATE AGGREGATE spc_agg2(int)
+  (SFUNC = spc_sfunc, STYPE = spc_state, FINALFUNC = spc_ffunc,
+   INITCOND = '(1,1)');
+));
+my $p_cast = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p(spc_src) AS SELECT spc_conv(\$1);\n"
+  . "EXECUTE p(ROW(5)::spc_src);\n";
+is($node->safe_psql('postgres', $p_cast), '(6)');
+$node->safe_psql(
+	'postgres', q(
+DROP CAST (spc_src AS spc_dst);
+CREATE CAST (spc_src AS spc_dst) WITH FUNCTION spc_cast2(spc_src) AS ASSIGNMENT;
+));
+is($node->safe_psql('postgres', $p_cast),
+	'(105)', 'plan with a replaced cast is not used');
+
+my $p_srf = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p(int) AS SELECT a FROM spc_srf(\$1);\n"
+  . "EXECUTE p(10);\n";
+is($node->safe_psql('postgres', $p_srf), '10');
+$node->safe_psql('postgres',
+	'ALTER TYPE spc_ret ALTER ATTRIBUTE b TYPE point');
+my ($srf_ret, $srf_out, $srf_err) = $node->psql('postgres', $p_srf);
+like($srf_err, qr/return type mismatch/,
+	'plan of a function whose result type changed is not used');
+
+my $p_agg = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p(int) AS SELECT spc_agg1(g), spc_agg2(g)"
+  . " FROM generate_series(1, \$1) g;\n"
+  . "EXECUTE p(1);\n";
+is($node->safe_psql('postgres', $p_agg), '(1,1)|(1,1)');
+$node->safe_psql('postgres',
+	'ALTER TYPE spc_state ALTER ATTRIBUTE b TYPE text');
+is($node->safe_psql('postgres', $p_agg),
+	'(1,01)|(1,1)', 'plan sharing an outdated aggregate state is not used');
 
 # A shared generic plan rejected on cost must not keep the locks that restoring
 # it took on every partition.

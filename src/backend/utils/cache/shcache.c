@@ -1565,6 +1565,7 @@ SharedCacheSyncInvalidations(void)
 					case OPEROID:
 					case AMOPOPID:
 					case AMPROCNUM:
+					case CASTSOURCETARGET:	/* casts in inlined functions */
 						/* Text search objects are folded into plan constants */
 					case TSCONFIGOID:
 					case TSCONFIGMAP:
