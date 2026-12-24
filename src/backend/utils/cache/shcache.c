@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
  *
  * shcache.c
- *	  Shared L2 catalog and relation metadata cache backed by DSA.
+ *	  Shared L2 cache for catalog and relation metadata and generic plans,
+ *	  backed by DSA.
  *
  * The backend-local caches (catcache.c, relcache.c and the PartitionDesc
  * built by partdesc.c) are the first level ("L1").  This module is a second
@@ -1558,8 +1559,10 @@ SharedCacheSyncInvalidations(void)
 					case FOREIGNDATAWRAPPEROID:
 					case OPEROID:
 					case AMOPOPID:
-					case TSCONFIGOID:	/* TS objects are folded into */
-					case TSCONFIGMAP:	/* plan constants */
+					case AMPROCNUM:
+						/* Text search objects are folded into plan constants */
+					case TSCONFIGOID:
+					case TSCONFIGMAP:
 					case TSDICTOID:
 					case TSPARSEROID:
 					case TSTEMPLATEOID:

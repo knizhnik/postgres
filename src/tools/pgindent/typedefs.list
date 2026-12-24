@@ -386,6 +386,7 @@ CHKVAL
 CIEN_context
 CIRCLE
 CMPDAffix
+CollectLocksContext
 CONTEXT
 COP
 CRITICAL_SECTION
@@ -726,6 +727,7 @@ EOM_get_flat_size_method
 EPQState
 EState
 EStatus
+EvictedRelLock
 EVP_CIPHER
 EVP_CIPHER_CTX
 EVP_MD

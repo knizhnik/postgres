@@ -2773,8 +2773,8 @@
 },
 
 { name => 'shared_cache_max_size', type => 'int', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
-  short_desc => 'Sets a soft limit on the size of the catalog and relation cache shared by all backends.',
-  long_desc => 'Backends copy catalog tuples and relation descriptors from this shared memory cache when they miss in their own caches. 0 disables the shared cache.',
+  short_desc => 'Sets a soft limit on the size of the cache shared by all backends for catalog data, relation data and generic plans.',
+  long_desc => 'Backends copy catalog tuples, relation descriptors and generic plans from this shared memory cache when they miss in their own caches. 0 disables the shared cache.',
   flags => 'GUC_UNIT_KB',
   variable => 'shared_cache_max_size',
   boot_val => '0',
@@ -2810,8 +2810,8 @@
 },
 
 { name => 'shared_plan_cache', type => 'bool', context => 'PGC_USERSET', group => 'RESOURCES_MEM',
-  short_desc => 'Enables sharing generic cached query plans via the shared L2 cache.',
-  long_desc => 'Takes effect only when shared_cache_max_size is greater than zero.',
+  short_desc => 'Enables sharing generic cached query plans between backends.',
+  long_desc => 'Plans are kept in the shared cache, so this takes effect only when shared_cache_max_size is greater than zero.',
   variable => 'shared_plan_cache',
   boot_val => 'true',
 },

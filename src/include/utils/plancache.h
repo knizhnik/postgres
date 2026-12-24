@@ -39,8 +39,10 @@ typedef enum
 extern PGDLLIMPORT int plan_cache_mode;
 extern PGDLLIMPORT int plan_cache_max_size;
 extern PGDLLIMPORT bool shared_plan_cache;
-/* no shared plan lookup or publishing while this is non-zero */
+
+/* No shared plan lookup or publishing while this is non-zero */
 extern PGDLLIMPORT int plan_cache_explain_depth;
+
 /*
  * Advanced when the plan being built must not be shared: it is valid
  * only for this backend's snapshot, or depends on something it does not record
@@ -162,12 +164,13 @@ typedef struct CachedPlanSource
 	dlist_node	lru_node;		/* link in LRU list, while bytes are counted */
 	Size		gplan_bytes;	/* accounted gplan->context bytes */
 	Size		query_bytes;	/* accounted query_context bytes */
-	int			active_depth;	/* builds in progress; not evicted while > 0 */
+	int			active_depth;	/* analysis or planning in progress */
 
 	/*
 	 * Dependencies of a query tree dropped for memory: is_valid is false, but
-	 * nothing has invalidated the statement.  Optional; without it (sharing
-	 * off, parser hooks, out of memory) the statement is treated as invalid.
+	 * nothing has invalidated the statement.  Kept while the generic plan is,
+	 * and after that only if plans are shared.  Without it the statement is
+	 * treated as invalid.
 	 */
 	struct EvictedQueryMeta *evicted_meta;
 	/* fingerprint of query_list, computed when first needed for sharing */

@@ -22,6 +22,7 @@
 #include "access/parallel.h"
 #include "access/sysattr.h"
 #include "access/table.h"
+#include "access/transam.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_proc.h"
@@ -61,6 +62,7 @@
 #include "utils/acl.h"
 #include "utils/backend_status.h"
 #include "utils/lsyscache.h"
+#include "utils/plancache.h"
 #include "utils/rel.h"
 #include "utils/selfuncs.h"
 
@@ -6140,6 +6142,7 @@ optimize_window_clauses(PlannerInfo *root, WindowFuncLists *wflists)
 		WindowClause *wc = lfirst_node(WindowClause, lc);
 		ListCell   *lc2;
 		int			optimizedFrameOptions = 0;
+		bool		extension_support = false;
 
 		Assert(wc->winref <= wflists->maxWinRef);
 
@@ -6177,6 +6180,9 @@ optimize_window_clauses(PlannerInfo *root, WindowFuncLists *wflists)
 			if (res == NULL)
 				break;
 
+			if (prosupport >= FirstUnpinnedObjectId)
+				extension_support = true;
+
 			/*
 			 * Save these frameOptions for the first WindowFunc for this
 			 * WindowClause.
@@ -6197,6 +6203,10 @@ optimize_window_clauses(PlannerInfo *root, WindowFuncLists *wflists)
 		if (lc2 == NULL && wc->frameOptions != optimizedFrameOptions)
 		{
 			ListCell   *lc3;
+
+			/* What an extension's support function read is not recorded */
+			if (extension_support)
+				plan_cache_unshareable_events++;
 
 			/* apply the new frame options */
 			wc->frameOptions = optimizedFrameOptions;

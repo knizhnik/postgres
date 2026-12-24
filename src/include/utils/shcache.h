@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
  *
  * shcache.h
- *	  Shared L2 catalog and relation metadata cache backed by DSA.
+ *	  Shared L2 cache for catalog and relation metadata and generic plans,
+ *	  backed by DSA.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California

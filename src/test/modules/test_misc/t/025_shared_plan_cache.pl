@@ -140,7 +140,8 @@ like($exp_reset, qr/Index Scan/, 'SET+RESET returns to Index Scan');
 my ($h_g3, $m_g3) = plan_stats();
 cmp_ok($h_g3, '>', $h_g2, 'SET+RESET matched default GUC hash and hit L2');
 
-# Non-GUC_EXPLAIN setting (TimeZone) must isolate plans with folded constants.
+# TimeZone decides what a timestamptz literal means, so sessions with
+# different zones must not share the plan.
 my $tz_utc = $node->safe_psql(
 	'postgres', q(
 SET TimeZone = 'UTC';
@@ -155,7 +156,9 @@ SET plan_cache_mode = force_generic_plan;
 PREPARE p_tz AS SELECT ('2026-06-01 12:00:00'::timestamptz)::text;
 EXECUTE p_tz;
 ));
-isnt($tz_utc, $tz_ny, 'TimeZone change isolates shared plan cache keys');
+is($tz_utc, '2026-06-01 12:00:00+00', 'literal read in UTC');
+is($tz_ny, '2026-06-01 12:00:00-04',
+	'TimeZone change isolates shared plan cache keys');
 
 # 4. DDL invalidation: CREATE INDEX / DROP INDEX / ALTER TABLE / CREATE OR REPLACE FUNCTION.
 $node->safe_psql(
@@ -382,20 +385,21 @@ for my $i (1 .. 25)
 	$ev_sess->query_safe("EXECUTE p_fill_$i(1)");
 }
 
-# Confirm CachedPlanQuery was evicted and re-executing p_evm_tbl hits L2
-# without recreating a CachedPlanQuery for it.
-my $qc_before = $ev_sess->query_safe(
-	"SELECT count(*) FROM pg_backend_memory_contexts WHERE name = 'CachedPlanQuery' AND ident LIKE '%evm_t%'"
-);
-is($qc_before, '0', 'p_evm_tbl query_context was evicted under 64kB limit');
+# Executing it over the protocol must not rebuild its query tree.  SQL EXECUTE
+# would, to describe its result.  With the limit lifted nothing is evicted, so
+# a rebuilt tree shows up as one more CachedPlanQuery context.
+my $trees =
+  "SELECT count(*) FROM pg_backend_memory_contexts WHERE name = 'CachedPlanQuery'";
+$ev_sess->query_safe("SET plan_cache_max_size = 0");
+my $trees_before = $ev_sess->query_safe($trees);
 my ($hm0, $mm0) = plan_stats();
-is($ev_sess->query_safe("EXECUTE p_evm_tbl(1)"), 'orig', 'p_evm_tbl fast-path hit after eviction');
+is($ev_sess->query_safe("\\bind_named p_evm_tbl 1 \\g"),
+	'orig', 'p_evm_tbl fast-path hit after eviction');
 my ($hm1, $mm1) = plan_stats();
 cmp_ok($hm1, '>', $hm0, 'p_evm_tbl hit shared plan L2 via EvictedQueryMeta fast path');
-my $qc_after = $ev_sess->query_safe(
-	"SELECT count(*) FROM pg_backend_memory_contexts WHERE name = 'CachedPlanQuery' AND ident LIKE '%evm_t%'"
-);
-is($qc_after, '0', 'p_evm_tbl skipped RevalidateCachedQuery (no CachedPlanQuery recreated)');
+is($ev_sess->query_safe($trees), $trees_before,
+	'p_evm_tbl skipped RevalidateCachedQuery');
+$ev_sess->query_safe("SET plan_cache_max_size = '64kB'");
 
 # Re-evict p_evm_tbl and verify DDL (ALTER TABLE) invalidates evicted_meta.
 for my $i (1 .. 15)
@@ -403,35 +407,29 @@ for my $i (1 .. 15)
 	$ev_sess->query_safe("EXECUTE p_fill_$i(1)");
 }
 $node->safe_psql('postgres', "ALTER TABLE evm_t RENAME COLUMN v TO v2");
-my $ddl_err = $ev_sess->query_safe(q(
-DO $$
-BEGIN
-    EXECUTE 'EXECUTE p_evm_tbl(1)';
-    RAISE EXCEPTION 'expected undefined_column';
-EXCEPTION WHEN undefined_column THEN
-    NULL;
-END $$;
-SELECT 'invalidated_ok';
-));
-is($ddl_err, 'invalidated_ok',
+$ev_sess->query_safe("\\unset ON_ERROR_STOP");
+$ev_sess->query("\\bind_named p_evm_tbl 1 \\g");
+like($ev_sess->{stderr}, qr/column "v" does not exist/,
 	'ALTER TABLE RENAME COLUMN invalidated EvictedQueryMeta');
+$ev_sess->{stderr} = '';
+$ev_sess->query_safe("\\set ON_ERROR_STOP 1");
 
 # Verify function replacement invalidates evicted_meta.
 $node->safe_psql('postgres',
 	"CREATE OR REPLACE FUNCTION evm_fn(int) RETURNS int LANGUAGE sql AS 'SELECT \$1 + 100'");
-is($ev_sess->query_safe("EXECUTE p_evm_fn(5)"), '105',
+is($ev_sess->query_safe("\\bind_named p_evm_fn 5 \\g"), '105',
 	'CREATE OR REPLACE FUNCTION invalidated EvictedQueryMeta');
 
 # Verify search_path change bypasses evicted_meta.
 $ev_sess->query_safe("SET search_path = s2, public");
-is($ev_sess->query_safe("EXECUTE p_evm_sp(1)"), 'from_s2',
+is($ev_sess->query_safe("\\bind_named p_evm_sp 1 \\g"), 'from_s2',
 	'SET search_path bypassed EvictedQueryMeta');
 
 # Verify CREATE TEMP TABLE shadowing bypasses evicted_meta.
 $ev_sess->query_safe("SET search_path = s1, public");
 $ev_sess->query_safe("CREATE TEMP TABLE shadow (id int, tag text)");
 $ev_sess->query_safe("INSERT INTO shadow VALUES (1, 'from_temp_evm')");
-is($ev_sess->query_safe("EXECUTE p_evm_sp(1)"), 'from_temp_evm',
+is($ev_sess->query_safe("\\bind_named p_evm_sp 1 \\g"), 'from_temp_evm',
 	'CREATE TEMP TABLE bypassed EvictedQueryMeta');
 
 $ev_sess->quit;
@@ -627,6 +625,53 @@ is( $node->safe_psql(
 	'rejected shared plan leaves no partition locked');
 cmp_ok($node->safe_psql('postgres', $hits),
 	'>', $before, 'the generic plan was restored from the shared cache');
+
+# An operator family's support functions are looked up while planning.
+$node->safe_psql(
+	'postgres', q(
+CREATE TABLE spc_am (k int);
+CREATE OPERATOR FAMILY spc_fam USING btree;
+));
+my $am = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_am AS SELECT count(*) FROM spc_am;\n"
+  . "EXECUTE p_am;\n";
+$node->safe_psql('postgres', $am);
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $am);
+cmp_ok($node->safe_psql('postgres', $hits), '>', $before, 'plan is shared');
+$node->safe_psql('postgres',
+	'ALTER OPERATOR FAMILY spc_fam USING btree '
+	  . 'ADD FUNCTION 1 (int4, int8) btint48cmp(int4, int8)');
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $am);
+is($node->safe_psql('postgres', $hits),
+	$before, 'operator family change discards shared plans');
+
+# A statement whose query tree was evicted still locks every relation that
+# planning would, including one its plan does not reference.
+$node->safe_psql('postgres',
+	'CREATE TABLE spc_lk (k int); CREATE TABLE spc_lk_unused (k int)');
+my $holder = $node->background_psql('postgres');
+my $evicted = $node->background_psql('postgres', on_error_stop => 0);
+$evicted->query_safe("SET plan_cache_mode = force_generic_plan");
+$evicted->query_safe("SET plan_cache_max_size = '1kB'");
+$evicted->query_safe(
+	"PREPARE p_lk AS WITH unused AS (SELECT * FROM spc_lk_unused) "
+	  . "SELECT count(*) FROM spc_lk");
+$evicted->query_safe("EXECUTE p_lk");
+$evicted->query_safe("PREPARE p_push AS SELECT count(*) FROM spc_am");
+$evicted->query_safe("EXECUTE p_push");
+$holder->query_safe("BEGIN; LOCK TABLE spc_lk_unused");
+$evicted->query_safe("SET lock_timeout = '200ms'");
+$evicted->query("\\bind_named p_lk \\g");
+like($evicted->{stderr}, qr/lock timeout/,
+	'evicted statement waits for a lock on an unreferenced relation');
+$evicted->{stderr} = '';
+$holder->query_safe('COMMIT');
+is($evicted->query_safe("\\bind_named p_lk \\g"),
+	'0', 'and runs once it is released');
+$holder->quit;
+$evicted->quit;
 
 # A backend that may use an index with broken HOT chains must not share its
 # plan with one whose snapshot is too old to use that index.  Both sessions

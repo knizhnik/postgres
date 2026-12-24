@@ -17,6 +17,7 @@
 #include <limits.h>
 
 #include "access/nbtree.h"
+#include "access/transam.h"
 #include "catalog/pg_constraint.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
@@ -37,6 +38,7 @@
 #include "rewrite/rewriteManip.h"
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
+#include "utils/plancache.h"
 #include "utils/selfuncs.h"
 #include "utils/typcache.h"
 
@@ -3231,6 +3233,10 @@ init_grouping_targets(PlannerInfo *root, RelOptInfo *rel,
 												   exprCollation((Node *) expr),
 												   ObjectIdGetDatum(tce->btree_opintype))))
 				return false;
+
+			/* What an extension's function read is not recorded */
+			if (equalimageproc >= FirstUnpinnedObjectId)
+				plan_cache_unshareable_events++;
 
 			/* Create the SortGroupClause. */
 			sgc = makeNode(SortGroupClause);

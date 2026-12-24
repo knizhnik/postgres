@@ -16,6 +16,7 @@
 
 #include "access/nbtree.h"
 #include "access/sysattr.h"
+#include "access/transam.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_type.h"
 #include "nodes/makefuncs.h"
@@ -33,6 +34,7 @@
 #include "parser/analyze.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/lsyscache.h"
+#include "utils/plancache.h"
 #include "utils/rel.h"
 #include "utils/typcache.h"
 
@@ -935,6 +937,10 @@ create_grouping_expr_infos(PlannerInfo *root)
 											   exprCollation((Node *) tle->expr),
 											   ObjectIdGetDatum(tce->btree_opintype))))
 			return;
+
+		/* What an extension's function read is not recorded */
+		if (equalimageproc >= FirstUnpinnedObjectId)
+			plan_cache_unshareable_events++;
 
 		exprs = lappend(exprs, tle->expr);
 		sortgrouprefs = lappend_int(sortgrouprefs, tle->ressortgroupref);

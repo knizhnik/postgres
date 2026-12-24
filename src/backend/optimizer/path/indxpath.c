@@ -34,6 +34,7 @@
 #include "optimizer/prep.h"
 #include "optimizer/restrictinfo.h"
 #include "utils/lsyscache.h"
+#include "utils/plancache.h"
 #include "utils/selfuncs.h"
 
 
@@ -3099,6 +3100,10 @@ get_index_clause_from_support(PlannerInfo *root,
 		IndexClause *iclause = makeNode(IndexClause);
 		List	   *indexquals = NIL;
 		ListCell   *lc;
+
+		/* What an extension's support function read is not recorded */
+		if (prosupport >= FirstUnpinnedObjectId)
+			plan_cache_unshareable_events++;
 
 		/*
 		 * The support function API says it should just give back bare
