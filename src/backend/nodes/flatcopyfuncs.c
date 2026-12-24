@@ -25,10 +25,12 @@
 
 #include "postgres.h"
 
+#include "access/transam.h"
 #include "catalog/pg_type.h"
 #include "miscadmin.h"
 #include "nodes/bitmapset.h"
 #include "nodes/flatcopy.h"
+#include "nodes/nodeFuncs.h"
 #include "nodes/nodes.h"
 #include "nodes/pg_list.h"
 #include "utils/datum.h"
@@ -64,6 +66,9 @@ typedef struct FlatCopyState
 								 * chunks */
 	uint32		nrelocs;
 	uint32		reloc_cap;
+
+	List	   *user_types;		/* user-defined types of expressions */
+	MemoryContext user_types_ctx;
 
 	bool		unsupported;	/* tree cannot be moved between backends, or
 								 * is too large */
@@ -504,6 +509,59 @@ flat_list_copy(const List *oldlist, bool deep)
 	return newlist;
 }
 
+/*
+ * Remember the type of an expression, if user-defined.  Nodes that always
+ * have a built-in type or the type of an argument need not be listed.
+ */
+static void
+flat_note_type(const Node *node)
+{
+	Oid			typid;
+	MemoryContext oldcxt;
+
+	switch (nodeTag(node))
+	{
+		case T_Var:
+		case T_Const:
+		case T_Param:
+		case T_Aggref:
+		case T_WindowFunc:
+		case T_SubscriptingRef:
+		case T_FuncExpr:
+		case T_OpExpr:
+		case T_SubPlan:
+		case T_FieldSelect:
+		case T_FieldStore:
+		case T_RelabelType:
+		case T_CoerceViaIO:
+		case T_ArrayCoerceExpr:
+		case T_ConvertRowtypeExpr:
+		case T_CaseExpr:
+		case T_CaseTestExpr:
+		case T_ArrayExpr:
+		case T_RowExpr:
+		case T_CoalesceExpr:
+		case T_MinMaxExpr:
+		case T_JsonConstructorExpr:
+		case T_JsonExpr:
+		case T_CoerceToDomain:
+		case T_CoerceToDomainValue:
+		case T_SetToDefault:
+			typid = exprType(node);
+			break;
+		default:
+			return;
+	}
+
+	if (typid < FirstUnpinnedObjectId)
+		return;
+
+	oldcxt = MemoryContextSwitchTo(flat_state->user_types_ctx);
+	flat_state->user_types = list_append_unique_oid(flat_state->user_types,
+													typid);
+	MemoryContextSwitchTo(oldcxt);
+}
+
 static void *
 flat_copyObject(const void *from)
 {
@@ -537,6 +595,8 @@ flat_copyObject(const void *from)
 		flat_state->unsupported = true;
 		return NULL;
 	}
+
+	flat_note_type((const Node *) from);
 
 	switch (tag)
 	{
@@ -595,9 +655,13 @@ flat_ptr_to_offset(const FlatCopyState *st, const void *ptr)
  *		unsupported node, an anonymous record constant or an external TOAST
  *		pointer, or exceeds max_bytes (0, and anything above 64MB, means
  *		64MB).
+ *
+ *		*user_types is set to a list of the user-defined types that the
+ *		expressions in the tree have.
  */
 FlatNodeImage *
-FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len)
+FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len,
+				  List **user_types)
 {
 	FlatCopyState st;
 	FlatCopyState *prev_state = flat_state;
@@ -608,6 +672,7 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len)
 	Size		img_len;
 	FlatNodeImage *img = NULL;
 
+	*user_types = NIL;
 	if (root == NULL)
 		return NULL;
 
@@ -621,6 +686,7 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len)
 
 	memset(&st, 0, sizeof(st));
 	st.max_bytes = max_bytes;
+	st.user_types_ctx = caller_ctx;
 
 	PG_TRY();
 	{
@@ -681,6 +747,7 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len)
 
 				if (out_len != NULL)
 					*out_len = img_len;
+				*user_types = st.user_types;
 			}
 		}
 	}

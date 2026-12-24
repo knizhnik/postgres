@@ -822,6 +822,66 @@ is($node->safe_psql('postgres', $p_one), '10');
 cmp_ok($node->safe_psql('postgres', $hits),
 	'>', $before, 'plan with a function that is not inlined is shared');
 
+# A plan depends on the columns of the composite types it uses, also of nested
+# ones: they decide whether the type can be hashed or sorted, and a function
+# scan returns all of them.
+$node->safe_psql(
+	'postgres', q(
+CREATE TYPE spc_in AS (a int, b int);
+CREATE TYPE spc_out AS (x spc_in);
+CREATE DOMAIN spc_dom AS spc_in;
+CREATE TABLE spc_rowt (a int, b int);
+CREATE TABLE spc_j (id int, c spc_in, n spc_out, d spc_dom, r spc_rowt);
+INSERT INTO spc_j SELECT g, ROW(g, g)::spc_in, ROW(ROW(g, g)::spc_in)::spc_out,
+  ROW(g, g)::spc_in, ROW(g, g)::spc_rowt FROM generate_series(1, 1000) g;
+ANALYZE spc_j;
+CREATE FUNCTION spc_join() RETURNS SETOF bigint LANGUAGE sql STABLE
+  BEGIN ATOMIC SELECT count(*) FROM spc_j x JOIN spc_j y ON x.c = y.c; END;
+CREATE TYPE spc_fr AS (a int, b int);
+CREATE FUNCTION spc_fscan(int) RETURNS SETOF spc_fr LANGUAGE plpgsql
+  AS 'DECLARE r spc_fr; BEGIN r.a := $1; RETURN NEXT r; END';
+));
+my $add = 'ALTER TYPE spc_in ADD ATTRIBUTE h bit(3)';
+my $del = 'ALTER TYPE spc_in DROP ATTRIBUTE h';
+my $join = 'SELECT count(*) FROM spc_j x JOIN spc_j y ON';
+foreach my $case (
+	[ 'hash join', "$join x.c = y.c", '1000', $add, $del ],
+	[ 'nested type', "$join x.n = y.n", '1000', $add, $del ],
+	[ 'domain', "$join x.d = y.d", '1000', $add, $del ],
+	[ 'array', "$join ARRAY[x.c] = ARRAY[y.c]", '1000', $add, $del ],
+	[ 'inlined function', 'SELECT * FROM spc_join()', '1000', $add, $del ],
+	[
+		'table row',
+		"$join x.r = y.r",
+		'1000',
+		'ALTER TABLE spc_rowt ADD COLUMN h bit(3)',
+		'ALTER TABLE spc_rowt DROP COLUMN h'
+	],
+	[
+		'function scan',
+		'SELECT sum(a) FROM spc_fscan(3)',
+		'3',
+		'ALTER TYPE spc_fr ALTER ATTRIBUTE b TYPE text',
+		'DROP FUNCTION spc_fscan'
+	])
+{
+	my ($what, $query, $expected, $ddl, $undo) = @$case;
+	my $sql = "SET plan_cache_mode = force_generic_plan;\n"
+	  . "SET enable_mergejoin = off;\n"
+	  . "PREPARE p AS $query;\n"
+	  . "EXECUTE p;\n";
+	$node->safe_psql('postgres', $sql);
+	$before = $node->safe_psql('postgres', $hits);
+	is($node->safe_psql('postgres', $sql), $expected);
+	cmp_ok($node->safe_psql('postgres', $hits),
+		'>', $before, "$what: plan using a composite type is shared");
+	$node->safe_psql('postgres', $ddl);
+	my ($ret, $out, $err) = $node->psql('postgres', $sql);
+	is($out, $expected, "$what: changing the type discards the plan")
+	  or diag($err);
+	$node->safe_psql('postgres', $undo);
+}
+
 # A shared generic plan rejected on cost must not keep the locks that restoring
 # it took on every partition.
 $node->safe_psql(

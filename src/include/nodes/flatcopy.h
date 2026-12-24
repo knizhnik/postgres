@@ -18,6 +18,7 @@
 #ifndef FLATCOPY_H
 #define FLATCOPY_H
 
+#include "nodes/pg_list.h"
 #include "utils/palloc.h"
 
 #define FLAT_NODE_IMAGE_MAGIC	0x464C4E44	/* "FLND" */
@@ -40,7 +41,7 @@ StaticAssertDecl(sizeof(FlatNodeImage) == MAXALIGN(sizeof(FlatNodeImage)),
 				 "FlatNodeImage header must be MAXALIGN'd");
 
 extern FlatNodeImage *FlatNodeSerialize(const void *root, Size max_bytes,
-										Size *out_len);
+										Size *out_len, List **user_types);
 extern void *FlatNodeRestore(const FlatNodeImage *img, Size img_len,
 							 MemoryContext target_ctx);
 

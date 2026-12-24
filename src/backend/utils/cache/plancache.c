@@ -69,7 +69,9 @@
 #include "access/htup_details.h"
 #include "access/transam.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_database.h"
+#include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
@@ -84,6 +86,7 @@
 #include "utils/acl.h"
 #include "utils/guc.h"
 #include "utils/inval.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
 #include "utils/rls.h"
@@ -2372,6 +2375,78 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 }
 
 /*
+ * Add the types that the given types are made of: array elements, base types
+ * of domains, subtypes of ranges and columns of composite types.  *relids gets
+ * the relations of the composite types.
+ *
+ * Returns false if a type no longer exists.
+ */
+static bool
+SharedPlanExpandTypes(List **types, List **relids)
+{
+	/* The list grows while we scan it */
+	for (int i = 0; i < list_length(*types); i++)
+	{
+		Oid			typid = list_nth_oid(*types, i);
+		HeapTuple	tup;
+		Form_pg_type typform;
+		Oid			part = InvalidOid;
+		Oid			relid = InvalidOid;
+		int			natts;
+
+		tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(typid));
+		if (!HeapTupleIsValid(tup))
+			return false;
+		typform = (Form_pg_type) GETSTRUCT(tup);
+		switch (typform->typtype)
+		{
+			case TYPTYPE_DOMAIN:
+				part = typform->typbasetype;
+				break;
+			case TYPTYPE_RANGE:
+				part = get_range_subtype(typid);
+				break;
+			case TYPTYPE_MULTIRANGE:
+				part = get_multirange_range(typid);
+				break;
+			case TYPTYPE_COMPOSITE:
+				relid = typform->typrelid;
+				break;
+			default:
+				part = typform->typelem;
+				break;
+		}
+		ReleaseSysCache(tup);
+
+		if (part >= FirstUnpinnedObjectId)
+			*types = list_append_unique_oid(*types, part);
+		if (!OidIsValid(relid))
+			continue;
+
+		*relids = lappend_oid(*relids, relid);
+		tup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+		if (!HeapTupleIsValid(tup))
+			return false;
+		natts = ((Form_pg_class) GETSTRUCT(tup))->relnatts;
+		ReleaseSysCache(tup);
+
+		for (int attno = 1; attno <= natts; attno++)
+		{
+			tup = SearchSysCache2(ATTNUM, ObjectIdGetDatum(relid),
+								  Int16GetDatum(attno));
+			if (!HeapTupleIsValid(tup))
+				return false;
+			/* zero if the column is dropped */
+			part = ((Form_pg_attribute) GETSTRUCT(tup))->atttypid;
+			ReleaseSysCache(tup);
+			if (part >= FirstUnpinnedObjectId)
+				*types = list_append_unique_oid(*types, part);
+		}
+	}
+	return true;
+}
+
+/*
  * Serialize and publish a newly built generic CachedPlan to the shared L2 cache.
  */
 static void
@@ -2390,6 +2465,8 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 	Size		total_len;
 	char	   *payload;
 	SharedPlanPayloadHeader *hdr;
+	List	   *user_types;
+	List	   *type_relids = NIL;
 
 	/*
 	 * A query tree revalidated since the key was built (has_query_hash is
@@ -2412,9 +2489,16 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 	}
 	max_flat -= sizeof(SharedPlanPayloadHeader);
 
-	flat_img = FlatNodeSerialize(plan->stmt_list, max_flat, &flat_len);
+	flat_img = FlatNodeSerialize(plan->stmt_list, max_flat, &flat_len,
+								 &user_types);
 	if (flat_img == NULL)
 	{
+		SharedCacheAbortLoad(handle);
+		return;
+	}
+	if (!SharedPlanExpandTypes(&user_types, &type_relids))
+	{
+		pfree(flat_img);
 		SharedCacheAbortLoad(handle);
 		return;
 	}
@@ -2443,6 +2527,21 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 														item->hashValue),
 							   seen, deps, &ndep);
 	}
+
+	/*
+	 * The planner relies on properties of types that the plan does not
+	 * record, such as the columns of a composite type and whether all of them
+	 * can be hashed.  Changing a composite type only invalidates its
+	 * relation.
+	 */
+	foreach(lc, user_types)
+		SharedPlanAddDepBucket(SharedCachePlanObjBucket(MyDatabaseId, TYPEOID,
+														GetSysCacheHashValue1(TYPEOID,
+																			  ObjectIdGetDatum(lfirst_oid(lc)))),
+							   seen, deps, &ndep);
+	foreach(lc, type_relids)
+		SharedPlanAddDepBucket(SharedCachePlanRelBucket(lfirst_oid(lc)),
+							   seen, deps, &ndep);
 
 	/* Also depend on result column types, in case neither list names one */
 	if (plansource->resultDesc != NULL)
