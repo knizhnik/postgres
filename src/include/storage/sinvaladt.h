@@ -33,6 +33,7 @@ extern void SIInsertDataEntries(const SharedInvalidationMessage *data, int n);
 extern int	SIGetDataEntries(SharedInvalidationMessage *data, int datasize);
 extern void SICleanupQueue(bool callerHasWriteLock, int minFree);
 
+/* shared L2 cache sinval cursor and sequence helpers */
 extern bool SharedInvalidHasPendingMessages(void);
 extern uint64 SharedInvalidGetTotalSeq(void);
 extern void SharedInvalidBumpTotalSeq(void);

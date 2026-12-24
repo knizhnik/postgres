@@ -170,8 +170,12 @@ typedef struct SISeg
 	pg_atomic_uint32 maxMsgNum; /* next message number to be assigned */
 	uint32		nextThreshold;	/* # of messages to call SICleanupQueue */
 	uint32		shcacheNextMsgNum;	/* next message for shared L2 cache */
-	bool		shcacheResetState;	/* shared L2 cache needs epoch reset */
-	pg_atomic_uint64 totalMsgSeq;	/* monotonic count of inserted messages */
+	bool		shcacheResetState;	/* L2 cursor invalid/detached; force
+									 * global_epoch bump on resume and do not
+									 * hold back minMsgNum */
+	pg_atomic_uint64 totalMsgSeq;	/* inserted msgs + out-of-band
+									 * SharedInvalidBumpTotalSeq() and
+									 * SIForceAllBackendsReset() bumps */
 
 	/*
 	 * Circular buffer holding shared-inval messages
@@ -796,7 +800,9 @@ SharedInvalidHasPendingMessages(void)
 
 /*
  * SharedInvalidGetTotalSeq
- *		Monotonic sequence counter of all sinval messages ever inserted.
+ *		Monotonic sequence of inserted sinval messages plus out-of-band bumps
+ *		(SharedInvalidBumpTotalSeq() and SIForceAllBackendsReset()) that block
+ *		L2 publication.
  */
 uint64
 SharedInvalidGetTotalSeq(void)
@@ -851,7 +857,7 @@ SharedInvalidNeedsShCacheDrain(void)
  * Caller MUST serialize calls with its own exclusive LWLock.
  *
  * Returns 0 if caught up, >0 count of messages copied to data[], or -1 if
- * the queue wrapped past shcacheNextMsgNum and L2 must bump its reset epoch.
+ * the queue wrapped past shcacheNextMsgNum and L2 must bump global_epoch.
  */
 int
 SIGetSharedCacheEntries(SharedInvalidationMessage *data, int datasize)

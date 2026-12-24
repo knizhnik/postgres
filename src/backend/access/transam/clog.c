@@ -1000,6 +1000,7 @@ TruncateCLOG(TransactionId oldestXact, Oid oldestxid_datoid)
 	 * pages.
 	 */
 	AdvanceOldestClogXid(oldestXact);
+	/* bound stale rd_indextuple xmin (indcheckxmin) across CLOG truncation */
 	SharedCacheInvalidateAll();
 
 	/*
@@ -1104,6 +1105,11 @@ clog_redo(XLogReaderState *record)
 		memcpy(&xlrec, XLogRecGetData(record), sizeof(xl_clog_truncate));
 
 		AdvanceOldestClogXid(xlrec.oldestXact);
+
+		/*
+		 * bound stale rd_indextuple xmin (indcheckxmin) across CLOG
+		 * truncation
+		 */
 		SharedCacheInvalidateAll();
 
 		SimpleLruTruncate(XactCtl, xlrec.pageno);

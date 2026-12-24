@@ -6855,6 +6855,7 @@ heap_inplace_update_and_unlock(Relation relation,
 	}
 
 	{
+		/* guard inval gap across inplace update */
 		bool		has_inval_gap = HasPendingInplaceInvalidations();
 
 		if (has_inval_gap)

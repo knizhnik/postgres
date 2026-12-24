@@ -483,6 +483,7 @@ InitProcess(void)
 	/* databaseId and roleId will be filled in later */
 	MyProc->databaseId = InvalidOid;
 	MyProc->roleId = InvalidOid;
+	/* initialize MyProc's shared-cache inval gap depth */
 	MyProc->shcacheInvalGapDepth = 0;
 	MyProc->tempNamespaceId = InvalidOid;
 	MyProc->backendType = MyBackendType;
@@ -692,6 +693,7 @@ InitAuxiliaryProcess(void)
 	MyProc->delayChkptFlags = 0;
 	MyProc->statusFlags = 0;
 	MyProc->lwWaiting = LW_WS_NOT_WAITING;
+	/* initialize MyProc's shared-cache inval gap depth */
 	MyProc->shcacheInvalGapDepth = 0;
 	MyProc->lwWaitMode = 0;
 	MyProc->waitLock = NULL;
@@ -967,7 +969,7 @@ ProcKill(int code, Datum arg)
 	/* Cancel any pending condition variable sleep, too */
 	ConditionVariableCancelSleep();
 
-	/* Release any shared-cache commit-to-invalidation gap owned by MyProc */
+	/* release any shared-cache inval gap owned by MyProc */
 	SharedCacheProcExitCleanup();
 
 	/*
@@ -1111,7 +1113,7 @@ AuxiliaryProcKill(int code, Datum arg)
 	/* Cancel any pending condition variable sleep, too */
 	ConditionVariableCancelSleep();
 
-	/* Release any shared-cache commit-to-invalidation gap owned by MyProc */
+	/* release any shared-cache inval gap owned by MyProc */
 	SharedCacheProcExitCleanup();
 
 	/* look at the equivalent ProcKill() code for comments */
