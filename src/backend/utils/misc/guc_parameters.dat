@@ -2809,11 +2809,11 @@
   options => 'shared_memory_options',
 },
 
-{ name => 'shared_plan_cache', type => 'bool', context => 'PGC_USERSET', group => 'RESOURCES_MEM',
+{ name => 'shared_plan_cache', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
   short_desc => 'Enables sharing generic cached query plans between backends.',
   long_desc => 'Plans are kept in the shared cache, so this takes effect only when shared_cache_max_size is greater than zero.',
   variable => 'shared_plan_cache',
-  boot_val => 'true',
+  boot_val => 'false',
 },
 
 { name => 'shared_preload_libraries', type => 'string', context => 'PGC_POSTMASTER', group => 'CLIENT_CONN_PRELOAD',

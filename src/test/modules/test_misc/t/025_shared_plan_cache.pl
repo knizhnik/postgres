@@ -299,6 +299,15 @@ EXECUTE p_off(1);
 my ($hoff1, $moff1) = plan_stats();
 is($hoff1, $hoff0, 'shared_plan_cache=off recorded no L2 hits');
 is($moff1, $moff0, 'shared_plan_cache=off recorded no L2 misses');
+my ($su_ret, $su_out, $su_err) = $node->psql(
+	'postgres', q(
+CREATE ROLE spc_nonsuper;
+SET SESSION AUTHORIZATION spc_nonsuper;
+SET shared_plan_cache = on;
+));
+like($su_err, qr/permission denied to set parameter "shared_plan_cache"/,
+	'non-superuser cannot change shared_plan_cache');
+$node->safe_psql('postgres', 'DROP ROLE spc_nonsuper');
 
 # Anonymous record constants carry a backend-local typmod, so plans that
 # contain one must not be shared.  Register a different record type first, so
@@ -1457,6 +1466,7 @@ $pgss->append_conf(
 	'postgresql.conf', q(
 shared_preload_libraries = 'pg_stat_statements'
 shared_cache_max_size = 16MB
+shared_plan_cache = on
 autovacuum = off
 ));
 $pgss->start;

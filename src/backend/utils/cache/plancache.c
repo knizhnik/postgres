@@ -181,7 +181,7 @@ ResourceOwnerForgetPlanCacheRef(ResourceOwner owner, CachedPlan *plan)
 /* GUC parameter */
 int			plan_cache_mode = PLAN_CACHE_MODE_AUTO;
 int			plan_cache_max_size = 0;
-bool		shared_plan_cache = true;
+bool		shared_plan_cache = false;
 int			plan_cache_explain_depth = 0;
 uint64		plan_cache_unshareable_events = 0;
 
