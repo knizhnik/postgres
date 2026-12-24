@@ -2825,19 +2825,8 @@ find_partition_scheme(PlannerInfo *root, Relation relation)
 
 	part_scheme->partsupfunc = palloc_array(FmgrInfo, partnatts);
 	for (i = 0; i < partnatts; i++)
-	{
 		fmgr_info_copy(&part_scheme->partsupfunc[i], &partkey->partsupfunc[i],
 					   CurrentMemoryContext);
-
-		/*
-		 * Pruning and partitionwise joins compare bounds with these
-		 * functions, which the plan does not record, nor what they call for a
-		 * user-defined type.
-		 */
-		if (partkey->partsupfunc[i].fn_oid >= FirstUnpinnedObjectId ||
-			partkey->parttypid[i] >= FirstUnpinnedObjectId)
-			plan_cache_unshareable_events++;
-	}
 
 	/* Add the partitioning scheme to PlannerInfo. */
 	root->part_schemes = lappend(root->part_schemes, part_scheme);

@@ -55,6 +55,7 @@
  *	pg_index tuple, we register a relcache flush operation for the relation
  *	described by that tuple (as specified in CacheInvalidateHeapTuple()).
  *	Likewise for pg_constraint tuples for foreign keys on relations.
+ *	Changes to pg_statistic rows of user tables do the same for the table.
  *
  *	We keep the relcache flush requests in lists separate from the catcache
  *	tuple flush requests.  This allows us to issue all the pending catcache

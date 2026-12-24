@@ -16,11 +16,12 @@
  * Cached kinds: positive catcache tuples (CATTUP) and non-empty ordered
  * catcache lists (CATLIST), including those of shared catalogs (with db_id
  * InvalidOid); relation descriptors (RELCACHE) and PartitionDescs (PARTDESC)
- * of user relations; and generic plans (PLAN), keyed by plancache.c.  System catalogs and other shared relations, views,
- * materialized views, foreign tables, temporary relations, relations created
- * or rewritten in the current transaction, and relations with rules,
- * triggers, row security or non-built-in AMs keep their descriptors in L1
- * only (see RelCacheIsShareable()).
+ * of user relations; and generic plans (PLAN), keyed by plancache.c.  System
+ * catalogs and other shared relations, views, materialized views, foreign
+ * tables, temporary relations, relations created or rewritten in the current
+ * transaction, and relations with rules, triggers, row security or
+ * non-built-in AMs keep their descriptors in L1 only (see
+ * RelCacheIsShareable()).
  *
  * Visibility.  ROLLBACK sends no invalidations, so L2 must never contain
  * anything another backend could see as uncommitted.  SharedCacheCanUse()
@@ -52,8 +53,9 @@
  * flushes and sinval queue resets are O(1) bumps of global_epoch,
  * relcache_epoch or catlist_epoch.  Plan entries are not deleted when an
  * object they use changes: invalidations advance per-object, role or
- * plan-global epochs.  A lookup here rejects entries with an old plan-global
- * epoch; plancache.c compares the other two when it reads an entry.
+ * plan-global epochs.  All functions of a database share one per-object epoch.
+ * A lookup here rejects entries with an old plan-global epoch; plancache.c
+ * compares the other two when it reads an entry.
  *
  * Memory.  Entries live in a DSA area rooted in a 256 kB in-place header in
  * fixed shared memory; when shared_cache_max_size starts at 0, buckets and the
@@ -1543,7 +1545,8 @@ SharedCacheSyncInvalidations(void)
 					case PROCOID:
 					case TYPEOID:
 						{
-							uint16		b = SharedCachePlanObjBucket(msg->cc.id,
+							uint16		b = SharedCachePlanObjBucket(msg->cc.dbId,
+																	 msg->cc.id,
 																	 msg->cc.hashValue);
 
 							pg_atomic_fetch_add_u64(&shcache_ctl->plan_dep_epoch[b], 1);
@@ -1558,6 +1561,7 @@ SharedCacheSyncInvalidations(void)
 					case NAMESPACEOID:
 					case FOREIGNSERVEROID:
 					case FOREIGNDATAWRAPPEROID:
+					case CLAOID:	/* default operator classes */
 					case OPEROID:
 					case AMOPOPID:
 					case AMPROCNUM:
@@ -2858,10 +2862,20 @@ SharedCachePlanRelBucket(Oid relid)
 	return (uint16) (murmurhash32((uint32) relid) & SHCACHE_PLAN_EPOCH_MASK);
 }
 
+/*
+ * All functions of a database share a bucket.  The planner uses functions that
+ * the plan does not record, such as those called by constraints, partition
+ * bounds, type I/O or other functions, so changing any function has to discard
+ * every plan of the database.
+ */
 uint16
-SharedCachePlanObjBucket(int16 cache_id, uint32 hashval)
+SharedCachePlanObjBucket(Oid db_id, int16 cache_id, uint32 hashval)
 {
-	uint32		h = hash_combine(murmurhash32((uint32) cache_id), hashval);
+	uint32		h;
+
+	if (cache_id == PROCOID)
+		hashval = murmurhash32((uint32) db_id);
+	h = hash_combine(murmurhash32((uint32) cache_id), hashval);
 
 	return (uint16) (h & SHCACHE_PLAN_EPOCH_MASK);
 }

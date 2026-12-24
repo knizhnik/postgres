@@ -6151,8 +6151,8 @@ inline_function(Oid funcid, Oid result_type, Oid result_collid,
 	 * A body kept as text was parsed just now, after the shared plan
 	 * key was built.  What its names and literals mean depends on state that
 	 * neither the key nor the plan records, such as which objects exist in
-	 * the schemas of search_path.  A BEGIN ATOMIC body was parsed when the
-	 * function was created.
+	 * the schemas of search_path.  A BEGIN ATOMIC or RETURN body was parsed
+	 * when the function was created.
 	 */
 	if (isNull && !context->estimate)
 		plan_cache_unshareable_events++;

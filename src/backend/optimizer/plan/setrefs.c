@@ -28,9 +28,7 @@
 #include "parser/parse_relation.h"
 #include "rewrite/rewriteManip.h"
 #include "tcop/utility.h"
-#include "utils/lsyscache.h"
 #include "utils/syscache.h"
-#include "utils/typcache.h"
 
 
 typedef enum
@@ -2170,50 +2168,11 @@ fix_expr_common(PlannerInfo *root, Node *node)
 		if (OidIsValid(saop->negfuncid))
 			record_plan_function_dependency(root, saop->negfuncid);
 	}
-	else if (IsA(node, CoerceViaIO))
-	{
-		CoerceViaIO *iocoerce = (CoerceViaIO *) node;
-		Oid			iofunc;
-		Oid			typioparam;
-		bool		typisvarlena;
-
-		/*
-		 * The planner relies on properties of these functions, and of
-		 * those in the next four cases (volatility, strictness,
-		 * leakproofness, repeatability), as it does for function calls.
-		 */
-		getTypeInputInfo(iocoerce->resulttype, &iofunc, &typioparam);
-		record_plan_function_dependency(root, iofunc);
-		getTypeOutputInfo(exprType((Node *) iocoerce->arg),
-						  &iofunc, &typisvarlena);
-		record_plan_function_dependency(root, iofunc);
-	}
-	else if (IsA(node, RowCompareExpr))
-	{
-		foreach_oid(opno, ((RowCompareExpr *) node)->opnos)
-			record_plan_function_dependency(root, get_opcode(opno));
-	}
-	else if (IsA(node, MinMaxExpr))
-	{
-		TypeCacheEntry *typentry;
-
-		typentry = lookup_type_cache(((MinMaxExpr *) node)->minmaxtype,
-									 TYPECACHE_CMP_PROC);
-		record_plan_function_dependency(root, typentry->cmp_proc);
-	}
 	else if (IsA(node, SubscriptingRef))
 	{
-		Oid			containertype = ((SubscriptingRef *) node)->refcontainertype;
-
-		/* ALTER TYPE can change which handler the type uses */
-		record_plan_type_dependency(root, containertype);
-		record_plan_function_dependency(root,
-										get_typsubscript(containertype, NULL));
-	}
-	else if (IsA(node, TableSampleClause))
-	{
-		record_plan_function_dependency(root,
-										((TableSampleClause *) node)->tsmhandler);
+		/* ALTER TYPE can change which subscripting handler is used */
+		record_plan_type_dependency(root,
+									((SubscriptingRef *) node)->refcontainertype);
 	}
 	else if (IsA(node, Const))
 	{
@@ -3745,8 +3704,7 @@ record_plan_function_dependency(PlannerInfo *root, Oid funcid)
  *
  * We don't currently need to record dependencies on domains that the
  * plan contains CoerceToDomain nodes for, though that might change in
- * future.  Hence, this isn't actually called in this module, though
- * someday fix_expr_common might call it.
+ * future.  fix_expr_common calls this for subscripted types.
  */
 void
 record_plan_type_dependency(PlannerInfo *root, Oid typid)

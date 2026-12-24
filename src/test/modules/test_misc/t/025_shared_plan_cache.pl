@@ -564,8 +564,7 @@ $node->safe_psql('postgres',
 is($node->safe_psql('postgres', $nest),
 	'2', 'plan folding a user function is not shared');
 
-# GREATEST calls the type's comparison function while folding, which no
-# dependency records.
+# Folding GREATEST runs the type's comparison function, which can call others.
 $node->safe_psql(
 	'postgres', q(
 CREATE FUNCTION spc_jcmp(json, json) RETURNS int LANGUAGE plpgsql IMMUTABLE
@@ -593,12 +592,16 @@ my $greatest = "SET plan_cache_mode = force_generic_plan;\n"
   . "PREPARE p_max AS SELECT GREATEST('1'::json, '2'::json)::text;\n"
   . "EXECUTE p_max;\n";
 is($node->safe_psql('postgres', $greatest), '2');
+$before = $node->safe_psql('postgres', $hits);
+is($node->safe_psql('postgres', $greatest), '2');
+is($node->safe_psql('postgres', $hits),
+	$before, 'plan folding a user comparison function is not shared');
 $node->safe_psql('postgres',
 	q(CREATE OR REPLACE FUNCTION spc_jcmp(json, json) RETURNS int
 	  LANGUAGE plpgsql IMMUTABLE
 	  AS 'BEGIN RETURN bttextcmp($2::text, $1::text); END'));
 is($node->safe_psql('postgres', $greatest),
-	'1', 'plan folding a user comparison function is not shared');
+	'1', 'replacing the comparison function changes the result');
 
 # A shared generic plan rejected on cost must not keep the locks that restoring
 # it took on every partition.
@@ -646,6 +649,31 @@ $before = $node->safe_psql('postgres', $hits);
 $node->safe_psql('postgres', $am);
 is($node->safe_psql('postgres', $hits),
 	$before, 'operator family change discards shared plans');
+
+# So are default operator classes.  This one has no members of its own, so only
+# pg_opclass changes.
+$node->safe_psql('postgres', $am);
+$node->safe_psql('postgres',
+	'CREATE OPERATOR CLASS spc_empty FOR TYPE int4 USING btree '
+	  . 'FAMILY spc_fam AS STORAGE int4');
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $am);
+is($node->safe_psql('postgres', $hits),
+	$before, 'operator class change discards shared plans');
+
+# Changing any function discards the plans of its database only.
+$node->safe_psql('postgres', 'CREATE DATABASE spc_db2');
+$node->safe_psql('spc_db2', 'CREATE TABLE spc_am (k int)');
+$node->safe_psql('spc_db2', $am);
+$node->safe_psql('postgres', $am);
+$node->safe_psql('postgres', 'ALTER FUNCTION f_mul(int) COST 2');
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $am);
+is($node->safe_psql('postgres', $hits),
+	$before, 'function change discards plans that do not use it');
+$node->safe_psql('spc_db2', $am);
+cmp_ok($node->safe_psql('postgres', $hits),
+	'>', $before, 'but not those of another database');
 
 # A constraint added to a parent domain applies to plans that cast to a child.
 $node->safe_psql('postgres',
@@ -797,8 +825,8 @@ is($node->safe_psql('postgres', $comp), '(10,20)');
 is($node->safe_psql('postgres', $hits),
 	$before, 'folded composite value plan is not shared');
 
-# Changing a function that an expression node calls implicitly discards the
-# shared plans that contain it.
+# Changing a function that an expression node calls implicitly, or the handler
+# of a subscripted type, discards the shared plans that contain it.
 $node->safe_psql(
 	'postgres', q(
 CREATE TYPE spc_int;
@@ -840,6 +868,8 @@ CREATE FUNCTION spc_pair_sub(internal) RETURNS internal
   LANGUAGE internal IMMUTABLE STRICT AS 'raw_array_subscript_handler';
 CREATE TYPE spc_pair (INPUT = spc_pair_in, OUTPUT = spc_pair_out,
   LIKE = point, ELEMENT = float8, SUBSCRIPT = spc_pair_sub);
+CREATE FUNCTION spc_pair_sub2(internal) RETURNS internal
+  LANGUAGE internal IMMUTABLE STRICT AS 'raw_array_subscript_handler';
 CREATE TABLE spc_pairs (p spc_pair);
 
 CREATE FUNCTION spc_tsm(internal) RETURNS tsm_handler
@@ -864,7 +894,7 @@ foreach my $case (
 	[
 		'subscripting',
 		'SELECT p[0] FROM spc_pairs',
-		'ALTER FUNCTION spc_pair_sub COST 2'
+		'ALTER TYPE spc_pair SET (SUBSCRIPT = spc_pair_sub2)'
 	],
 	[
 		'TABLESAMPLE',
@@ -919,37 +949,97 @@ CREATE FUNCTION spc_s1.spc_name(int) RETURNS text LANGUAGE sql STABLE
 is($node->safe_psql('postgres', $shadow),
 	"new\nnew1", 'names in a function body are looked up again');
 
-# Plans are not shared if the planner compared constants with user-defined
-# functions, or called a foreign-data wrapper: the plan does not record what
-# those depend on.
+# The planner relies on functions that the plan does not record.  Each of these
+# plans is shared, and may be wrong once the function changes.
+$node->safe_psql(
+	'postgres', q(
+CREATE FUNCTION spc_strict(int) RETURNS int LANGUAGE plpgsql STRICT
+  AS 'BEGIN RETURN 42; END';
+CREATE FUNCTION spc_wrap() RETURNS int LANGUAGE sql RETURN spc_strict(NULL);
+
+CREATE FUNCTION spc_key(int) RETURNS int LANGUAGE sql IMMUTABLE RETURN $1;
+CREATE TABLE spc_kp (v int) PARTITION BY LIST (spc_key(v));
+CREATE TABLE spc_kp1 PARTITION OF spc_kp FOR VALUES IN (1);
+
+CREATE TABLE spc_chk (v spc_int CHECK (v > '10'));
+
+CREATE TABLE spc_ap (v int[]) PARTITION BY LIST (v);
+CREATE TABLE spc_ap1 PARTITION OF spc_ap FOR VALUES IN ('{1}');
+CREATE TABLE spc_up (v spc_int[]) PARTITION BY LIST (v);
+CREATE TABLE spc_up1 PARTITION OF spc_up FOR VALUES IN ('{1}');
+CREATE TABLE spc_up2 PARTITION OF spc_up FOR VALUES IN ('{2}');
+INSERT INTO spc_up VALUES ('{1}'), ('{2}');
+));
+foreach my $case (
+	[
+		'strict function called with NULL',
+		'SELECT spc_wrap()',
+		'',
+		'ALTER FUNCTION spc_strict CALLED ON NULL INPUT',
+		'42'
+	],
+	[
+		'function in a partition key',
+		'SELECT count(*) FROM spc_kp1 WHERE v = 2',
+		'0',
+		q{CREATE OR REPLACE FUNCTION spc_key(int) RETURNS int LANGUAGE sql
+		  IMMUTABLE RETURN $1 - 1;
+		  INSERT INTO spc_kp1 VALUES (2)},
+		'1'
+	],
+	[
+		'comparison in constraint exclusion',
+		q{SELECT count(*) FROM spc_chk WHERE v < '5'},
+		'0',
+		q{CREATE OR REPLACE FUNCTION spc_int_gt(spc_int, spc_int) RETURNS bool
+		  LANGUAGE internal IMMUTABLE STRICT AS 'int4ne'},
+		undef
+	],
+	[
+		'comparison in partition pruning',
+		q{SELECT (SELECT count(*) FROM spc_ap) + count(*) FROM spc_up WHERE v = '{1}'},
+		'1',
+		q{CREATE OR REPLACE FUNCTION spc_int_cmp(spc_int, spc_int) RETURNS int
+		  LANGUAGE plpgsql IMMUTABLE STRICT AS 'BEGIN RETURN 0; END'},
+		undef
+	])
+{
+	my ($what, $query, $old_result, $ddl, $new_result) = @$case;
+	my $sql = "SET plan_cache_mode = force_generic_plan;\n"
+	  . "SET constraint_exclusion = on;\n"
+	  . "PREPARE p_unrec AS $query;\n"
+	  . "EXECUTE p_unrec;\n";
+	is($node->safe_psql('postgres', $sql), $old_result, "$what: result");
+	$before = $node->safe_psql('postgres', $hits);
+	is($node->safe_psql('postgres', $sql), $old_result);
+	cmp_ok($node->safe_psql('postgres', $hits),
+		'>', $before, "$what: plan is shared");
+	$node->safe_psql('postgres', $ddl);
+	$before = $node->safe_psql('postgres', $hits);
+	my $result = $node->safe_psql('postgres', $sql);
+	is($result, $new_result, "$what: new result") if defined $new_result;
+	is($node->safe_psql('postgres', $hits),
+		$before, "$what: change discards the plan");
+}
+
+# Plans that a foreign-data wrapper took part in are not shared: the plan does
+# not record what the wrapper depends on.
 my $datadir = $node->data_dir;
 $node->safe_psql(
 	'postgres', qq(
-CREATE TABLE spc_chk (v spc_int CHECK (v > '10'));
-CREATE TABLE spc_up (v spc_int) PARTITION BY LIST (v);
-CREATE TABLE spc_up1 PARTITION OF spc_up FOR VALUES IN ('1');
-CREATE TABLE spc_up2 PARTITION OF spc_up FOR VALUES IN ('2');
 CREATE EXTENSION file_fdw;
 CREATE SERVER spc_files FOREIGN DATA WRAPPER file_fdw;
 CREATE FOREIGN TABLE spc_ft (v text) SERVER spc_files
   OPTIONS (filename '$datadir/PG_VERSION');
 ));
-foreach my $case (
-	[ 'constraint exclusion', q{SELECT count(*) FROM spc_chk WHERE v < '5'} ],
-	[ 'partition pruning', q{SELECT count(*) FROM spc_up WHERE v = '1'} ],
-	[ 'foreign table', 'SELECT count(*) FROM spc_ft' ])
-{
-	my ($what, $query) = @$case;
-	my $sql = "SET plan_cache_mode = force_generic_plan;\n"
-	  . "SET constraint_exclusion = on;\n"
-	  . "PREPARE p_user AS $query;\n"
-	  . "EXECUTE p_user;\n";
-	$node->safe_psql('postgres', $sql);
-	$before = $node->safe_psql('postgres', $hits);
-	$node->safe_psql('postgres', $sql);
-	is($node->safe_psql('postgres', $hits),
-		$before, "plan is not shared: $what");
-}
+my $ft = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_ft AS SELECT count(*) FROM spc_ft;\n"
+  . "EXECUTE p_ft;\n";
+$node->safe_psql('postgres', $ft);
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $ft);
+is($node->safe_psql('postgres', $hits),
+	$before, 'plan using a foreign table is not shared');
 
 # A backend that may use an index with broken HOT chains must not share its
 # plan with one whose snapshot is too old to use that index.  Both sessions

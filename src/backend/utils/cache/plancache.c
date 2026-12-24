@@ -2422,6 +2422,11 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 	 * Reading the epochs after planning is safe: SharedCacheFinishLoad()
 	 * publishes nothing if any invalidation arrived since the lookup.
 	 */
+
+	/* Every plan depends on the database's functions, recorded or not */
+	SharedPlanAddDepBucket(SharedCachePlanObjBucket(MyDatabaseId, PROCOID, 0),
+						   seen, deps, &ndep);
+
 	foreach(lc, plansource->relationOids)
 		SharedPlanAddDepBucket(SharedCachePlanRelBucket(lfirst_oid(lc)),
 							   seen, deps, &ndep);
@@ -2430,7 +2435,8 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 	{
 		PlanInvalItem *item = (PlanInvalItem *) lfirst(lc);
 
-		SharedPlanAddDepBucket(SharedCachePlanObjBucket(item->cacheId,
+		SharedPlanAddDepBucket(SharedCachePlanObjBucket(MyDatabaseId,
+														item->cacheId,
 														item->hashValue),
 							   seen, deps, &ndep);
 	}
@@ -2447,7 +2453,7 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 				uint32		hv = GetSysCacheHashValue1(TYPEOID,
 													   ObjectIdGetDatum(att->atttypid));
 
-				SharedPlanAddDepBucket(SharedCachePlanObjBucket(TYPEOID, hv),
+				SharedPlanAddDepBucket(SharedCachePlanObjBucket(MyDatabaseId, TYPEOID, hv),
 									   seen, deps, &ndep);
 			}
 		}
@@ -2468,7 +2474,8 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 		{
 			PlanInvalItem *item = (PlanInvalItem *) lfirst(lc2);
 
-			SharedPlanAddDepBucket(SharedCachePlanObjBucket(item->cacheId,
+			SharedPlanAddDepBucket(SharedCachePlanObjBucket(MyDatabaseId,
+															item->cacheId,
 															item->hashValue),
 								   seen, deps, &ndep);
 		}
