@@ -225,6 +225,7 @@ static HTAB *guc_hashtab;		/* entries are GUCHashEntrys */
 static dlist_head guc_nondef_list;	/* list of variables that have source
 									 * different from PGC_S_DEFAULT */
 
+/* cache of GetPlanCacheGucHash() */
 static bool plan_guc_hash_dirty = true;
 static uint64 plan_guc_hash_cached[2] = {0, 0};
 static slist_head guc_stack_list;	/* list of variables that have non-NULL

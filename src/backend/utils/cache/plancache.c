@@ -623,6 +623,7 @@ SaveCachedPlan(CachedPlanSource *plansource)
 	dlist_push_tail(&saved_plan_list, &plansource->node);
 
 	plansource->is_saved = true;
+	/* count the query tree toward plan_cache_max_size */
 	PlanCacheAccountAddQuery(plansource);
 	if (unlikely(plan_cache_max_size > 0) &&
 		PlanCacheGPlanBytes + PlanCacheQueryBytes > (uint64) plan_cache_max_size * 1024)
@@ -1435,6 +1436,7 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	 * is already valid.)
 	 */
 	plansource->search_path = GetSearchPathMatcher(querytree_context);
+	/* the new tree needs a new shared plan key */
 	plansource->has_query_hash = false;
 
 	MemoryContextSwitchTo(oldcxt);
@@ -1445,6 +1447,7 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	plansource->query_context = querytree_context;
 	plansource->query_list = qlist;
 	PlanCacheListPlannerLocks(plansource);
+	/* count the query tree toward plan_cache_max_size */
 	PlanCacheAccountAddQuery(plansource);
 	}
 	PG_FINALLY();
@@ -3778,6 +3781,7 @@ PlanCacheRelCallback(Datum arg, Oid relid)
 			}
 			if (matched)
 			{
+				/* the evicted tree's saved dependencies are stale now */
 				PlanCacheFreeEvictedMeta(plansource);
 				if (plansource->gplan)
 					plansource->gplan->is_valid = false;
@@ -3893,6 +3897,7 @@ PlanCacheObjectCallback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 				if (hashvalue == 0 ||
 					meta->invals[i].hashValue == hashvalue)
 				{
+					/* the evicted tree's saved dependencies are stale now */
 					PlanCacheFreeEvictedMeta(plansource);
 					if (plansource->gplan)
 						plansource->gplan->is_valid = false;
@@ -4004,6 +4009,7 @@ PlanCacheRoleCallback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 		{
 			/* Invalidate the querytree and generic plan */
 			plansource->is_valid = false;
+			/* the evicted tree's saved dependencies are stale now */
 			PlanCacheFreeEvictedMeta(plansource);
 			if (plansource->gplan)
 				plansource->gplan->is_valid = false;
@@ -4061,6 +4067,7 @@ ResetPlanCache(void)
 			continue;
 
 		plansource->is_valid = false;
+		/* the evicted tree's saved dependencies are stale now */
 		PlanCacheFreeEvictedMeta(plansource);
 		if (plansource->gplan)
 			plansource->gplan->is_valid = false;
