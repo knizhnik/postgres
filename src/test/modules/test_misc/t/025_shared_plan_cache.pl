@@ -726,6 +726,102 @@ $node->safe_psql('postgres',
 is($node->safe_psql('postgres', $p_agg),
 	'(1,01)|(1,1)', 'plan sharing an outdated aggregate state is not used');
 
+# The same when initial values of a built-in type are equal only for now.
+$node->safe_psql(
+	'postgres', q(
+CREATE TABLE spc_reg (x int);
+CREATE FUNCTION spc_reg_sfunc(regclass, int) RETURNS regclass
+  LANGUAGE sql IMMUTABLE RETURN $1;
+CREATE AGGREGATE spc_reg1(int)
+  (SFUNC = spc_reg_sfunc, STYPE = regclass, INITCOND = 'spc_reg');
+DO $$ BEGIN
+  EXECUTE format('CREATE AGGREGATE spc_reg2(int)
+    (SFUNC = spc_reg_sfunc, STYPE = regclass, INITCOND = %L)',
+    'spc_reg'::regclass::oid);
+END $$;
+));
+my $p_reg = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p(int) AS SELECT spc_reg1(g) = spc_reg2(g)"
+  . " FROM generate_series(1, \$1) g;\n"
+  . "EXECUTE p(1);\n";
+is($node->safe_psql('postgres', $p_reg), 't');
+$node->safe_psql('postgres',
+	'ALTER TABLE spc_reg RENAME TO spc_reg_old; CREATE TABLE spc_reg (x int)'
+);
+is($node->safe_psql('postgres', $p_reg),
+	'f', 'plan merging aggregates whose initial values changed is not used');
+
+# Parallel array_agg() needs the send and receive functions of its input type.
+$node->safe_psql(
+	'postgres', q(
+CREATE TYPE spc_bin;
+CREATE FUNCTION spc_bin_in(cstring) RETURNS spc_bin
+  LANGUAGE internal IMMUTABLE STRICT AS 'textin';
+CREATE FUNCTION spc_bin_out(spc_bin) RETURNS cstring
+  LANGUAGE internal IMMUTABLE STRICT AS 'textout';
+CREATE FUNCTION spc_bin_recv(internal) RETURNS spc_bin
+  LANGUAGE internal STABLE STRICT AS 'textrecv';
+CREATE FUNCTION spc_bin_send(spc_bin) RETURNS bytea
+  LANGUAGE internal STABLE STRICT AS 'textsend';
+CREATE TYPE spc_bin (INPUT = spc_bin_in, OUTPUT = spc_bin_out,
+  RECEIVE = spc_bin_recv, SEND = spc_bin_send, LIKE = text);
+CREATE TABLE spc_bins (v spc_bin);
+INSERT INTO spc_bins SELECT g::text::spc_bin FROM generate_series(1, 20000) g;
+ANALYZE spc_bins;
+));
+my $p_bin = "SET plan_cache_mode = force_generic_plan;\n"
+  . "SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;\n"
+  . "SET min_parallel_table_scan_size = 0;\n"
+  . "PREPARE p AS SELECT cardinality(array_agg(v)) FROM spc_bins;\n"
+  . "EXECUTE p;\n";
+my $bin_session = $node->background_psql('postgres');
+$bin_session->query_safe($p_bin);
+$before = $node->safe_psql('postgres', $hits);
+is($node->safe_psql('postgres', $p_bin), '20000');
+cmp_ok($node->safe_psql('postgres', $hits),
+	'>', $before, 'parallel array_agg plan is shared');
+like(
+	$node->safe_psql('postgres', $p_bin . 'EXPLAIN (COSTS OFF) EXECUTE p;'),
+	qr/Partial Aggregate/,
+	'array_agg plan is parallel');
+$node->safe_psql('postgres',
+	'ALTER TYPE spc_bin SET (SEND = NONE, RECEIVE = NONE)');
+is($node->safe_psql('postgres', $p_bin),
+	'20000', 'shared plan using a removed send function is not used');
+is($bin_session->query_safe('EXECUTE p;'),
+	'20000', 'nor is a local one');
+$bin_session->quit;
+
+# A comparison of anonymous records calls the functions of their fields' types.
+$node->safe_psql(
+	'postgres', q(
+CREATE TYPE spc_fld AS ENUM ('a', 'b');
+));
+my $p_rec = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p AS SELECT ARRAY[ROW('a'::spc_fld)] < ARRAY[ROW('b'::spc_fld)];\n"
+  . "EXECUTE p;\n";
+$node->safe_psql('postgres', $p_rec);
+$before = $node->safe_psql('postgres', $hits);
+is($node->safe_psql('postgres', $p_rec), 't');
+is($node->safe_psql('postgres', $hits),
+	$before, 'folded comparison of records with user types is not shared');
+
+# A set-returning function returning a composite type is no obstacle when it is
+# not inlined.
+$node->safe_psql(
+	'postgres', q(
+CREATE FUNCTION spc_srf_one(int) RETURNS SETOF spc_ret LANGUAGE sql STABLE
+  BEGIN ATOMIC SELECT ROW($1, NULL)::spc_ret; END;
+));
+my $p_one = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p(int) AS SELECT a FROM spc_srf_one(\$1);\n"
+  . "EXECUTE p(10);\n";
+is($node->safe_psql('postgres', $p_one), '10');
+$before = $node->safe_psql('postgres', $hits);
+is($node->safe_psql('postgres', $p_one), '10');
+cmp_ok($node->safe_psql('postgres', $hits),
+	'>', $before, 'plan with a function that is not inlined is shared');
+
 # A shared generic plan rejected on cost must not keep the locks that restoring
 # it took on every partition.
 $node->safe_psql(

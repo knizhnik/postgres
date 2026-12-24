@@ -5777,9 +5777,15 @@ folding_scan_walker(Node *node, void *context)
 		scan->calls_function = true;
 	if (check_functions_in_node(node, user_function_checker, NULL))
 		scan->calls_user_function = true;
-	if (IsA(node, Const) &&
-		((Const *) node)->consttype >= FirstUnpinnedObjectId)
-		scan->has_user_type = true;
+	if (IsA(node, Const))
+	{
+		Oid			type = ((Const *) node)->consttype;
+
+		/* an anonymous record may have fields of user types */
+		if (type >= FirstUnpinnedObjectId ||
+			type == RECORDOID || type == RECORDARRAYOID)
+			scan->has_user_type = true;
+	}
 
 	/*
 	 * A folded composite value has its type's current layout.  Changing that
@@ -6184,11 +6190,11 @@ inline_function(Oid funcid, Oid result_type, Oid result_collid,
 	}
 
 	/*
-	 * A body kept as text was parsed just now, after the shared plan
-	 * key was built.  What its names and literals mean depends on state that
-	 * neither the key nor the plan records, such as which objects exist in
-	 * the schemas of search_path.  A BEGIN ATOMIC or RETURN body was parsed
-	 * when the function was created.
+	 * A body kept as text was parsed just now, after the shared plan key was
+	 * built.  What its names and literals mean depends on state that neither
+	 * the key nor the plan records, such as which objects exist in the
+	 * schemas of search_path.  A BEGIN ATOMIC or RETURN body was parsed when
+	 * the function was created.
 	 */
 	if (isNull && !context->estimate)
 		plan_cache_unshareable_events++;
@@ -6738,14 +6744,6 @@ inline_sql_function_in_from(PlannerInfo *root,
 		functypclass = get_expr_result_type((Node *) fexpr, NULL, &rettupdesc);
 
 	/*
-	 * The columns of the result type are not recorded in the plan, and
-	 * check_sql_fn_retval() depends on them.
-	 */
-	if (functypclass == TYPEFUNC_COMPOSITE &&
-		fexpr->funcresulttype >= FirstUnpinnedObjectId)
-		plan_cache_unshareable_events++;
-
-	/*
 	 * The single command must be a plain SELECT.
 	 */
 	if (!IsA(querytree, Query) ||
@@ -6782,6 +6780,14 @@ inline_sql_function_in_from(PlannerInfo *root,
 
 	/* as in inline_function() */
 	if (isNull)
+		plan_cache_unshareable_events++;
+
+	/*
+	 * The columns of the result type are not recorded in the plan, and
+	 * check_sql_fn_retval() depends on them.
+	 */
+	if (functypclass == TYPEFUNC_COMPOSITE &&
+		fexpr->funcresulttype >= FirstUnpinnedObjectId)
 		plan_cache_unshareable_events++;
 
 	return querytree;
