@@ -647,6 +647,23 @@ foreach my $case ([ 'ROW', '(ROW($1, 2)::spc_ct).a' ],
 		'DROP TYPE spc_ct; CREATE TYPE spc_ct AS (a int, b int)');
 }
 
+# The same for a row that a function returns
+$node->safe_psql(
+	'postgres', q(
+CREATE FUNCTION spc_ct_field(spc_ct) RETURNS int LANGUAGE sql STABLE
+  RETURN ($1).a;
+CREATE FUNCTION spc_ct_make(int) RETURNS spc_ct LANGUAGE plpgsql STABLE
+  AS 'BEGIN RETURN ROW($1, 2)::spc_ct; END';
+));
+my $func_field = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_field(int) AS SELECT spc_ct_field(f) FROM spc_ct_make(\$1) f;\n"
+  . "EXECUTE p_field(7);\n";
+$node->safe_psql('postgres', $func_field);
+$before = $node->safe_psql('postgres', $hits);
+is($node->safe_psql('postgres', $func_field), '7');
+is($node->safe_psql('postgres', $hits),
+	$before, 'plan taking a field of a function result is not shared');
+
 # Planning reads catalogs that the finished plan does not mention: the cast that
 # an inlined function applies to its result, the columns of the composite type a
 # set-returning function returns, and the initial values of two aggregates that

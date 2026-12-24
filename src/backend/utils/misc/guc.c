@@ -5515,8 +5515,9 @@ GetPlanCacheGucHash(uint64 hash_out[2])
 
 						if (cur != NULL)
 						{
+							/* include the '\0', so that "" differs from NULL */
 							valbytes = (const unsigned char *) cur;
-							vallen = (int) strlen(cur);
+							vallen = (int) strlen(cur) + 1;
 						}
 						else
 						{
