@@ -20,8 +20,8 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
-#include "access/transam.h"
 #include "access/table.h"
+#include "access/transam.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_language.h"
@@ -116,6 +116,8 @@ typedef struct
 	Var		   *case_var;
 } grouping_walker_ctx;
 
+static void record_domain_dependencies(PlannerInfo *root, Oid typid);
+static void note_planning_parse(Query *querytree);
 static bool contain_agg_clause_walker(Node *node, void *context);
 static bool find_window_functions_walker(Node *node, WindowFuncLists *lists);
 static bool contain_subplans_walker(Node *node, void *context);
@@ -4467,8 +4469,8 @@ eval_const_expressions_mutator(Node *node,
 				{
 					/* Record dependency, if this isn't estimation mode */
 					if (context->root && !context->estimate)
-						record_plan_type_dependency(context->root,
-													cdomain->resulttype);
+						record_domain_dependencies(context->root,
+												   cdomain->resulttype);
 
 					/* Generate RelabelType to substitute for CoerceToDomain */
 					return applyRelabelType(arg,
@@ -5702,6 +5704,69 @@ evaluate_function(Oid funcid, Oid result_type, int32 result_typmod,
 }
 
 /*
+ * A constraint added to a parent domain applies to its children, but
+ * changes only the parent's pg_type row.
+ */
+static void
+record_domain_dependencies(PlannerInfo *root, Oid typid)
+{
+	for (;;)
+	{
+		HeapTuple	tup;
+		Form_pg_type typform;
+		Oid			basetype;
+		bool		is_domain;
+
+		tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(typid));
+		if (!HeapTupleIsValid(tup))
+			elog(ERROR, "cache lookup failed for type %u", typid);
+		typform = (Form_pg_type) GETSTRUCT(tup);
+		is_domain = (typform->typtype == TYPTYPE_DOMAIN);
+		basetype = typform->typbasetype;
+		ReleaseSysCache(tup);
+
+		if (!is_domain)
+			break;
+		record_plan_type_dependency(root, typid);
+		typid = basetype;
+	}
+}
+
+/*
+ * A literal in a function body parsed during planning is converted then,
+ * after the shared plan key was built.  Unless its input function is immutable
+ * ('now' or 'today' for dates and times), the result is only valid here.
+ */
+static bool
+unstable_literal_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Const))
+	{
+		Const	   *con = (Const *) node;
+		Oid			typinput;
+		Oid			typioparam;
+
+		if (con->constisnull)
+			return false;
+		getTypeInputInfo(con->consttype, &typinput, &typioparam);
+		return func_volatile(typinput) != PROVOLATILE_IMMUTABLE;
+	}
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, unstable_literal_walker,
+								 context, 0);
+	return expression_tree_walker(node, unstable_literal_walker, context);
+}
+
+static void
+note_planning_parse(Query *querytree)
+{
+	if (unstable_literal_walker((Node *) querytree, NULL))
+		plan_cache_unshareable_events++;
+}
+
+/*
  * Folding runs functions whose results can depend on things the plan does
  * not record: anything a user-defined function reads, including the functions
  * it calls, or the support functions of a user-defined type.  Such a plan must
@@ -5712,7 +5777,7 @@ typedef struct
 	bool		calls_function;
 	bool		calls_user_function;
 	bool		has_user_type;
-}			folding_scan_context;
+} folding_scan_context;
 
 static bool
 any_function_checker(Oid funcid, void *context)
@@ -5741,7 +5806,11 @@ folding_scan_walker(Node *node, void *context)
 		((Const *) node)->consttype >= FirstUnpinnedObjectId)
 		scan->has_user_type = true;
 
-	/* check_functions_in_node() ignores these two */
+	/*
+	 * check_functions_in_node() does not report the functions these two call.
+	 * The other nodes it ignores are either not folded or call no type's
+	 * functions when they are.
+	 */
 	if (IsA(node, MinMaxExpr))
 	{
 		Oid			type = ((MinMaxExpr *) node)->minmaxtype;
@@ -5951,6 +6020,7 @@ inline_function(Oid funcid, Oid result_type, Oid result_collid,
 		querytree = transformTopLevelStmt(pstate, linitial(raw_parsetree_list));
 
 		free_parsestate(pstate);
+		note_planning_parse(querytree);
 	}
 
 	/*
@@ -6628,6 +6698,7 @@ inline_sql_function_in_from(PlannerInfo *root,
 		if (list_length(querytree_list) != 1)
 			return NULL;
 		querytree = linitial(querytree_list);
+		note_planning_parse(querytree);
 	}
 
 	/*

@@ -351,6 +351,12 @@ _copyConst(const Const *from)
 			dst = (char *) flat_alloc_aligned(resultsize);
 			EOH_flatten_into(eoh, dst, resultsize);
 		}
+		else if (VARATT_IS_EXTERNAL(vl))
+		{
+			/* a TOAST pointer may not outlive the row it points to */
+			flat_state->unsupported = true;
+			return NULL;
+		}
 		else
 		{
 			Size		realSize = (Size) VARSIZE_ANY(vl);
@@ -729,10 +735,9 @@ FlatNodeRestore(const FlatNodeImage *img, Size img_len,
 		uint32		off = relocs[i];
 		uintptr_t  *slot;
 
-		/* A target may be an empty array at the very end of the data */
 		if (off % sizeof(uintptr_t) != 0 ||
 			(uint64) off + sizeof(uintptr_t) > img->data_len ||
-			*(slot = (uintptr_t *) (dst + off)) > img->data_len)
+			*(slot = (uintptr_t *) (dst + off)) >= img->data_len)
 		{
 			pfree(dst);
 			return NULL;

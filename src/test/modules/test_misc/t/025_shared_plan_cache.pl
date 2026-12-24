@@ -385,7 +385,7 @@ for my $i (1 .. 25)
 	$ev_sess->query_safe("EXECUTE p_fill_$i(1)");
 }
 
-# Executing it over the protocol must not rebuild its query tree.  SQL EXECUTE
+# Executing p_evm_tbl over the protocol must not rebuild its query tree.  SQL EXECUTE
 # would, to describe its result.  With the limit lifted nothing is evicted, so
 # a rebuilt tree shows up as one more CachedPlanQuery context.
 my $trees =
@@ -646,6 +646,83 @@ $before = $node->safe_psql('postgres', $hits);
 $node->safe_psql('postgres', $am);
 is($node->safe_psql('postgres', $hits),
 	$before, 'operator family change discards shared plans');
+
+# A constraint added to a parent domain applies to plans that cast to a child.
+$node->safe_psql('postgres',
+	'CREATE DOMAIN spc_d1 AS int; CREATE DOMAIN spc_d2 AS spc_d1');
+my $dom = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_dom(int) AS SELECT \$1::spc_d2;\n"
+  . "EXECUTE p_dom(-5);\n";
+is($node->safe_psql('postgres', $dom), '-5');
+$before = $node->safe_psql('postgres', $hits);
+is($node->safe_psql('postgres', $dom), '-5');
+cmp_ok($node->safe_psql('postgres', $hits), '>', $before, 'cast is shared');
+$node->safe_psql('postgres',
+	'ALTER DOMAIN spc_d1 ADD CONSTRAINT spc_pos CHECK (VALUE > 0)');
+my ($rc, $out, $err) = $node->psql('postgres', $dom);
+like($err, qr/violates check constraint/,
+	'parent domain constraint is enforced by new sessions');
+
+# A literal in an inlined SQL function body is converted while planning.
+$node->safe_psql(
+	'postgres', q(
+CREATE FUNCTION spc_now() RETURNS timestamptz LANGUAGE sql STABLE
+  AS $$ SELECT 'now'::timestamptz $$;
+CREATE FUNCTION spc_nows() RETURNS SETOF timestamptz LANGUAGE sql STABLE
+  AS $$ SELECT 'now'::timestamptz $$;
+));
+foreach my $query ('SELECT spc_now()', 'SELECT * FROM spc_nows()')
+{
+	my $sql = "SET plan_cache_mode = force_generic_plan;\n"
+	  . "PREPARE p_fnow AS $query;\n"
+	  . "EXECUTE p_fnow;\n";
+	my $first = $node->safe_psql('postgres', $sql);
+	isnt($node->safe_psql('postgres', $sql),
+		$first, "frozen 'now' is not shared: $query");
+}
+
+# New statistics discard shared plans even when pg_class stays the same.
+$node->safe_psql('postgres',
+	'CREATE TABLE spc_an AS SELECT g AS v FROM generate_series(1, 1000) g');
+# relallvisible must not change between the two ANALYZEs.
+$node->safe_psql('postgres', 'VACUUM (FREEZE, ANALYZE) spc_an');
+my $an = "SET plan_cache_mode = force_generic_plan;\n"
+  . "PREPARE p_an AS SELECT count(*) FROM spc_an;\n"
+  . "EXECUTE p_an;\n";
+$node->safe_psql('postgres', $an);
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $an);
+cmp_ok($node->safe_psql('postgres', $hits), '>', $before, 'count is shared');
+$node->safe_psql('postgres', 'ANALYZE spc_an');
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $an);
+is($node->safe_psql('postgres', $hits),
+	$before, 'ANALYZE discards shared plans');
+
+# Hints precede the statement, so they are part of the key.
+my $hinted = sub {
+	return "SET plan_cache_mode = force_generic_plan;\n"
+	  . "/*+ $_[0] */ PREPARE p_hint AS SELECT count(*) FROM spc_an;\n"
+	  . "EXECUTE p_hint;\n";
+};
+$node->safe_psql('postgres', $hinted->('SeqScan(spc_an)'));
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $hinted->('SeqScan(spc_an)'));
+cmp_ok($node->safe_psql('postgres', $hits),
+	'>', $before, 'same hint shares the plan');
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $hinted->('IndexScan(spc_an)'));
+is($node->safe_psql('postgres', $hits),
+	$before, 'different hint does not share the plan');
+
+# Utility statements sent over the protocol are not shared.
+my $explain = "SET plan_cache_mode = force_generic_plan;\n"
+  . "EXPLAIN (COSTS OFF) SELECT v FROM spc_an WHERE v = \$1 \\bind 1 \\g\n";
+$node->safe_psql('postgres', $explain);
+$before = $node->safe_psql('postgres', $hits);
+$node->safe_psql('postgres', $explain);
+is($node->safe_psql('postgres', $hits),
+	$before, 'EXPLAIN over the protocol neither publishes nor reads plans');
 
 # A statement whose query tree was evicted still locks every relation that
 # planning would, including one its plan does not reference.

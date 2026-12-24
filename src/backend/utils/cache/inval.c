@@ -115,11 +115,13 @@
 #include <limits.h>
 
 #include "access/htup_details.h"
+#include "access/transam.h"
 #include "access/xact.h"
 #include "access/xloginsert.h"
 #include "catalog/catalog.h"
 #include "catalog/pg_attrdef.h"
 #include "catalog/pg_constraint.h"
+#include "catalog/pg_statistic.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_partitioned_table.h"
 #include "catalog/pg_statistic_ext.h"
@@ -1534,6 +1536,19 @@ CacheInvalidateHeapTupleCommon(Relation relation,
 			RegisterRelcacheInvalidation(info, MyDatabaseId,
 										 indextup->indrelid);
 		relationId = indextup->indexrelid;
+		databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == StatisticRelationId)
+	{
+		Form_pg_statistic stattup = (Form_pg_statistic) GETSTRUCT(tuple);
+
+		/*
+		 * Shared plans outlive the sessions that built them, so new
+		 * statistics must discard them even if pg_class does not change.
+		 */
+		if (stattup->starelid < FirstUnpinnedObjectId)
+			return;
+		relationId = stattup->starelid;
 		databaseId = MyDatabaseId;
 	}
 	else if (tupleRelId == ConstraintRelationId)

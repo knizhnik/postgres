@@ -2326,7 +2326,7 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 
 /*
  * Final check immediately before linking a materialized L2 hit into a
- * backend-local cache (catcache, relcache, or PartitionDesc).  Enforces the
+ * backend-local cache (catcache, relcache, PartitionDesc, or plan cache).  Enforces the
  * invariant that a copied hit is never made reachable in L1 once the lookup
  * stamp, inval_gap_count, pending/buffered sinval state, or relevant cache
  * epochs have moved during materialization.

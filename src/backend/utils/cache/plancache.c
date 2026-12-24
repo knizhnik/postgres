@@ -960,15 +960,13 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 	ps->evicted_meta = meta;
 }
 
+/*
+ * Drop a query tree.  The caller saves or frees evicted_meta first.
+ */
 static void
-PlanCacheEvictQueryContext(CachedPlanSource *ps, bool save_meta)
+PlanCacheEvictQueryContext(CachedPlanSource *ps)
 {
 	MemoryContext qcxt;
-
-	if (save_meta)
-		PlanCacheSaveEvictedMeta(ps);
-	else
-		PlanCacheFreeEvictedMeta(ps);
 
 	ps->is_valid = false;
 	ps->query_list = NIL;
@@ -1008,8 +1006,9 @@ PlanCacheEvictSome(CachedPlanSource *exclude)
 
 	/*
 	 * use_l2: keep dependency summaries after dropping generic plans, to
-	 * restore them from the shared cache.  Eviction must not throw, since
-	 * SaveCachedPlan() promises not to.
+	 * restore them from the shared cache.  Eviction should not throw, since
+	 * SaveCachedPlan() promises not to; only running out of stack while walking
+	 * a query tree would.
 	 */
 	use_l2 = shared_plan_cache && shared_cache_max_size > 0;
 
@@ -1037,7 +1036,10 @@ PlanCacheEvictSome(CachedPlanSource *exclude)
 			ps->raw_parse_tree == NULL)
 			continue;
 
-		PlanCacheEvictQueryContext(ps, true);
+		PlanCacheSaveEvictedMeta(ps);
+		if (ps->evicted_meta == NULL)
+			continue;			/* the generic plan would be unusable */
+		PlanCacheEvictQueryContext(ps);
 	}
 
 	/*
@@ -1065,7 +1067,11 @@ PlanCacheEvictSome(CachedPlanSource *exclude)
 			ps->query_context != NULL &&
 			StmtPlanRequiresRevalidation(ps))
 		{
-			PlanCacheEvictQueryContext(ps, use_l2);
+			if (use_l2)
+				PlanCacheSaveEvictedMeta(ps);
+			else
+				PlanCacheFreeEvictedMeta(ps);
+			PlanCacheEvictQueryContext(ps);
 		}
 	}
 }
@@ -1882,6 +1888,13 @@ BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
 		if (!plansource->is_valid || plansource->search_path == NULL)
 			return false;
 		sp = plansource->search_path;
+
+		/* Utility statements are not planned, so sharing gains nothing */
+		foreach(lc, plansource->query_list)
+		{
+			if (lfirst_node(Query, lc)->commandType == CMD_UTILITY)
+				return false;
+		}
 	}
 
 	/* Never share plans from a backend with temporary objects */
@@ -1889,13 +1902,17 @@ BuildSharedPlanKeyInternal(CachedPlanSource *plansource,
 	if (OidIsValid(tempNs))
 		return false;
 
-	/* Slice multi-statement query_string to this statement's exact range */
+	/*
+	 * Slice multi-statement query_string to this statement's exact range.
+	 * Keep it all if it has planner hints: they precede the statement.
+	 */
 	qstr = plansource->query_string;
 	full_qlen = strlen(qstr);
 	qlen = full_qlen;
 	if (plansource->raw_parse_tree != NULL &&
 		plansource->raw_parse_tree->stmt_location >= 0 &&
 		plansource->raw_parse_tree->stmt_len > 0 &&
+		strstr(plansource->query_string, "/*+") == NULL &&
 		(Size) plansource->raw_parse_tree->stmt_location +
 		(Size) plansource->raw_parse_tree->stmt_len <= full_qlen)
 	{
@@ -2468,7 +2485,7 @@ TryLockedGenericPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 		}
 	}
 
-	/* Case B: L1 gplan absent or role-mismatched -> try shared plan L2 */
+	/* Case B: no usable local generic plan, try the shared cache */
 	if (!BuildSharedPlanKeyInternal(plansource, queryEnv, true,
 									key_stack, sizeof(key_stack),
 									&key_buf, &key_len, &key_hash))
@@ -2594,9 +2611,6 @@ TryFastGenericPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 	 * every relation of its query tree (unused CTEs, sublinks folded away).
 	 * Locking can run callbacks that free evicted_meta, so copy the list.
 	 */
-	meta = plansource->evicted_meta;
-	if (meta == NULL)
-		return NULL;
 	nlocks = meta->nlocks;
 	locks = palloc_array(EvictedRelLock, nlocks);
 	if (nlocks > 0)
@@ -2720,9 +2734,10 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 												 MyDatabaseId, 0,
 												 key_hash, key_buf, key_len);
 						/*
-						 * Retry only if the query tree the key describes is
-						 * still current; otherwise it is about to be
-						 * re-analyzed.
+						 * Look up again to get a handle for publishing the
+						 * plan built below.  If another backend has published
+						 * one meanwhile, neither use it nor publish.  Skip
+						 * this if the query tree is about to be re-analyzed.
 						 */
 						if (plansource->is_valid)
 						{
@@ -2980,6 +2995,7 @@ CachedPlanAllowsSimpleValidityCheck(CachedPlanSource *plansource,
 	Assert(plan->magic == CACHEDPLAN_MAGIC);
 	Assert(plan->is_valid);
 	Assert(plan == plansource->gplan);
+	/* NULL if the query tree was evicted; such a plan needs full checks */
 	if (plansource->search_path == NULL)
 		return false;
 	Assert(SearchPathMatchesCurrentEnvironment(plansource->search_path));

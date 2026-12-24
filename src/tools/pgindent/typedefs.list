@@ -727,7 +727,6 @@ EOM_get_flat_size_method
 EPQState
 EState
 EStatus
-EvictedRelLock
 EVP_CIPHER
 EVP_CIPHER_CTX
 EVP_MD
@@ -772,6 +771,7 @@ EventTriggerInfo
 EventTriggerQueryState
 EvictedInvalItem
 EvictedQueryMeta
+EvictedRelLock
 ExceptionLabelMap
 ExceptionMap
 ExecAuxRowMark
