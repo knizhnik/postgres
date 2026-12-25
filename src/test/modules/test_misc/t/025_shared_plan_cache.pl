@@ -1446,7 +1446,7 @@ $locker->query_safe('COMMIT');
 $locker->quit;
 # The exception handler around restoring a shared plan must be gone once the
 # plan is rejected, so a later error is reported normally.  This waits for the
-# blocked EXECUTE first.
+# blocked Bind first.
 $victim->query('SELECT 1/0');
 like($victim->{stderr}, qr/division by zero/,
 	'error after a rejected shared plan is handled');

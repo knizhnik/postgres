@@ -52,8 +52,9 @@
  * copy when needed, so the limit never causes a new parse analysis, which
  * could give the statement another meaning.  A generic plan, the backend's own
  * or one from the shared cache, can be used without restoring the tree.
- * With the shared cache enabled, generic plans are copied into shared memory,
- * where other backends with the same settings and query tree can use them.
+ * With shared_plan_cache on and the shared cache enabled, generic plans are
+ * copied into shared memory, where other backends with the same settings and
+ * query tree can use them.
  *
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
