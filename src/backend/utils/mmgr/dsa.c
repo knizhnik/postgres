@@ -384,9 +384,9 @@ static void init_span(dsa_area *area, dsa_pointer span_pointer,
 					  uint16 size_class);
 static bool transfer_first_span(dsa_area *area, dsa_area_pool *pool,
 								int fromclass, int toclass);
-static inline dsa_pointer alloc_object(dsa_area *area, int size_class);
+static inline dsa_pointer alloc_object(dsa_area *area, int size_class, int flags);
 static bool ensure_active_superblock(dsa_area *area, dsa_area_pool *pool,
-									 int size_class);
+									 int size_class, int flags);
 static dsa_segment_map *get_segment_by_index(dsa_area *area,
 											 dsa_segment_index index);
 static void destroy_superblock(dsa_area *area, dsa_pointer span_pointer);
@@ -395,7 +395,8 @@ static void add_span_to_fullness_class(dsa_area *area, dsa_area_span *span,
 									   dsa_pointer span_pointer, int fclass);
 static void unlink_segment(dsa_area *area, dsa_segment_map *segment_map);
 static dsa_segment_map *get_best_segment(dsa_area *area, size_t npages);
-static dsa_segment_map *make_new_segment(dsa_area *area, size_t requested_pages);
+static dsa_segment_map *make_new_segment(dsa_area *area, size_t requested_pages,
+										 int flags);
 static dsa_area *create_internal(void *place, size_t size,
 								 int tranche_id,
 								 dsm_handle control_handle,
@@ -671,6 +672,11 @@ dsa_pin_mapping(dsa_area *area)
  * no memory is available or a size limit established by dsa_set_size_limit
  * would be exceeded.  Otherwise, such allocations will result in an ERROR.
  *
+ * DSA_ALLOC_SOFT_DSM causes backing DSM segment creation failures (ENOSPC,
+ * EMFILE, max segments, etc.) to return NULL instead of raising an ERROR, so
+ * callers combining DSA_ALLOC_NO_OOM | DSA_ALLOC_SOFT_DSM degrade to
+ * InvalidDsaPointer without affecting DSA_ALLOC_NO_OOM diagnostics elsewhere.
+ *
  * DSA_ALLOC_ZERO causes the allocated memory to be zeroed.  Otherwise, the
  * contents of newly-allocated memory are indeterminate.
  *
@@ -709,7 +715,7 @@ dsa_allocate_extended(dsa_area *area, size_t size, int flags)
 		dsa_area_pool *pool = &area->control->pools[DSA_SCLASS_SPAN_LARGE];
 
 		/* Obtain a span object. */
-		span_pointer = alloc_object(area, DSA_SCLASS_BLOCK_OF_SPANS);
+		span_pointer = alloc_object(area, DSA_SCLASS_BLOCK_OF_SPANS, flags);
 		if (!DsaPointerIsValid(span_pointer))
 		{
 			/* Raise error unless asked not to. */
@@ -727,7 +733,7 @@ dsa_allocate_extended(dsa_area *area, size_t size, int flags)
 		/* Find a segment from which to allocate. */
 		segment_map = get_best_segment(area, npages);
 		if (segment_map == NULL)
-			segment_map = make_new_segment(area, npages);
+			segment_map = make_new_segment(area, npages, flags);
 		if (segment_map == NULL)
 		{
 			/* Can't make any more segments: game over. */
@@ -810,7 +816,7 @@ dsa_allocate_extended(dsa_area *area, size_t size, int flags)
 	Assert(size_class == 0 || size > dsa_size_classes[size_class - 1]);
 
 	/* Attempt to allocate an object from the appropriate pool. */
-	result = alloc_object(area, size_class);
+	result = alloc_object(area, size_class, flags);
 
 	/* Check for failure to allocate. */
 	if (!DsaPointerIsValid(result))
@@ -1515,7 +1521,7 @@ transfer_first_span(dsa_area *area,
  * Allocate one object of the requested size class from the given area.
  */
 static inline dsa_pointer
-alloc_object(dsa_area *area, int size_class)
+alloc_object(dsa_area *area, int size_class, int flags)
 {
 	dsa_area_pool *pool = &area->control->pools[size_class];
 	dsa_area_span *span;
@@ -1538,7 +1544,7 @@ alloc_object(dsa_area *area, int size_class)
 	 * fail the request.
 	 */
 	if (!DsaPointerIsValid(pool->spans[1]) &&
-		!ensure_active_superblock(area, pool, size_class))
+		!ensure_active_superblock(area, pool, size_class, flags))
 	{
 		result = InvalidDsaPointer;
 	}
@@ -1604,7 +1610,7 @@ alloc_object(dsa_area *area, int size_class)
  */
 static bool
 ensure_active_superblock(dsa_area *area, dsa_area_pool *pool,
-						 int size_class)
+						 int size_class, int flags)
 {
 	dsa_pointer span_pointer;
 	dsa_pointer start_pointer;
@@ -1736,7 +1742,7 @@ ensure_active_superblock(dsa_area *area, dsa_area_pool *pool,
 	 */
 	if (size_class != DSA_SCLASS_BLOCK_OF_SPANS)
 	{
-		span_pointer = alloc_object(area, DSA_SCLASS_BLOCK_OF_SPANS);
+		span_pointer = alloc_object(area, DSA_SCLASS_BLOCK_OF_SPANS, flags);
 		if (!DsaPointerIsValid(span_pointer))
 			return false;
 		npages = DSA_PAGES_PER_SUPERBLOCK;
@@ -1747,10 +1753,13 @@ ensure_active_superblock(dsa_area *area, dsa_area_pool *pool,
 	segment_map = get_best_segment(area, npages);
 	if (segment_map == NULL)
 	{
-		segment_map = make_new_segment(area, npages);
+		segment_map = make_new_segment(area, npages, flags);
 		if (segment_map == NULL)
 		{
 			LWLockRelease(DSA_AREA_LOCK(area));
+			/* release pre-allocated span descriptor on segment OOM */
+			if (size_class != DSA_SCLASS_BLOCK_OF_SPANS)
+				dsa_free(area, span_pointer);
 			return false;
 		}
 	}
@@ -2122,7 +2131,7 @@ get_best_segment(dsa_area *area, size_t npages)
  * segments would be exceeded.
  */
 static dsa_segment_map *
-make_new_segment(dsa_area *area, size_t requested_pages)
+make_new_segment(dsa_area *area, size_t requested_pages, int flags)
 {
 	dsa_segment_index new_index;
 	size_t		metadata_bytes;
@@ -2132,6 +2141,7 @@ make_new_segment(dsa_area *area, size_t requested_pages)
 	dsa_segment_map *segment_map;
 	dsm_segment *segment;
 	ResourceOwner oldowner;
+	int			dsm_flags;
 
 	Assert(LWLockHeldByMe(DSA_AREA_LOCK(area)));
 
@@ -2245,9 +2255,12 @@ make_new_segment(dsa_area *area, size_t requested_pages)
 	}
 
 	/* Create the segment. */
+	dsm_flags = DSM_CREATE_NULL_IF_MAXSEGMENTS;
+	if (flags & DSA_ALLOC_SOFT_DSM)
+		dsm_flags |= DSM_CREATE_NULL_IF_OOM;
 	oldowner = CurrentResourceOwner;
 	CurrentResourceOwner = area->resowner;
-	segment = dsm_create(total_size, DSM_CREATE_NULL_IF_MAXSEGMENTS);
+	segment = dsm_create(total_size, dsm_flags);
 	CurrentResourceOwner = oldowner;
 	if (segment == NULL)
 		return NULL;

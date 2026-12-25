@@ -26,6 +26,12 @@ tests += {
       't/015_temp_schema_exit_deferrable.pl',
       't/016_heap_scan_stream.pl',
       't/017_toast_oid_reuse.pl',
+      't/018_shared_cache.pl',
+      't/019_shared_cache_races.pl',
+      't/020_shared_cache_correctness.pl',
+      't/021_shared_cache_standby.pl',
+      't/022_shared_cache_commit_gap.pl',
+      't/023_shared_cache_crash_recovery.pl',
     ],
     # The injection points are cluster-wide, so disable installcheck
     'runningcheck': false,

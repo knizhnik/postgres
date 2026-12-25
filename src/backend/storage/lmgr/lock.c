@@ -330,6 +330,9 @@ static HTAB *LockMethodLocalHash;
 
 /* private state for error cleanup */
 static LOCALLOCK *StrongLockInProgress;
+
+/* count of relation locks > ShareUpdateExclusiveLock (holdsStrongLockCount) */
+static int	MyFastPathStrongLockCount = 0;
 static LOCALLOCK *awaitedLock;
 static ResourceOwner awaitedOwner;
 
@@ -1542,6 +1545,9 @@ RemoveLocalLock(LOCALLOCK *locallock)
 		Assert(pg_atomic_read_u32(&FastPathStrongRelationLocks[fasthashcode]) > 0);
 		pg_atomic_fetch_sub_u32(&FastPathStrongRelationLocks[fasthashcode], 1);
 		locallock->holdsStrongLockCount = false;
+		/* maintain MyFastPathStrongLockCount */
+		Assert(MyFastPathStrongLockCount > 0);
+		MyFastPathStrongLockCount--;
 	}
 
 	if (!hash_search(LockMethodLocalHash,
@@ -1872,6 +1878,7 @@ BeginStrongLockAcquire(LOCALLOCK *locallock, uint32 fasthashcode)
 
 	pg_atomic_fetch_add_u32(&FastPathStrongRelationLocks[fasthashcode], 1);
 	locallock->holdsStrongLockCount = true;
+	MyFastPathStrongLockCount++;
 	StrongLockInProgress = locallock;
 }
 
@@ -1903,6 +1910,9 @@ AbortStrongLockAcquire(void)
 	Assert(pg_atomic_read_u32(&FastPathStrongRelationLocks[fasthashcode]) > 0);
 	pg_atomic_fetch_sub_u32(&FastPathStrongRelationLocks[fasthashcode], 1);
 	locallock->holdsStrongLockCount = false;
+	/* maintain MyFastPathStrongLockCount */
+	Assert(MyFastPathStrongLockCount > 0);
+	MyFastPathStrongLockCount--;
 	StrongLockInProgress = NULL;
 }
 
@@ -3568,8 +3578,16 @@ AtPrepare_Locks(void)
 		 * Arrange to not release any strong lock count held by this lock
 		 * entry.  We must retain the count until the prepared transaction is
 		 * committed or rolled back.
+		 *
+		 * Keep MyFastPathStrongLockCount consistent when transferring lock
+		 * ownership to 2PC.
 		 */
-		locallock->holdsStrongLockCount = false;
+		if (locallock->holdsStrongLockCount)
+		{
+			Assert(MyFastPathStrongLockCount > 0);
+			MyFastPathStrongLockCount--;
+			locallock->holdsStrongLockCount = false;
+		}
 
 		/*
 		 * Create a 2PC record.
@@ -4875,4 +4893,41 @@ LockWaiterCount(const LOCKTAG *locktag)
 	LWLockRelease(partitionLock);
 
 	return waiters;
+}
+
+/*
+ * HoldsLockAtOrAboveShareUpdateExclusive -- does this backend hold any
+ * heavyweight lock at or above ShareUpdateExclusiveLock (including on shared
+ * catalogs or non-relation lock tags)?
+ *
+ * Used by the shared cache singleflight wait path so a waiter never sleeps on
+ * a loader that might block on one of the waiter's locks (including
+ * self-conflicting ShareUpdateExclusiveLock).  MyFastPathStrongLockCount tracks
+ * holdsStrongLockCount (> ShareUpdateExclusiveLock on relations), so > 0 is a
+ * valid O(1) fast path; otherwise scan the small per-backend locallock table.
+ */
+bool
+HoldsLockAtOrAboveShareUpdateExclusive(void)
+{
+	HASH_SEQ_STATUS status;
+	LOCALLOCK  *locallock;
+
+	if (MyFastPathStrongLockCount > 0)
+		return true;
+
+	if (LockMethodLocalHash == NULL)
+		return false;
+
+	hash_seq_init(&status, LockMethodLocalHash);
+	while ((locallock = (LOCALLOCK *) hash_seq_search(&status)) != NULL)
+	{
+		if (locallock->nLocks > 0 &&
+			locallock->tag.mode >= ShareUpdateExclusiveLock)
+		{
+			hash_seq_term(&status);
+			return true;
+		}
+	}
+
+	return false;
 }

@@ -69,6 +69,7 @@
 #include "utils/inval.h"
 #include "utils/memutils.h"
 #include "utils/relmapper.h"
+#include "utils/shcache.h"
 #include "utils/snapmgr.h"
 #include "utils/timeout.h"
 #include "utils/timestamp.h"
@@ -2287,6 +2288,7 @@ CommitTransaction(void)
 	TransactionState s = CurrentTransactionState;
 	TransactionId latestXid;
 	bool		is_parallel_worker;
+	bool		has_inval_gap;
 
 	is_parallel_worker = (s->blockState == TBLOCK_PARALLEL_INPROGRESS);
 
@@ -2442,7 +2444,16 @@ CommitTransaction(void)
 	 * Let others know about no transaction in progress by me. Note that this
 	 * must be done _before_ releasing locks we hold and _after_
 	 * RecordTransactionCommit.
+	 *
+	 * If this transaction has catalog invalidations to send, guard the inval
+	 * gap from ProcArrayEndTransaction() until AtEOXact_Inval(true) finishes
+	 * inserting all sinval messages, so concurrent backends never serve
+	 * pre-commit entries from the shared L2 cache once the commit is visible.
 	 */
+	has_inval_gap = TransactionHasPendingInvalidations();
+	if (has_inval_gap)
+		SharedCacheEnterInvalGap();
+
 	ProcArrayEndTransaction(MyProc, latestXid);
 
 	/*
@@ -2486,8 +2497,14 @@ CommitTransaction(void)
 	 * AtEOXact_RelationCache), but before locks are released (if anyone is
 	 * waiting for lock on a relation we've modified, we want them to know
 	 * about the catalog change before they start using the relation).
+	 *
+	 * The commit is already visible to other backends here, but they have not
+	 * been told to invalidate anything yet.
 	 */
+	INJECTION_POINT("commit-before-invalidation", NULL);
 	AtEOXact_Inval(true);
+	if (has_inval_gap)
+		SharedCacheExitInvalGap();
 
 	AtEOXact_MultiXact();
 
@@ -6310,6 +6327,13 @@ xact_redo_commit(xl_xact_parsed_commit *parsed,
 		RecordKnownAssignedTransactionIds(max_xid);
 
 		/*
+		 * Guard the inval gap on Hot Standby just as CommitTransaction() does
+		 * on the primary.
+		 */
+		if (parsed->nmsgs > 0)
+			SharedCacheEnterInvalGap();
+
+		/*
 		 * Hot standby also needs the commit LSN so that readers can safely
 		 * set hint bits.
 		 */
@@ -6328,6 +6352,10 @@ xact_redo_commit(xl_xact_parsed_commit *parsed,
 		ProcessCommittedInvalidationMessages(parsed->msgs, parsed->nmsgs,
 											 XactCompletionRelcacheInitFileInval(parsed->xinfo),
 											 parsed->dbId, parsed->tsId);
+
+		/* exit inval gap across standby commit redo */
+		if (parsed->nmsgs > 0)
+			SharedCacheExitInvalGap();
 
 		/*
 		 * Release locks, if any. We do this for both two phase and normal one

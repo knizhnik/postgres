@@ -3,6 +3,7 @@
 TAP_TESTS = 1
 
 EXTRA_INSTALL=src/test/modules/injection_points \
+	src/test/modules/xid_wraparound \
 	contrib/pageinspect \
 	contrib/test_decoding
 

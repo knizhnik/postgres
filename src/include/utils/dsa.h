@@ -73,6 +73,11 @@ typedef pg_atomic_uint64 dsa_pointer_atomic;
 #define DSA_ALLOC_HUGE		0x01	/* allow huge allocation (> 1 GB) */
 #define DSA_ALLOC_NO_OOM	0x02	/* no failure if out-of-memory */
 #define DSA_ALLOC_ZERO		0x04	/* zero allocated memory */
+/*
+ * soft-fail backing DSM segment creation (combine with DSA_ALLOC_NO_OOM
+ * to return InvalidDsaPointer)
+ */
+#define DSA_ALLOC_SOFT_DSM	0x08
 
 /* A sentinel value for dsa_pointer used to indicate failure to allocate. */
 #define InvalidDsaPointer ((dsa_pointer) 0)

@@ -17,11 +17,14 @@
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
+#include "catalog/catalog.h"
 #include "catalog/partition.h"
 #include "catalog/pg_inherits.h"
+#include "miscadmin.h"
 #include "partitioning/partbounds.h"
 #include "partitioning/partdesc.h"
 #include "utils/builtins.h"
+#include "utils/datum.h"
 #include "utils/fmgroids.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
@@ -29,6 +32,8 @@
 #include "utils/memutils.h"
 #include "utils/partcache.h"
 #include "utils/rel.h"
+#include "utils/relcache.h"
+#include "utils/shcache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -48,6 +53,19 @@ typedef struct PartitionDirectoryEntry
 
 static PartitionDesc RelationBuildPartitionDesc(Relation rel,
 												bool omit_detached);
+
+/* shared L2 PartitionDesc cache helpers */
+static PartitionDesc RelationBuildPartitionDescInternal(Relation rel,
+														PartitionKey partkey,
+														bool omit_detached,
+														bool *is_omit_out);
+static bool PartDescIsShareable(Relation rel);
+static char *PartDescSerializeImage(Oid relid, PartitionKey partkey,
+									PartitionDesc partdesc, Size *len_out);
+static PartitionDesc PartDescMaterializeImage(Relation rel,
+											  PartitionKey partkey,
+											  const char *data, Size len,
+											  const ShCacheLoadHandle *sh_handle);
 
 
 /*
@@ -110,7 +128,111 @@ RelationGetPartitionDesc(Relation rel, bool omit_detached)
 }
 
 /*
- * RelationBuildPartitionDesc
+ * Probe shared L2 cache before building PartitionDesc from catalogs, and
+ * fall back to RelationBuildPartitionDescInternal() on miss/ineligibility.
+ */
+static PartitionDesc
+RelationBuildPartitionDesc(Relation rel, bool omit_detached)
+{
+	PartitionKey partkey = RelationGetPartitionKey(rel);
+	PartitionDesc partdesc = NULL;
+	bool		is_omit = false;
+
+	/*
+	 * An omit-detached lookup can skip detached partitions only when some
+	 * exist. When rd_partdesc == NULL we can still safely probe L2 first: L2
+	 * only caches complete descriptors (!detached_exist && !is_omit), and
+	 * DETACH CONCURRENTLY invalidates via pg_inherits; on miss, build below
+	 * and publish only when the built descriptor has neither detached
+	 * partitions nor omitted entries (!is_omit).
+	 */
+	if ((!omit_detached ||
+		 rel->rd_partdesc == NULL ||
+		 !rel->rd_partdesc->detached_exist) &&
+		PartDescIsShareable(rel) &&
+		SharedCacheCanUse())
+	{
+		void	   *sh_data = NULL;
+		Size		sh_len = 0;
+		ShCacheLoadHandle sh_handle;
+		ShCacheLookupResult sh_res;
+
+		sh_res = SharedCacheLookupOrBeginLoad(SHCACHE_KIND_PARTDESC,
+											  MyDatabaseId,
+											  0,
+											  (uint32) RelationGetRelid(rel),
+											  NULL,
+											  0,
+											  &sh_data,
+											  &sh_len,
+											  &sh_handle);
+		if (sh_res == SHCACHE_FOUND)
+		{
+			if (!PartDescIsShareable(rel))
+				SharedCacheRejectHitInstall(&sh_handle);
+			else
+				partdesc = PartDescMaterializeImage(rel, partkey,
+													(const char *) sh_data,
+													sh_len,
+													&sh_handle);
+			pfree(sh_data);
+			if (partdesc != NULL)
+			{
+				RelationRefreshMemSize(rel);
+				return partdesc;
+			}
+		}
+		else if (sh_res == SHCACHE_MISS_LOAD)
+		{
+			PartitionDesc volatile loaded_partdesc = NULL;
+
+			PG_TRY();
+			{
+				loaded_partdesc = RelationBuildPartitionDescInternal(rel, partkey,
+																	 omit_detached,
+																	 &is_omit);
+
+				if (loaded_partdesc != NULL &&
+					!loaded_partdesc->detached_exist &&
+					!is_omit &&
+					PartDescIsShareable(rel) &&
+					SharedCacheCanUse())
+				{
+					Size		img_len = 0;
+					char	   *img_buf = PartDescSerializeImage(RelationGetRelid(rel),
+																 partkey,
+																 loaded_partdesc,
+																 &img_len);
+
+					if (img_buf != NULL)
+					{
+						SharedCacheFinishLoad(&sh_handle, img_buf, img_len, true);
+						pfree(img_buf);
+					}
+				}
+				SharedCacheAbortLoad(&sh_handle);
+			}
+			PG_CATCH();
+			{
+				SharedCacheAbortLoadOnError(&sh_handle);
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
+
+			partdesc = loaded_partdesc;
+			RelationRefreshMemSize(rel);
+			return partdesc;
+		}
+	}
+
+	partdesc = RelationBuildPartitionDescInternal(rel, partkey,
+												  omit_detached, &is_omit);
+	RelationRefreshMemSize(rel);
+	return partdesc;
+}
+
+/*
+ * RelationBuildPartitionDescInternal
  *		Form rel's partition descriptor, and store in relcache entry
  *
  * Partition descriptor is a complex structure; to avoid complicated logic to
@@ -131,7 +253,8 @@ RelationGetPartitionDesc(Relation rel, bool omit_detached)
  * for them.
  */
 static PartitionDesc
-RelationBuildPartitionDesc(Relation rel, bool omit_detached)
+RelationBuildPartitionDescInternal(Relation rel, PartitionKey partkey,
+								   bool omit_detached, bool *is_omit_out)
 {
 	PartitionDesc partdesc;
 	PartitionBoundInfo boundinfo = NULL;
@@ -146,7 +269,6 @@ RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 	int			i,
 				nparts;
 	bool		retried = false;
-	PartitionKey partkey = RelationGetPartitionKey(rel);
 	MemoryContext new_pdcxt;
 	MemoryContext oldcxt;
 	int		   *mapping;
@@ -411,6 +533,7 @@ retry:
 		rel->rd_partdesc = partdesc;
 	}
 
+	*is_omit_out = is_omit;
 	return partdesc;
 }
 
@@ -504,4 +627,390 @@ get_default_oid_from_partdesc(PartitionDesc partdesc)
 		return partdesc->oids[partdesc->boundinfo->default_index];
 
 	return InvalidOid;
+}
+
+/* ----------------------------------------------------------------
+ *		Shared L2 PartitionDesc Serialization and Materialization
+ * ----------------------------------------------------------------
+ */
+
+#define PARTDESC_IMAGE_MAGIC	0x5044494D	/* "PDIM" */
+
+typedef struct PartDescImageHeader
+{
+	uint32		magic;
+	Oid			relid;
+	int32		nparts;
+	char		strategy;
+	uint8		has_kind;
+	int16		partnatts;
+	int32		ndatums;
+	int32		nindexes;
+	int32		null_index;
+	int32		default_index;
+	uint32		interleaved_nmembers;
+} PartDescImageHeader;
+
+static inline void
+pdimg_write_bytes(char **cur, const void *src, Size len)
+{
+	if (len > 0)
+	{
+		memcpy(*cur, src, len);
+		*cur += len;
+	}
+}
+
+static inline void
+pdimg_write_u32(char **cur, uint32 val)
+{
+	memcpy(*cur, &val, sizeof(uint32));
+	*cur += sizeof(uint32);
+}
+
+static inline bool
+pdimg_read_bytes(const char **cur, const char *end, void *dst, Size len)
+{
+	if ((Size) (end - *cur) < len)
+		return false;
+	if (len > 0)
+	{
+		memcpy(dst, *cur, len);
+		*cur += len;
+	}
+	return true;
+}
+
+static inline bool
+pdimg_read_u32(const char **cur, const char *end, uint32 *val_out)
+{
+	return pdimg_read_bytes(cur, end, val_out, sizeof(uint32));
+}
+
+/* Failing to publish must not fail the query */
+static char *
+pdimg_alloc(Size len)
+{
+	if (!AllocSizeIsValid(len))
+		return NULL;
+	return (char *) MemoryContextAllocExtended(CurTransactionContext, len,
+											   MCXT_ALLOC_NO_OOM);
+}
+
+static bool
+PartDescIsShareable(Relation rel)
+{
+	if (rel == NULL ||
+		!rel->rd_isvalid ||
+		rel->rd_isnailed ||
+		rel->rd_partkey == NULL ||
+		rel->rd_partkey_amproc_gen != RelCacheGetAmprocGen() ||
+		RelationGetRelid(rel) < FirstNormalObjectId ||
+		IsSharedRelation(RelationGetRelid(rel)) ||
+		rel->rd_rel->relisshared ||
+		rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP ||
+		rel->rd_createSubid != InvalidSubTransactionId ||
+		rel->rd_firstRelfilelocatorSubid != InvalidSubTransactionId ||
+		rel->rd_newRelfilelocatorSubid != InvalidSubTransactionId ||
+		rel->rd_droppedSubid != InvalidSubTransactionId)
+		return false;
+
+	return true;
+}
+
+static char *
+PartDescSerializeImage(Oid relid, PartitionKey partkey,
+					   PartitionDesc partdesc, Size *len_out)
+{
+	PartDescImageHeader hdr;
+	Size		total_len;
+	char	   *buf;
+	char	   *cur;
+
+	*len_out = 0;
+	if (partkey == NULL || partdesc == NULL || partdesc->detached_exist)
+		return NULL;
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.magic = PARTDESC_IMAGE_MAGIC;
+	hdr.relid = relid;
+	hdr.nparts = partdesc->nparts;
+	hdr.strategy = partkey->strategy;
+	hdr.partnatts = partkey->partnatts;
+
+	total_len = sizeof(PartDescImageHeader);
+
+	if (partdesc->nparts > 0)
+	{
+		PartitionBoundInfo bi = partdesc->boundinfo;
+		bool		hash_part = (partkey->strategy == PARTITION_STRATEGY_HASH);
+		int			natts = hash_part ? 2 : partkey->partnatts;
+		int			x;
+
+		if (bi == NULL)
+			return NULL;
+
+		hdr.has_kind = (bi->kind != NULL && bi->ndatums > 0) ? 1 : 0;
+		hdr.ndatums = bi->ndatums;
+		hdr.nindexes = bi->nindexes;
+		hdr.null_index = bi->null_index;
+		hdr.default_index = bi->default_index;
+		hdr.interleaved_nmembers = (uint32) bms_num_members(bi->interleaved_parts);
+
+		total_len += (Size) partdesc->nparts * sizeof(Oid);
+		total_len += (Size) partdesc->nparts * sizeof(bool);
+		total_len += (Size) bi->nindexes * sizeof(int);
+		total_len += (Size) hdr.interleaved_nmembers * sizeof(int32);
+
+		if (hdr.has_kind)
+			total_len += (Size) bi->ndatums * partkey->partnatts *
+				sizeof(PartitionRangeDatumKind);
+
+		for (int i = 0; i < bi->ndatums; i++)
+		{
+			for (int j = 0; j < natts; j++)
+			{
+				if (!hdr.has_kind ||
+					bi->kind[i][j] == PARTITION_RANGE_DATUM_VALUE)
+				{
+					bool		byval = hash_part ? true : partkey->parttypbyval[j];
+					int			typlen = hash_part ? (int) sizeof(int32) : partkey->parttyplen[j];
+
+					if (byval)
+						total_len += sizeof(Datum);
+					else
+					{
+						Size		dsz = datumGetSize(bi->datums[i][j], false, typlen);
+
+						total_len += sizeof(uint32) + dsz;
+					}
+				}
+			}
+		}
+
+		buf = pdimg_alloc(total_len);
+		if (buf == NULL)
+			return NULL;
+		cur = buf;
+		pdimg_write_bytes(&cur, &hdr, sizeof(hdr));
+		pdimg_write_bytes(&cur, partdesc->oids,
+						  (Size) partdesc->nparts * sizeof(Oid));
+		pdimg_write_bytes(&cur, partdesc->is_leaf,
+						  (Size) partdesc->nparts * sizeof(bool));
+		pdimg_write_bytes(&cur, bi->indexes,
+						  (Size) bi->nindexes * sizeof(int));
+
+		x = -1;
+		while ((x = bms_next_member(bi->interleaved_parts, x)) >= 0)
+		{
+			int32		member = (int32) x;
+
+			pdimg_write_bytes(&cur, &member, sizeof(int32));
+		}
+
+		if (hdr.has_kind)
+		{
+			for (int i = 0; i < bi->ndatums; i++)
+				pdimg_write_bytes(&cur, bi->kind[i],
+								  (Size) partkey->partnatts *
+								  sizeof(PartitionRangeDatumKind));
+		}
+
+		for (int i = 0; i < bi->ndatums; i++)
+		{
+			for (int j = 0; j < natts; j++)
+			{
+				if (!hdr.has_kind ||
+					bi->kind[i][j] == PARTITION_RANGE_DATUM_VALUE)
+				{
+					bool		byval = hash_part ? true : partkey->parttypbyval[j];
+					int			typlen = hash_part ? (int) sizeof(int32) : partkey->parttyplen[j];
+
+					if (byval)
+					{
+						pdimg_write_bytes(&cur, &bi->datums[i][j], sizeof(Datum));
+					}
+					else
+					{
+						uint32		dsz = (uint32) datumGetSize(bi->datums[i][j],
+																false, typlen);
+
+						pdimg_write_u32(&cur, dsz);
+						pdimg_write_bytes(&cur, DatumGetPointer(bi->datums[i][j]), dsz);
+					}
+				}
+			}
+		}
+	}
+	else
+	{
+		buf = pdimg_alloc(total_len);
+		if (buf == NULL)
+			return NULL;
+		cur = buf;
+		pdimg_write_bytes(&cur, &hdr, sizeof(hdr));
+	}
+
+	Assert((Size) (cur - buf) == total_len);
+	*len_out = total_len;
+	return buf;
+}
+
+static PartitionDesc
+PartDescMaterializeImage(Relation rel, PartitionKey partkey,
+						 const char *data, Size len,
+						 const ShCacheLoadHandle *sh_handle)
+{
+	PartDescImageHeader hdr;
+	const char *cur = data;
+	const char *end = data + len;
+	MemoryContext new_pdcxt;
+	MemoryContext oldcxt;
+	PartitionDesc partdesc;
+
+	if (partkey == NULL || !pdimg_read_bytes(&cur, end, &hdr, sizeof(hdr)))
+	{
+		SharedCacheRejectHitInstall(sh_handle);
+		return NULL;
+	}
+	if (hdr.magic != PARTDESC_IMAGE_MAGIC ||
+		hdr.relid != RelationGetRelid(rel) ||
+		hdr.nparts < 0 ||
+		hdr.strategy != partkey->strategy ||
+		hdr.partnatts != partkey->partnatts)
+	{
+		SharedCacheRejectHitInstall(sh_handle);
+		return NULL;
+	}
+
+	new_pdcxt = AllocSetContextCreate(CurTransactionContext,
+									  "partition descriptor",
+									  ALLOCSET_SMALL_SIZES);
+	MemoryContextCopyAndSetIdentifier(new_pdcxt,
+									  RelationGetRelationName(rel));
+
+	oldcxt = MemoryContextSwitchTo(new_pdcxt);
+	partdesc = palloc0_object(PartitionDescData);
+	partdesc->nparts = hdr.nparts;
+	partdesc->detached_exist = false;
+
+	if (hdr.nparts > 0)
+	{
+		PartitionBoundInfo bi;
+		bool		hash_part = (partkey->strategy == PARTITION_STRATEGY_HASH);
+		int			natts = hash_part ? 2 : partkey->partnatts;
+
+		if (hdr.ndatums < 0 || hdr.nindexes < 0)
+			goto fail;
+
+		partdesc->last_found_datum_index = -1;
+		partdesc->last_found_count = 0;
+		partdesc->oids = palloc_array(Oid, hdr.nparts);
+		partdesc->is_leaf = palloc_array(bool, hdr.nparts);
+		if (!pdimg_read_bytes(&cur, end, partdesc->oids,
+							  (Size) hdr.nparts * sizeof(Oid)) ||
+			!pdimg_read_bytes(&cur, end, partdesc->is_leaf,
+							  (Size) hdr.nparts * sizeof(bool)))
+			goto fail;
+
+		bi = palloc0_object(PartitionBoundInfoData);
+		partdesc->boundinfo = bi;
+		bi->strategy = hdr.strategy;
+		bi->ndatums = hdr.ndatums;
+		bi->nindexes = hdr.nindexes;
+		bi->null_index = hdr.null_index;
+		bi->default_index = hdr.default_index;
+
+		bi->indexes = palloc_array(int, Max(hdr.nindexes, 1));
+		if (!pdimg_read_bytes(&cur, end, bi->indexes,
+							  (Size) hdr.nindexes * sizeof(int)))
+			goto fail;
+
+		for (uint32 m = 0; m < hdr.interleaved_nmembers; m++)
+		{
+			int32		member;
+
+			if (!pdimg_read_bytes(&cur, end, &member, sizeof(int32)) || member < 0)
+				goto fail;
+			bi->interleaved_parts = bms_add_member(bi->interleaved_parts, member);
+		}
+
+		bi->datums = palloc0_array(Datum *, Max(hdr.ndatums, 1));
+		if (hdr.has_kind && hdr.ndatums > 0)
+		{
+			PartitionRangeDatumKind *boundKinds;
+
+			bi->kind = palloc_array(PartitionRangeDatumKind *, hdr.ndatums);
+			boundKinds = palloc_array(PartitionRangeDatumKind,
+									  (Size) hdr.ndatums * partkey->partnatts);
+			if (!pdimg_read_bytes(&cur, end, boundKinds,
+								  (Size) hdr.ndatums * partkey->partnatts *
+								  sizeof(PartitionRangeDatumKind)))
+				goto fail;
+			for (int i = 0; i < hdr.ndatums; i++)
+				bi->kind[i] = &boundKinds[i * partkey->partnatts];
+		}
+
+		if (hdr.ndatums > 0)
+		{
+			Datum	   *boundDatums = palloc0_array(Datum, (Size) hdr.ndatums * natts);
+
+			for (int i = 0; i < hdr.ndatums; i++)
+			{
+				bi->datums[i] = &boundDatums[i * natts];
+				for (int j = 0; j < natts; j++)
+				{
+					if (!hdr.has_kind ||
+						bi->kind[i][j] == PARTITION_RANGE_DATUM_VALUE)
+					{
+						bool		byval = hash_part ? true : partkey->parttypbyval[j];
+
+						if (byval)
+						{
+							if (!pdimg_read_bytes(&cur, end, &bi->datums[i][j],
+												  sizeof(Datum)))
+								goto fail;
+						}
+						else
+						{
+							uint32		dsz;
+							void	   *dptr;
+
+							if (!pdimg_read_u32(&cur, end, &dsz))
+								goto fail;
+							dptr = palloc(Max(dsz, 1));
+							if (!pdimg_read_bytes(&cur, end, dptr, dsz))
+								goto fail;
+							bi->datums[i][j] = PointerGetDatum(dptr);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if (cur != end || !PartDescIsShareable(rel))
+		goto fail;
+
+	MemoryContextSwitchTo(oldcxt);
+
+	if (!SharedCacheConfirmHitInstall(sh_handle))
+	{
+		MemoryContextDelete(new_pdcxt);
+		return NULL;
+	}
+
+	MemoryContextSetParent(new_pdcxt, CacheMemoryContext);
+
+	if (rel->rd_pdcxt != NULL)
+		MemoryContextSetParent(rel->rd_pdcxt, new_pdcxt);
+	rel->rd_pdcxt = new_pdcxt;
+	rel->rd_partdesc = partdesc;
+	return partdesc;
+
+fail:
+	MemoryContextSwitchTo(oldcxt);
+	SharedCacheRejectHitInstall(sh_handle);
+	MemoryContextDelete(new_pdcxt);
+	return NULL;
 }

@@ -456,4 +456,7 @@ extern void VirtualXactLockTableInsert(VirtualTransactionId vxid);
 extern void VirtualXactLockTableCleanup(void);
 extern bool VirtualXactLock(VirtualTransactionId vxid, bool wait);
 
+/* check whether backend holds any heavyweight lock >= ShareUpdateExclusive */
+extern bool HoldsLockAtOrAboveShareUpdateExclusive(void);
+
 #endif							/* LOCK_H_ */

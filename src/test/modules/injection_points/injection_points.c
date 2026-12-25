@@ -17,6 +17,7 @@
 
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "injection_points.h"
@@ -40,6 +41,9 @@ PG_MODULE_MAGIC;
 /* Maximum number of waits usable in injection points at once */
 #define INJ_MAX_WAIT	8
 #define INJ_NAME_MAXLEN	64
+
+/* Maximum number of distinct point names tracked by the wait statistics */
+#define INJ_MAX_WAIT_STATS	16
 
 /* Thresholds of waits */
 #define INJ_WAIT_INITIAL_US		10	/* 10us */
@@ -67,6 +71,18 @@ typedef struct InjectionPointSharedState
 
 	/* Names of injection points attached to wait counters */
 	char		name[INJ_MAX_WAIT][INJ_NAME_MAXLEN];
+
+	/*
+	 * Per-name statistics of waits, protected by "lock".  "entered" counts
+	 * the waits that registered themselves, "left" the ones that finished
+	 * (woken up or aborted).  Unlike the wait event shown in
+	 * pg_stat_activity, which can lag behind while a woken waiter finishes
+	 * its back-off sleep, these are updated exactly when a wait begins and
+	 * ends, so tests can tell "currently waiting" from "just woken".
+	 */
+	char		stat_name[INJ_MAX_WAIT_STATS][INJ_NAME_MAXLEN];
+	uint64		stat_entered[INJ_MAX_WAIT_STATS];
+	uint64		stat_left[INJ_MAX_WAIT_STATS];
 } InjectionPointSharedState;
 
 /* Pointer to shared-memory state. */
@@ -104,6 +120,9 @@ injection_point_init_state(void *ptr, void *arg)
 
 	SpinLockInit(&state->lock);
 	memset(state->name, 0, sizeof(state->name));
+	memset(state->stat_name, 0, sizeof(state->stat_name));
+	memset(state->stat_entered, 0, sizeof(state->stat_entered));
+	memset(state->stat_left, 0, sizeof(state->stat_left));
 	for (int i = 0; i < INJ_MAX_WAIT; i++)
 		pg_atomic_init_u32(&state->wait_counts[i], 0);
 }
@@ -223,14 +242,50 @@ injection_notice(const char *name, const void *private_data, void *arg)
 }
 
 /*
- * Error cleanup callback for injection point waits.
+ * Find the wait statistics slot of a point name, optionally creating it.
+ * Must be called with inj_state->lock held.  Returns -1 if not found and no
+ * free slot is left.
+ */
+static int
+injection_wait_stat_slot(const char *name, bool create)
+{
+	int			free_slot = -1;
+
+	for (int i = 0; i < INJ_MAX_WAIT_STATS; i++)
+	{
+		if (inj_state->stat_name[i][0] == '\0')
+		{
+			if (free_slot < 0)
+				free_slot = i;
+		}
+		else if (strcmp(inj_state->stat_name[i], name) == 0)
+			return i;
+	}
+
+	if (create && free_slot >= 0)
+	{
+		strlcpy(inj_state->stat_name[free_slot], name, INJ_NAME_MAXLEN);
+		inj_state->stat_entered[free_slot] = 0;
+		inj_state->stat_left[free_slot] = 0;
+		return free_slot;
+	}
+	return -1;
+}
+
+/*
+ * Error cleanup callback for injection point waits.  Also called on the
+ * normal exit path.
  */
 static void
 injection_wait_cleanup(int code, Datum arg)
 {
 	int			index = DatumGetInt32(arg);
+	int			stat;
 
 	SpinLockAcquire(&inj_state->lock);
+	stat = injection_wait_stat_slot(inj_state->name[index], false);
+	if (stat >= 0)
+		inj_state->stat_left[stat]++;
 	inj_state->name[index][0] = '\0';
 	SpinLockRelease(&inj_state->lock);
 }
@@ -245,6 +300,7 @@ injection_wait(const char *name, const void *private_data, void *arg)
 	const InjectionPointCondition *condition = private_data;
 	char	   *argstr = arg;
 	int			delay_us = 0;
+	int			stat;
 
 	/*
 	 * Check the condition before attaching to the shared state: attaching
@@ -275,6 +331,9 @@ injection_wait(const char *name, const void *private_data, void *arg)
 			index = i;
 			strlcpy(inj_state->name[i], name, INJ_NAME_MAXLEN);
 			old_wait_counts = pg_atomic_read_u32(&inj_state->wait_counts[i]);
+			stat = injection_wait_stat_slot(name, true);
+			if (stat >= 0)
+				inj_state->stat_entered[stat]++;
 			break;
 		}
 	}
@@ -509,6 +568,38 @@ injection_points_wakeup(PG_FUNCTION_ARGS)
 
 	pg_atomic_fetch_add_u32(&inj_state->wait_counts[index], 1);
 	PG_RETURN_VOID();
+}
+
+/*
+ * SQL function returning how many waits on an injection point have started
+ * and finished since server start.  A wait is in progress when
+ * entered > left.  The point is that, once injection_points_wakeup() has been
+ * called, "left" advances only when the waiter has really left the wait, which
+ * pg_stat_activity.wait_event does not show promptly.
+ */
+PG_FUNCTION_INFO_V1(injection_points_wait_stats);
+Datum
+injection_points_wait_stats(PG_FUNCTION_ARGS)
+{
+	char	   *name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	TupleDesc	tupdesc;
+	Datum		values[2];
+	bool		nulls[2] = {false, false};
+	int			stat;
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+
+	if (inj_state == NULL)
+		injection_init_shmem();
+
+	SpinLockAcquire(&inj_state->lock);
+	stat = injection_wait_stat_slot(name, false);
+	values[0] = Int64GetDatum(stat >= 0 ? (int64) inj_state->stat_entered[stat] : 0);
+	values[1] = Int64GetDatum(stat >= 0 ? (int64) inj_state->stat_left[stat] : 0);
+	SpinLockRelease(&inj_state->lock);
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }
 
 /*

@@ -51,10 +51,12 @@
  *	PrepareToInvalidateCacheTuple() routine provides the knowledge of which
  *	catcaches may need invalidation for a given tuple.
  *
- *	Also, whenever we see an operation on a pg_class, pg_attribute, or
- *	pg_index tuple, we register a relcache flush operation for the relation
- *	described by that tuple (as specified in CacheInvalidateHeapTuple()).
- *	Likewise for pg_constraint tuples for foreign keys on relations.
+ *	Also, whenever we see an operation on a pg_class, pg_attribute,
+ *	pg_index (for both indexrelid and indrelid), pg_constraint (for any
+ *	relation constraint), pg_attrdef, pg_statistic_ext, pg_inherits (for both
+ *	child and parent), or pg_partitioned_table tuple, we register a relcache
+ *	flush operation for the affected relation(s) (as specified in
+ *	CacheInvalidateHeapTupleCommon()).
  *
  *	We keep the relcache flush requests in lists separate from the catcache
  *	tuple flush requests.  This allows us to issue all the pending catcache
@@ -118,7 +120,11 @@
 #include "access/xact.h"
 #include "access/xloginsert.h"
 #include "catalog/catalog.h"
+#include "catalog/pg_attrdef.h"
 #include "catalog/pg_constraint.h"
+#include "catalog/pg_inherits.h"
+#include "catalog/pg_partitioned_table.h"
+#include "catalog/pg_statistic_ext.h"
 #include "miscadmin.h"
 #include "storage/procnumber.h"
 #include "storage/sinval.h"
@@ -130,6 +136,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/relmapper.h"
+#include "utils/shcache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -808,6 +815,9 @@ InvalidateSystemCachesExtended(bool debug_discard)
 
 		ccitem->function(ccitem->arg, InvalidOid);
 	}
+
+	if (!HistoricSnapshotActive())
+		SharedCacheClearHistoricTaint();
 }
 
 /*
@@ -1162,7 +1172,15 @@ ProcessCommittedInvalidationMessages(SharedInvalidationMessage *msgs,
 		}
 	}
 
+	/*
+	 * Cover standby_redo() (XLOG_INVALIDATIONS) and multi-WRITE_QUANTUM
+	 * batches where SendSharedInvalidMessages() acquires SInvalWriteLock
+	 * multiple times; nests safely inside xact_redo_commit() /
+	 * heap_xlog_inplace() via shcacheInvalGapDepth.
+	 */
+	SharedCacheEnterInvalGap();
 	SendSharedInvalidMessages(msgs, nmsgs);
+	SharedCacheExitInvalGap();
 
 	if (RelcacheInitFileInval)
 		RelationCacheInitFilePostInvalidate();
@@ -1520,7 +1538,16 @@ CacheInvalidateHeapTupleCommon(Relation relation,
 		 * for the index relation.  As above, we don't know the shared status
 		 * of the index, but in practice it doesn't matter since indexes of
 		 * shared catalogs can't have such updates.
+		 *
+		 * Also invalidate the owning table unconditionally so L2 relcache
+		 * images (which cache rd_indexlist, rd_pkindex, and rd_replidindex
+		 * eagerly) stay coherent even when L2 is enabled only on a standby
+		 * replaying primary WAL or toggled via PGC_SIGHUP during an open DDL
+		 * transaction.
 		 */
+		if (OidIsValid(indextup->indrelid))
+			RegisterRelcacheInvalidation(info, MyDatabaseId,
+										 indextup->indrelid);
 		relationId = indextup->indexrelid;
 		databaseId = MyDatabaseId;
 	}
@@ -1531,15 +1558,67 @@ CacheInvalidateHeapTupleCommon(Relation relation,
 		/*
 		 * Foreign keys are part of relcache entries, too, so send out an
 		 * inval for the table that the FK applies to.
+		 *
+		 * Invalidate all table constraint changes unconditionally so L2
+		 * relcache images (which cache TupleConstr and rd_fkeylist eagerly)
+		 * stay coherent on standbys and across dynamic L2 enablement.
 		 */
-		if (constrtup->contype == CONSTRAINT_FOREIGN &&
-			OidIsValid(constrtup->conrelid))
+		if (OidIsValid(constrtup->conrelid))
 		{
 			relationId = constrtup->conrelid;
 			databaseId = MyDatabaseId;
 		}
 		else
 			return;
+	}
+
+	/*
+	 * Extended relcache invalidations for metadata eagerly cached in L2
+	 * relcache/partdesc images (defaults, extended stats, inheritance, and
+	 * partitioning), emitted unconditionally for standby L2 coherence and
+	 * open-DDL reload safety.  Relations with triggers, rules, or RLS
+	 * policies are excluded by RelCacheIsShareable() and invalidated
+	 * explicitly by DDL.
+	 */
+	else if (tupleRelId == AttrDefaultRelationId)
+	{
+		Form_pg_attrdef adtup = (Form_pg_attrdef) GETSTRUCT(tuple);
+
+		if (!OidIsValid(adtup->adrelid))
+			return;
+		relationId = adtup->adrelid;
+		databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == StatisticExtRelationId)
+	{
+		Form_pg_statistic_ext stxtup = (Form_pg_statistic_ext) GETSTRUCT(tuple);
+
+		if (!OidIsValid(stxtup->stxrelid))
+			return;
+		relationId = stxtup->stxrelid;
+		databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == InheritsRelationId)
+	{
+		Form_pg_inherits inhtup = (Form_pg_inherits) GETSTRUCT(tuple);
+
+		if (OidIsValid(inhtup->inhparent))
+			RegisterRelcacheInvalidation(info, MyDatabaseId,
+										 inhtup->inhparent);
+		if (!OidIsValid(inhtup->inhrelid))
+			return;
+		relationId = inhtup->inhrelid;
+		databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == PartitionedRelationId)
+	{
+		Form_pg_partitioned_table parttup =
+			(Form_pg_partitioned_table) GETSTRUCT(tuple);
+
+		if (!OidIsValid(parttup->partrelid))
+			return;
+		relationId = parttup->partrelid;
+		databaseId = MyDatabaseId;
 	}
 	else
 		return;
@@ -1919,6 +1998,25 @@ CallRelSyncCallbacks(Oid relid)
 
 		ccitem->function(ccitem->arg, relid);
 	}
+}
+
+/*
+ * TransactionHasPendingInvalidations
+ *
+ * True if the current transaction has queued invalidations that are not yet
+ * sent, i.e. it has changed catalogs.  Its catalog snapshot can then see
+ * uncommitted rows, which must not be published to the shared cache.
+ */
+bool
+TransactionHasPendingInvalidations(void)
+{
+	return transInvalInfo != NULL || inplaceInvalInfo != NULL;
+}
+
+bool
+HasPendingInplaceInvalidations(void)
+{
+	return inplaceInvalInfo != NULL;
 }
 
 /*

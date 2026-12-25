@@ -90,6 +90,7 @@ RelationBuildPartitionKey(Relation relation)
 	MemoryContext partkeycxt,
 				oldcxt;
 	int16		procnum;
+	uint64		amproc_gen;
 
 	tuple = SearchSysCache1(PARTRELID,
 							ObjectIdGetDatum(RelationGetRelid(relation)));
@@ -106,6 +107,12 @@ RelationBuildPartitionKey(Relation relation)
 
 	key = (PartitionKey) MemoryContextAllocZero(partkeycxt,
 												sizeof(PartitionKeyData));
+
+	/*
+	 * Snapshot OpClassAmprocGen before looking up pg_opclass / pg_amproc so
+	 * any concurrent or subsequent AMPROCNUM invalidation will be detected.
+	 */
+	amproc_gen = RelCacheGetAmprocGen();
 
 	/* Fixed-length attributes */
 	form = (Form_pg_partitioned_table) GETSTRUCT(tuple);
@@ -266,6 +273,7 @@ RelationBuildPartitionKey(Relation relation)
 	MemoryContextSetParent(partkeycxt, CacheMemoryContext);
 	relation->rd_partkeycxt = partkeycxt;
 	relation->rd_partkey = key;
+	relation->rd_partkey_amproc_gen = amproc_gen;
 }
 
 /*

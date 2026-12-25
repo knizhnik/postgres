@@ -130,6 +130,8 @@ typedef struct RelationData
 	/* data managed by RelationGetPartitionKey: */
 	PartitionKey rd_partkey;	/* partition key, or NULL */
 	MemoryContext rd_partkeycxt;	/* private context for rd_partkey, if any */
+	uint64		rd_partkey_amproc_gen;	/* OpClassAmprocGen when rd_partkey
+										 * was built */
 
 	/* data managed by RelationGetPartitionDesc: */
 	PartitionDesc rd_partdesc;	/* partition descriptor, or NULL */

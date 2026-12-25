@@ -1937,3 +1937,12 @@ LWLockHeldByMeInMode(LWLock *lock, LWLockMode mode)
 	}
 	return false;
 }
+
+/*
+ * LWLockHoldingAny - returns true if the current process holds any LWLock
+ */
+bool
+LWLockHoldingAny(void)
+{
+	return num_held_lwlocks > 0;
+}

@@ -122,6 +122,7 @@
 #include "utils/injection_point.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
+#include "utils/shcache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -1734,6 +1735,13 @@ SetupHistoricSnapshot(Snapshot historic_snapshot, HTAB *tuplecids)
 {
 	Assert(historic_snapshot != NULL);
 
+	/*
+	 * Entries loaded into L1 under a historic snapshot remain there after
+	 * TeardownHistoricSnapshot() until InvalidateSystemCaches() runs; keep L2
+	 * out of use until that reset completes.
+	 */
+	SharedCacheMarkHistoricTaint();
+
 	/* setup the timetravel snapshot */
 	HistoricSnapshot = historic_snapshot;
 
@@ -1748,6 +1756,8 @@ SetupHistoricSnapshot(Snapshot historic_snapshot, HTAB *tuplecids)
 void
 TeardownHistoricSnapshot(bool is_error)
 {
+	/* prevent L2 reuse while historic entries linger in L1 */
+	SharedCacheMarkHistoricTaint();
 	HistoricSnapshot = NULL;
 	HistoricTupleCidHash = NULL;
 }

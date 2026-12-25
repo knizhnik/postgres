@@ -697,6 +697,7 @@ dsm_impl_windows(dsm_op op, dsm_handle handle, Size request_size,
 			 */
 			if (hmap)
 				CloseHandle(hmap);
+			errno = EEXIST;		/* distinguish handle collision from OOM */
 			return false;
 		}
 

@@ -21,6 +21,7 @@
 #include "access/xlogutils.h"
 #include "storage/freespace.h"
 #include "storage/standby.h"
+#include "utils/shcache.h"
 
 /*
  * Clear visibility map bits for a single heap block during heap redo.
@@ -1276,6 +1277,10 @@ heap_xlog_inplace(XLogReaderState *record)
 		PageSetLSN(page, lsn);
 		MarkBufferDirty(buffer);
 	}
+	/* enter inval gap across inplace replay */
+	if (xlrec->nmsgs > 0)
+		SharedCacheEnterInvalGap();
+
 	if (BufferIsValid(buffer))
 		UnlockReleaseBuffer(buffer);
 
@@ -1284,6 +1289,10 @@ heap_xlog_inplace(XLogReaderState *record)
 										 xlrec->relcacheInitFileInval,
 										 xlrec->dbId,
 										 xlrec->tsId);
+
+	/* exit inval gap across inplace replay */
+	if (xlrec->nmsgs > 0)
+		SharedCacheExitInvalGap();
 }
 
 void
