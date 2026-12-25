@@ -184,6 +184,22 @@ $s->query_safe('DROP TABLE s1.shadow');
 $s->query_safe('UPDATE public.shadow SET a = 2');
 is($s->query_safe('EXECUTE described'), '2',
 	'evicted statement works after DDL on its table');
+
+# The copy of a query tree must not outlive an invalidation of the tree
+$s->query_safe('CREATE VIEW changing AS SELECT 1 AS a');
+$s->query_safe('PREPARE changing AS SELECT a FROM changing');
+for my $value (1 .. 3)
+{
+	$s->query_safe("CREATE OR REPLACE VIEW changing AS SELECT $value AS a");
+	for my $round (1 .. 2)
+	{
+		is($s->query_safe('EXECUTE changing'),
+			$value, "view returns $value, round $round");
+		$s->query_safe("EXECUTE f1_$_") for (1 .. 20);
+	}
+	is($s->query_safe('EXECUTE changing'),
+		$value, "view returns $value after eviction");
+}
 $s->quit;
 
 # 4. Changing how a type is subscripted replans statements in which the

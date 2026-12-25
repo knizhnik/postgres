@@ -823,14 +823,30 @@ CollectPlannerLocksWalker(Node *node, void *context)
 	return expression_tree_walker(node, CollectPlannerLocksWalker, context);
 }
 
+/*
+ * Forget the compact copy of a query tree that is no longer valid.
+ */
+static void
+PlanCacheFreeQueryImage(CachedPlanSource *plansource)
+{
+	if (plansource->query_image != NULL)
+	{
+		pfree(plansource->query_image);
+		plansource->query_image = NULL;
+	}
+}
+
+/*
+ * An evicted query tree was invalidated, so forget all of it.
+ */
 static void
 PlanCacheFreeEvictedMeta(CachedPlanSource *plansource)
 {
 	if (plansource->evicted_meta != NULL)
 	{
-		pfree(plansource->evicted_meta->image);
 		pfree(plansource->evicted_meta);
 		plansource->evicted_meta = NULL;
+		PlanCacheFreeQueryImage(plansource);
 	}
 }
 
@@ -855,33 +871,40 @@ PlanCacheFastPathAllowed(CachedPlanSource *ps)
 }
 
 /*
- * Copy a query tree into plansource->context as a flat image, which is
- * compressed since it is mostly small integers and null pointers.  Returns
- * NULL if the tree cannot be copied.
+ * Copy a query tree into plansource->query_image as a flat image, which
+ * is compressed since it is mostly small integers and null pointers.  That
+ * takes longer than restoring it, so the image is kept until the tree is
+ * invalidated, and evicting a restored tree again costs little.
+ *
+ * Returns false if the tree cannot be copied.
  */
-static char *
-PlanCacheMakeQueryImage(CachedPlanSource *ps, int32 *len, int32 *rawlen)
+static bool
+PlanCacheMakeQueryImage(CachedPlanSource *ps)
 {
 	FlatNodeImage *raw;
 	Size		raw_sz;
 	char	   *buf;
-	char	   *result;
+	char	   *image;
 	int32		sz;
+
+	if (ps->query_image != NULL)
+		return true;
 
 	raw = FlatNodeSerialize(ps->query_list, 0, &raw_sz, NULL);
 	if (raw == NULL)
-		return NULL;
+		return false;
 
 	buf = palloc(PGLZ_MAX_OUTPUT(raw_sz));
 	sz = pglz_compress((char *) raw, (int32) raw_sz, buf,
 					   PGLZ_strategy_default);
-	*rawlen = (sz >= 0) ? (int32) raw_sz : 0;
-	*len = (sz >= 0) ? sz : (int32) raw_sz;
-	result = MemoryContextAlloc(ps->context, *len);
-	memcpy(result, (sz >= 0) ? buf : (char *) raw, *len);
+	ps->query_image_rawlen = (sz >= 0) ? (int32) raw_sz : 0;
+	ps->query_image_len = (sz >= 0) ? sz : (int32) raw_sz;
+	image = MemoryContextAlloc(ps->context, ps->query_image_len);
+	memcpy(image, (sz >= 0) ? buf : (char *) raw, ps->query_image_len);
+	ps->query_image = image;
 	pfree(buf);
 	pfree(raw);
-	return result;
+	return true;
 }
 
 /*
@@ -902,9 +925,6 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 	char	   *mem;
 	char	   *p;
 	EvictedQueryMeta *meta;
-	char	   *image;
-	int32		image_len;
-	int32		image_rawlen;
 	CollectLocksContext cxt = {0};
 	ListCell   *lc;
 	int			idx;
@@ -920,8 +940,7 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 			CollectPlannerLocks(lfirst_node(Query, lc), &cxt);
 	}
 
-	image = PlanCacheMakeQueryImage(ps, &image_len, &image_rawlen);
-	if (image == NULL)
+	if (!PlanCacheMakeQueryImage(ps))
 		return false;
 
 	nschemas = list_length(ps->search_path->schemas);
@@ -942,10 +961,7 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 											  list_sz + locks_sz,
 											  MCXT_ALLOC_NO_OOM);
 	if (mem == NULL)
-	{
-		pfree(image);
 		return false;
-	}
 
 	meta = (EvictedQueryMeta *) mem;
 	p = mem + meta_sz;
@@ -956,9 +972,6 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 	meta->nrels = nrels;
 	meta->ninvals = ninvals;
 	meta->fast_path = fast_path;
-	meta->image = image;
-	meta->image_len = image_len;
-	meta->image_rawlen = image_rawlen;
 
 	if (nrels > 0)
 	{
@@ -1030,7 +1043,9 @@ PlanCacheEvictQueryContext(CachedPlanSource *ps)
 {
 	MemoryContext qcxt;
 
-	if (ps->is_valid && !PlanCacheSaveEvictedMeta(ps))
+	if (!ps->is_valid)
+		PlanCacheFreeQueryImage(ps);
+	else if (!PlanCacheSaveEvictedMeta(ps))
 		return;
 
 	ps->is_valid = false;
@@ -1060,17 +1075,18 @@ PlanCacheRestoreQuery(CachedPlanSource *plansource)
 	List	   *relationOids = NIL;
 	List	   *invalItems = NIL;
 	SearchPathMatcher *search_path;
-	char	   *image = meta->image;
-	int32		image_len = meta->image_len;
+	char	   *image = plansource->query_image;
+	int32		image_len = plansource->query_image_len;
 
 	Assert(!plansource->is_valid && plansource->query_context == NULL);
 
-	if (meta->image_rawlen > 0)
+	if (plansource->query_image_rawlen > 0)
 	{
-		image_len = meta->image_rawlen;
+		image_len = plansource->query_image_rawlen;
 		image = palloc(image_len);
-		if (pglz_decompress(meta->image, meta->image_len, image, image_len,
-							true) != image_len)
+		if (pglz_decompress(plansource->query_image,
+							plansource->query_image_len,
+							image, image_len, true) != image_len)
 			elog(ERROR, "could not decompress evicted query tree");
 	}
 
@@ -1081,7 +1097,7 @@ PlanCacheRestoreQuery(CachedPlanSource *plansource)
 									 querytree_context);
 	if (qlist == NIL)
 		elog(ERROR, "could not restore evicted query tree");
-	if (image != meta->image)
+	if (image != plansource->query_image)
 		pfree(image);
 
 	oldcxt = MemoryContextSwitchTo(querytree_context);
@@ -1105,7 +1121,8 @@ PlanCacheRestoreQuery(CachedPlanSource *plansource)
 	plansource->invalItems = invalItems;
 	plansource->search_path = search_path;
 	plansource->is_valid = true;
-	PlanCacheFreeEvictedMeta(plansource);
+	plansource->evicted_meta = NULL;
+	pfree(meta);
 	PlanCacheAccountAddQuery(plansource);
 }
 
@@ -1330,7 +1347,9 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	 * reasonably sane state.  (The generic plan won't get unlinked yet, but
 	 * that's acceptable.)
 	 */
+	/* Uncount the query tree before freeing it, and drop its copy */
 	PlanCacheAccountSubQuery(plansource);
+	PlanCacheFreeQueryImage(plansource);
 	if (plansource->query_context)
 	{
 		MemoryContext qcxt = plansource->query_context;

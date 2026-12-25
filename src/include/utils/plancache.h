@@ -158,11 +158,15 @@ typedef struct CachedPlanSource
 	int			active_depth;	/* analysis or planning in progress */
 
 	/*
-	 * Compact copy and dependencies of a query tree dropped for memory:
-	 * is_valid is false, but nothing has invalidated the statement.  NULL if
-	 * the query tree is present or was invalidated.
+	 * Dependencies of a query tree dropped for memory: is_valid is false, but
+	 * nothing has invalidated the statement.  NULL if the query tree is
+	 * present or was invalidated.
 	 */
 	struct EvictedQueryMeta *evicted_meta;
+	/* compact copy of query_list, made when it is first dropped */
+	char	   *query_image;
+	int32		query_image_len;
+	int32		query_image_rawlen; /* length if compressed, else 0 */
 	/* fingerprint of query_list, computed when first needed for sharing */
 	uint64		query_hash[2];
 	bool		has_query_hash;

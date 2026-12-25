@@ -40,7 +40,7 @@ MarkPlanUnshareable(void)
 
 /*
  * What a CachedPlanSource keeps when its query_context is evicted by
- * plan_cache_max_size (not DDL-invalidated).  Everything but the image is one
+ * plan_cache_max_size (not DDL-invalidated), besides query_image.  This is one
  * palloc chunk.  Both live in plansource->context and, like the rest of it,
  * are not counted toward the limit, since they cannot be dropped.
  */
@@ -66,9 +66,6 @@ typedef struct EvictedQueryMeta
 	Oid		   *rels;
 	EvictedInvalItem *invals;
 	EvictedRelLock *locks;		/* what AcquirePlannerLocks() would lock */
-	char	   *image;			/* FlatNodeImage of query_list */
-	int32		image_len;
-	int32		image_rawlen;	/* if compressed, original length, else 0 */
 } EvictedQueryMeta;
 
 /* in sharedplan.c */
