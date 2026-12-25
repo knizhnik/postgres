@@ -228,7 +228,8 @@ is($s->query_safe('SELECT count(*) FROM shadow WHERE a = 5'),
 
 # Too little stack to copy or restore a tree must neither fail the statement
 # that needs room nor keep the tree in memory once there is enough stack.
-# Planning this one could need more than the default stack, so it never runs.
+# Planning this one could need more than the default stack, so it is only
+# executed with a small stack, where restoring its tree fails first.
 my $deep = 'SELECT (SELECT 1)' . (' + a' x 2500) . ' FROM public.shadow LIMIT 1';
 $s->query_safe("PREPARE deep AS $deep");
 is(has_tree('deep'), '1', 'deep statement has its tree');
@@ -246,9 +247,8 @@ $s->query_safe(
 	    PERFORM set_config('test.deep', 'failed', false); END $$});
 is($s->query_safe("SELECT current_setting('test.deep', true)"),
 	'failed', 'restoring a deep statement can run out of stack');
+is(has_tree('deep'), '0', 'failed restore leaves no tree in memory');
 $s->query_safe('RESET max_stack_depth');
-$s->query_safe("EXECUTE f1_$_") for (1 .. 20);
-is(has_tree('deep'), '0', 'no tree is left in memory after that error');
 $s->quit;
 
 # 4. Changing how a type is subscripted replans statements in which the

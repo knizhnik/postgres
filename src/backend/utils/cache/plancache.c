@@ -1308,6 +1308,9 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	List	   *qlist;			/* permanent query-tree list */
 	TupleDesc	resultDesc;
 	MemoryContext querytree_context;
+	List	   *relationOids;
+	List	   *invalItems;
+	SearchPathMatcher *search_path;
 	MemoryContext oldcxt;
 
 	/*
@@ -1531,10 +1534,14 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	 * Use the planner machinery to extract dependencies.  Data is saved in
 	 * query_context.  (We assume that not a lot of extra cruft is created by
 	 * this call.)
+	 *
+	 * Keep pointers into querytree_context in local variables until
+	 * nothing can fail: CopyCachedPlan() reads these fields of the
+	 * plansource even if it is not valid.
 	 */
 	extract_query_dependencies((Node *) qlist,
-							   &plansource->relationOids,
-							   &plansource->invalItems,
+							   &relationOids,
+							   &invalItems,
 							   &plansource->dependsOnRLS);
 
 	/* Update RLS info as well. */
@@ -1546,7 +1553,7 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	 * not generate much extra cruft either, since almost certainly the path
 	 * is already valid.)
 	 */
-	plansource->search_path = GetSearchPathMatcher(querytree_context);
+	search_path = GetSearchPathMatcher(querytree_context);
 	/* the new tree needs a new shared plan key */
 	plansource->has_query_hash = false;
 
@@ -1558,6 +1565,9 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 
 	plansource->query_context = querytree_context;
 	plansource->query_list = qlist;
+	plansource->relationOids = relationOids;
+	plansource->invalItems = invalItems;
+	plansource->search_path = search_path;
 	/* count the query tree toward plan_cache_max_size */
 	PlanCacheAccountAddQuery(plansource);
 	}
