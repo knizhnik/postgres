@@ -41,7 +41,8 @@ StaticAssertDecl(sizeof(FlatNodeImage) == MAXALIGN(sizeof(FlatNodeImage)),
 				 "FlatNodeImage header must be MAXALIGN'd");
 
 extern FlatNodeImage *FlatNodeSerialize(const void *root, Size max_bytes,
-										Size *out_len, List **user_types);
+										Size *out_len, List **user_types,
+										bool *stack_too_deep);
 extern void *FlatNodeRestore(const FlatNodeImage *img, Size img_len,
 							 MemoryContext target_ctx);
 

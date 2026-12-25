@@ -204,16 +204,51 @@ for my $value (1 .. 4)
 	  if $value % 2 == 0;
 }
 
+# Is the query tree of this prepared statement in memory?
+sub has_tree
+{
+	my $name = shift;
+	return $s->query_safe(
+		qq{SELECT count(*) FROM pg_backend_memory_contexts q
+		   JOIN pg_backend_memory_contexts s
+		     ON s.path = q.path[1:cardinality(q.path) - 1]
+		   WHERE q.name = 'CachedPlanQuery' AND s.name = 'CachedPlanSource'
+		     AND s.ident LIKE 'PREPARE $name %'});
+}
+
 # A rule can leave a statement without any query
 $s->query_safe('CREATE RULE nothing AS ON INSERT TO shadow DO INSTEAD NOTHING');
 $s->query_safe('PREPARE nothing AS INSERT INTO shadow VALUES (5)');
-for my $round (1 .. 2)
-{
-	$s->query_safe('EXECUTE nothing');
-	$s->query_safe("EXECUTE f1_$_") for (1 .. 20);
-}
+$s->query_safe('EXECUTE nothing');
+$s->query_safe("EXECUTE f1_$_") for (1 .. 20);
+is(has_tree('nothing'), '0', 'statement without a query is evicted');
+$s->query_safe('EXECUTE nothing');
 is($s->query_safe('SELECT count(*) FROM shadow WHERE a = 5'),
 	'0', 'statement without a query works after eviction');
+
+# Too little stack to copy or restore a tree must neither fail the statement
+# that needs room nor keep the tree in memory once there is enough stack.
+# Planning this one could need more than the default stack, so it never runs.
+my $deep = 'SELECT (SELECT 1)' . (' + a' x 2500) . ' FROM public.shadow LIMIT 1';
+$s->query_safe("PREPARE deep AS $deep");
+is(has_tree('deep'), '1', 'deep statement has its tree');
+$s->query_safe("SET max_stack_depth = '100kB'");
+$s->query_safe("EXECUTE f1_$_") for (1 .. 20);
+is(has_tree('deep'), '1', 'tree is kept when there is no stack to copy it');
+$s->query_safe('RESET max_stack_depth');
+$s->query_safe("EXECUTE f1_$_") for (1 .. 20);
+is(has_tree('deep'), '0', 'tree is evicted when there is enough stack');
+
+$s->query_safe("SET max_stack_depth = '100kB'");
+$s->query_safe(
+	q{DO $$ BEGIN EXECUTE 'EXECUTE deep';
+	  EXCEPTION WHEN statement_too_complex THEN
+	    PERFORM set_config('test.deep', 'failed', false); END $$});
+is($s->query_safe("SELECT current_setting('test.deep', true)"),
+	'failed', 'restoring a deep statement can run out of stack');
+$s->query_safe('RESET max_stack_depth');
+$s->query_safe("EXECUTE f1_$_") for (1 .. 20);
+is(has_tree('deep'), '0', 'no tree is left in memory after that error');
 $s->quit;
 
 # 4. Changing how a type is subscripted replans statements in which the

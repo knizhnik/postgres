@@ -72,6 +72,7 @@ typedef struct FlatCopyState
 
 	bool		unsupported;	/* tree cannot be moved between backends, or
 								 * is too large */
+	bool		stack_too_deep; /* unsupported because the stack ran out */
 } FlatCopyState;
 
 static FlatCopyState *flat_state = NULL;
@@ -592,6 +593,7 @@ flat_copyObject(const void *from)
 	if (unlikely(stack_is_too_deep()))
 	{
 		flat_state->unsupported = true;
+		flat_state->stack_too_deep = true;
 		return NULL;
 	}
 
@@ -670,15 +672,19 @@ flat_ptr_to_offset(const FlatCopyState *st, const void *ptr)
  *		Serialize a Node tree into a relocatable FlatNodeImage allocated in
  *		CurrentMemoryContext.  Returns NULL if root is NULL, holds an
  *		unsupported node, an anonymous record constant or an external TOAST
- *		pointer, is nested too deeply for the remaining stack, or exceeds max_bytes (0, and anything above 64MB, means
- *		64MB).
+ *		pointer, is nested too deeply for the remaining stack, or exceeds
+ *		max_bytes (0, and anything above 64MB, means 64MB).
  *
  *		If user_types isn't NULL, *user_types is set to a list of the
  *		user-defined types that the expressions in the tree have.
+ *
+ *		If stack_too_deep isn't NULL, *stack_too_deep tells whether the stack
+ *		was the reason for returning NULL.  A caller with more stack left may
+ *		then succeed with the same tree.
  */
 FlatNodeImage *
 FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len,
-				  List **user_types)
+				  List **user_types, bool *stack_too_deep)
 {
 	FlatCopyState st;
 	FlatCopyState *prev_state = flat_state;
@@ -691,6 +697,8 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len,
 
 	if (user_types != NULL)
 		*user_types = NIL;
+	if (stack_too_deep != NULL)
+		*stack_too_deep = false;
 	if (root == NULL)
 		return NULL;
 
@@ -718,6 +726,8 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len,
 
 		copied_root = flat_copyObject(root);
 		flat_state = prev_state;
+		if (stack_too_deep != NULL)
+			*stack_too_deep = st.stack_too_deep;
 
 		if (!st.unsupported && copied_root != NULL)
 		{

@@ -124,7 +124,8 @@ static void PlanCacheLruUpdate(CachedPlanSource *plansource);
 static void PlanCacheTouch(CachedPlanSource *plansource);
 static void PlanCacheEvictSome(CachedPlanSource *exclude);
 static void PlanCacheRestoreQuery(CachedPlanSource *plansource);
-static void PlanCacheListPlannerLocks(CachedPlanSource *ps);
+static void PlanCacheListPlannerLocks(CachedPlanSource *ps, List *query_list,
+									  MemoryContext querytree_context);
 static bool BuildingPlanRequiresSnapshot(CachedPlanSource *plansource);
 static List *RevalidateCachedQuery(CachedPlanSource *plansource,
 								   QueryEnvironment *queryEnv);
@@ -505,7 +506,8 @@ CompleteCachedPlan(CachedPlanSource *plansource,
 		 * commands, because this could result in catalog accesses.
 		 */
 		plansource->search_path = GetSearchPathMatcher(querytree_context);
-		PlanCacheListPlannerLocks(plansource);
+		PlanCacheListPlannerLocks(plansource, querytree_list,
+								  querytree_context);
 	}
 
 	/*
@@ -828,10 +830,13 @@ CollectPlannerLocksWalker(Node *node, void *context)
 /*
  * List the planner locks of a new query tree for its eviction.  Walking
  * a tree can run out of stack, which should be reported to whoever uses this
- * statement, not to the unrelated one that needs room.
+ * statement, not to the unrelated one that needs room.  For the same reason,
+ * call this before linking querytree_context into a saved plansource: after an
+ * error, the tree would stay there without counting toward the limit.
  */
 static void
-PlanCacheListPlannerLocks(CachedPlanSource *ps)
+PlanCacheListPlannerLocks(CachedPlanSource *ps, List *query_list,
+						  MemoryContext querytree_context)
 {
 	CollectLocksContext cxt = {0};
 	ListCell   *lc;
@@ -841,7 +846,7 @@ PlanCacheListPlannerLocks(CachedPlanSource *ps)
 	if (plan_cache_max_size <= 0 || ps->is_oneshot)
 		return;
 
-	foreach(lc, ps->query_list)
+	foreach(lc, query_list)
 	{
 		Query	   *query = lfirst_node(Query, lc);
 
@@ -853,10 +858,10 @@ PlanCacheListPlannerLocks(CachedPlanSource *ps)
 
 	ps->nplanner_locks = cxt.nlocks;
 	cxt.locks = (EvictedRelLock *)
-		MemoryContextAlloc(ps->query_context,
+		MemoryContextAlloc(querytree_context,
 						   Max(cxt.nlocks, 1) * sizeof(EvictedRelLock));
 	cxt.nlocks = 0;
-	foreach(lc, ps->query_list)
+	foreach(lc, query_list)
 		CollectPlannerLocks(lfirst_node(Query, lc), &cxt);
 	Assert(cxt.nlocks == ps->nplanner_locks);
 
@@ -912,7 +917,8 @@ PlanCacheFastPathAllowed(CachedPlanSource *ps)
  * invalidated, and evicting a restored tree again costs little.
  *
  * Returns false if the tree cannot be copied, and remembers that, so that later
- * evictions don't try again.
+ * evictions don't try again.  Running out of stack is not remembered, since it
+ * depends on how deep the current caller is.
  */
 static bool
 PlanCacheMakeQueryImage(CachedPlanSource *ps)
@@ -923,6 +929,7 @@ PlanCacheMakeQueryImage(CachedPlanSource *ps)
 	char	   *image;
 	int32		sz;
 	int32		len;
+	bool		stack_too_deep;
 
 	if (ps->query_copy_failed)
 		return false;
@@ -930,10 +937,11 @@ PlanCacheMakeQueryImage(CachedPlanSource *ps)
 	if (ps->query_image != NULL || ps->query_list == NIL)
 		return true;
 
-	raw = FlatNodeSerialize(ps->query_list, 0, &raw_sz, NULL);
+	raw = FlatNodeSerialize(ps->query_list, 0, &raw_sz, NULL,
+							&stack_too_deep);
 	if (raw == NULL)
 	{
-		ps->query_copy_failed = true;
+		ps->query_copy_failed = !stack_too_deep;
 		return false;
 	}
 
@@ -1152,7 +1160,9 @@ PlanCacheRestoreQuery(CachedPlanSource *plansource)
 	}
 	search_path = CopySearchPathMatcher(&meta->search_path);
 	MemoryContextSwitchTo(oldcxt);
+	PlanCacheListPlannerLocks(plansource, qlist, querytree_context);
 
+	/* Nothing below can fail */
 	MemoryContextSetParent(querytree_context, plansource->context);
 	plansource->query_context = querytree_context;
 	plansource->query_list = qlist;
@@ -1162,7 +1172,6 @@ PlanCacheRestoreQuery(CachedPlanSource *plansource)
 	plansource->is_valid = true;
 	plansource->evicted_meta = NULL;
 	pfree(meta);
-	PlanCacheListPlannerLocks(plansource);
 	PlanCacheAccountAddQuery(plansource);
 }
 
@@ -1542,13 +1551,13 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	plansource->has_query_hash = false;
 
 	MemoryContextSwitchTo(oldcxt);
+	PlanCacheListPlannerLocks(plansource, qlist, querytree_context);
 
 	/* Now reparent the finished query_context and save the links */
 	MemoryContextSetParent(querytree_context, plansource->context);
 
 	plansource->query_context = querytree_context;
 	plansource->query_list = qlist;
-	PlanCacheListPlannerLocks(plansource);
 	/* count the query tree toward plan_cache_max_size */
 	PlanCacheAccountAddQuery(plansource);
 	}
@@ -2728,6 +2737,15 @@ CopyCachedPlan(CachedPlanSource *plansource)
 	newsource->invalItems = copyObject(plansource->invalItems);
 	if (plansource->search_path)
 		newsource->search_path = CopySearchPathMatcher(plansource->search_path);
+	if (plansource->has_planner_locks)
+	{
+		Size		locks_sz = plansource->nplanner_locks * sizeof(EvictedRelLock);
+
+		newsource->planner_locks = palloc(locks_sz);
+		memcpy(newsource->planner_locks, plansource->planner_locks, locks_sz);
+		newsource->nplanner_locks = plansource->nplanner_locks;
+		newsource->has_planner_locks = true;
+	}
 	newsource->query_context = querytree_context;
 	newsource->rewriteRoleId = plansource->rewriteRoleId;
 	newsource->rewriteRowSecurity = plansource->rewriteRowSecurity;

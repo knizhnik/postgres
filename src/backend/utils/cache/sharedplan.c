@@ -708,7 +708,7 @@ PublishSharedPlan(CachedPlanSource *plansource, CachedPlan *plan,
 	max_flat -= sizeof(SharedPlanPayloadHeader);
 
 	flat_img = FlatNodeSerialize(plan->stmt_list, max_flat, &flat_len,
-								 &user_types);
+								 &user_types, NULL);
 	if (flat_img == NULL)
 	{
 		SharedCacheAbortLoad(handle);
