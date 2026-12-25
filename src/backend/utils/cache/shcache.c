@@ -16,7 +16,7 @@
  * Cached kinds: positive catcache tuples (CATTUP) and non-empty ordered
  * catcache lists (CATLIST), including those of shared catalogs (with db_id
  * InvalidOid); relation descriptors (RELCACHE) and PartitionDescs (PARTDESC)
- * of user relations; and generic plans (PLAN), keyed by plancache.c.  System
+ * of user relations; and generic plans (PLAN), keyed by sharedplan.c.  System
  * catalogs and other shared relations, views, materialized views, foreign
  * tables, temporary relations, relations created or rewritten in the current
  * transaction, and relations with rules, triggers, row security or
@@ -54,7 +54,7 @@
  * relcache_epoch or catlist_epoch.  Plan entries are not deleted when an
  * object they use changes: invalidations advance per-object, role or
  * plan-global epochs.  All functions of a database share one per-object epoch.
- * A lookup here rejects entries with an old plan-global epoch; plancache.c
+ * A lookup here rejects entries with an old plan-global epoch; sharedplan.c
  * compares the other two when it reads an entry.
  *
  * Memory.  Entries live in a DSA area rooted in a 256 kB in-place header in

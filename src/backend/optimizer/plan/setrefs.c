@@ -3702,7 +3702,8 @@ record_plan_function_dependency(PlannerInfo *root, Oid funcid)
  *
  * We don't currently need to record dependencies on domains that the
  * plan contains CoerceToDomain nodes for, though that might change in
- * future.  fix_expr_common calls this for subscripted types.
+ * future.  Hence, this isn't actually called in this module, though
+ * someday fix_expr_common might call it.
  */
 void
 record_plan_type_dependency(PlannerInfo *root, Oid typid)

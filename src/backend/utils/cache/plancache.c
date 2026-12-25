@@ -124,6 +124,7 @@ static void PlanCacheLruUpdate(CachedPlanSource *plansource);
 static void PlanCacheTouch(CachedPlanSource *plansource);
 static void PlanCacheEvictSome(CachedPlanSource *exclude);
 static void PlanCacheRestoreQuery(CachedPlanSource *plansource);
+static void PlanCacheListPlannerLocks(CachedPlanSource *ps);
 static bool BuildingPlanRequiresSnapshot(CachedPlanSource *plansource);
 static List *RevalidateCachedQuery(CachedPlanSource *plansource,
 								   QueryEnvironment *queryEnv);
@@ -504,6 +505,7 @@ CompleteCachedPlan(CachedPlanSource *plansource,
 		 * commands, because this could result in catalog accesses.
 		 */
 		plansource->search_path = GetSearchPathMatcher(querytree_context);
+		PlanCacheListPlannerLocks(plansource);
 	}
 
 	/*
@@ -824,6 +826,45 @@ CollectPlannerLocksWalker(Node *node, void *context)
 }
 
 /*
+ * List the planner locks of a new query tree for its eviction.  Walking
+ * a tree can run out of stack, which should be reported to whoever uses this
+ * statement, not to the unrelated one that needs room.
+ */
+static void
+PlanCacheListPlannerLocks(CachedPlanSource *ps)
+{
+	CollectLocksContext cxt = {0};
+	ListCell   *lc;
+
+	ps->has_planner_locks = false;
+	ps->planner_locks = NULL;
+	if (plan_cache_max_size <= 0 || ps->is_oneshot)
+		return;
+
+	foreach(lc, ps->query_list)
+	{
+		Query	   *query = lfirst_node(Query, lc);
+
+		/* Utility statements lock differently; don't bother */
+		if (query->commandType == CMD_UTILITY)
+			return;
+		CollectPlannerLocks(query, &cxt);
+	}
+
+	ps->nplanner_locks = cxt.nlocks;
+	cxt.locks = (EvictedRelLock *)
+		MemoryContextAlloc(ps->query_context,
+						   Max(cxt.nlocks, 1) * sizeof(EvictedRelLock));
+	cxt.nlocks = 0;
+	foreach(lc, ps->query_list)
+		CollectPlannerLocks(lfirst_node(Query, lc), &cxt);
+	Assert(cxt.nlocks == ps->nplanner_locks);
+
+	ps->planner_locks = cxt.locks;
+	ps->has_planner_locks = true;
+}
+
+/*
  * Forget the compact copy of a query tree that is no longer valid.
  */
 static void
@@ -834,6 +875,7 @@ PlanCacheFreeQueryImage(CachedPlanSource *plansource)
 		pfree(plansource->query_image);
 		plansource->query_image = NULL;
 	}
+	plansource->query_copy_failed = false;
 }
 
 /*
@@ -852,22 +894,15 @@ PlanCacheFreeEvictedMeta(CachedPlanSource *plansource)
 
 /*
  * Can TryFastGenericPlan() serve this statement without its query tree?
- * Call this while the tree is present; evicted_meta remembers the answer.
- * Utility statements lock differently, and callers that use parser hooks or a
- * post-rewrite hook look at the query tree themselves.
+ * Callers that use parser hooks or a post-rewrite hook look at the query tree
+ * themselves.  Call this while the tree is present; evicted_meta remembers the
+ * answer.
  */
 static bool
 PlanCacheFastPathAllowed(CachedPlanSource *ps)
 {
-	if (ps->parserSetup != NULL || ps->postRewrite != NULL ||
-		ps->raw_parse_tree == NULL)
-		return false;
-	foreach_node(Query, query, ps->query_list)
-	{
-		if (query->commandType == CMD_UTILITY)
-			return false;
-	}
-	return true;
+	return ps->has_planner_locks && ps->parserSetup == NULL &&
+		ps->postRewrite == NULL && ps->raw_parse_tree != NULL;
 }
 
 /*
@@ -876,7 +911,8 @@ PlanCacheFastPathAllowed(CachedPlanSource *ps)
  * takes longer than restoring it, so the image is kept until the tree is
  * invalidated, and evicting a restored tree again costs little.
  *
- * Returns false if the tree cannot be copied.
+ * Returns false if the tree cannot be copied, and remembers that, so that later
+ * evictions don't try again.
  */
 static bool
 PlanCacheMakeQueryImage(CachedPlanSource *ps)
@@ -886,22 +922,30 @@ PlanCacheMakeQueryImage(CachedPlanSource *ps)
 	char	   *buf;
 	char	   *image;
 	int32		sz;
+	int32		len;
 
-	if (ps->query_image != NULL)
+	if (ps->query_copy_failed)
+		return false;
+	/* A rule can leave no query at all, and then there is nothing to copy */
+	if (ps->query_image != NULL || ps->query_list == NIL)
 		return true;
 
 	raw = FlatNodeSerialize(ps->query_list, 0, &raw_sz, NULL);
 	if (raw == NULL)
+	{
+		ps->query_copy_failed = true;
 		return false;
+	}
 
 	buf = palloc(PGLZ_MAX_OUTPUT(raw_sz));
 	sz = pglz_compress((char *) raw, (int32) raw_sz, buf,
 					   PGLZ_strategy_default);
-	ps->query_image_rawlen = (sz >= 0) ? (int32) raw_sz : 0;
-	ps->query_image_len = (sz >= 0) ? sz : (int32) raw_sz;
-	image = MemoryContextAlloc(ps->context, ps->query_image_len);
-	memcpy(image, (sz >= 0) ? buf : (char *) raw, ps->query_image_len);
+	len = (sz >= 0) ? sz : (int32) raw_sz;
+	image = MemoryContextAlloc(ps->context, len);
+	memcpy(image, (sz >= 0) ? buf : (char *) raw, len);
 	ps->query_image = image;
+	ps->query_image_len = len;
+	ps->query_image_rawlen = (sz >= 0) ? (int32) raw_sz : 0;
 	pfree(buf);
 	pfree(raw);
 	return true;
@@ -917,6 +961,7 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 	int			nschemas;
 	int			nrels;
 	int			ninvals;
+	int			nlocks = 0;
 	Size		meta_sz;
 	Size		rels_sz;
 	Size		invals_sz;
@@ -925,20 +970,12 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 	char	   *mem;
 	char	   *p;
 	EvictedQueryMeta *meta;
-	CollectLocksContext cxt = {0};
 	ListCell   *lc;
 	int			idx;
-	bool		fast_path = PlanCacheFastPathAllowed(ps);
 
 	Assert(ps->is_valid && ps->is_saved && !ps->is_oneshot);
 	Assert(ps->search_path != NULL);
 	Assert(ps->evicted_meta == NULL);
-
-	if (fast_path)
-	{
-		foreach(lc, ps->query_list)
-			CollectPlannerLocks(lfirst_node(Query, lc), &cxt);
-	}
 
 	if (!PlanCacheMakeQueryImage(ps))
 		return false;
@@ -954,14 +991,13 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 		list_sz = MAXALIGN(offsetof(List, initial_elements) +
 						   (Size) nschemas * sizeof(ListCell));
 
-	locks_sz = MAXALIGN((Size) cxt.nlocks * sizeof(EvictedRelLock));
+	if (ps->has_planner_locks)
+		nlocks = ps->nplanner_locks;
+	locks_sz = MAXALIGN((Size) nlocks * sizeof(EvictedRelLock));
 
-	mem = (char *) MemoryContextAllocExtended(ps->context,
-											  meta_sz + rels_sz + invals_sz +
-											  list_sz + locks_sz,
-											  MCXT_ALLOC_NO_OOM);
-	if (mem == NULL)
-		return false;
+	mem = (char *) MemoryContextAlloc(ps->context,
+									  meta_sz + rels_sz + invals_sz +
+									  list_sz + locks_sz);
 
 	meta = (EvictedQueryMeta *) mem;
 	p = mem + meta_sz;
@@ -971,7 +1007,7 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 	meta->search_path.generation = ps->search_path->generation;
 	meta->nrels = nrels;
 	meta->ninvals = ninvals;
-	meta->fast_path = fast_path;
+	meta->fast_path = PlanCacheFastPathAllowed(ps);
 
 	if (nrels > 0)
 	{
@@ -1018,14 +1054,12 @@ PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
 	else
 		meta->search_path.schemas = NIL;
 
-	meta->nlocks = cxt.nlocks;
-	if (meta->nlocks > 0)
+	meta->nlocks = nlocks;
+	if (nlocks > 0)
 	{
-		meta->locks = cxt.locks = (EvictedRelLock *) p;
-		cxt.nlocks = 0;
-		foreach(lc, ps->query_list)
-			CollectPlannerLocks(lfirst_node(Query, lc), &cxt);
-		Assert(cxt.nlocks == meta->nlocks);
+		meta->locks = (EvictedRelLock *) p;
+		memcpy(meta->locks, ps->planner_locks,
+			   nlocks * sizeof(EvictedRelLock));
 	}
 	else
 		meta->locks = NULL;
@@ -1053,6 +1087,8 @@ PlanCacheEvictQueryContext(CachedPlanSource *ps)
 	ps->relationOids = NIL;
 	ps->invalItems = NIL;
 	ps->search_path = NULL;
+	ps->has_planner_locks = false;
+	ps->planner_locks = NULL;
 	PlanCacheAccountSubQuery(ps);
 	qcxt = ps->query_context;
 	ps->query_context = NULL;
@@ -1071,7 +1107,7 @@ PlanCacheRestoreQuery(CachedPlanSource *plansource)
 	EvictedQueryMeta *meta = plansource->evicted_meta;
 	MemoryContext querytree_context;
 	MemoryContext oldcxt;
-	List	   *qlist;
+	List	   *qlist = NIL;
 	List	   *relationOids = NIL;
 	List	   *invalItems = NIL;
 	SearchPathMatcher *search_path;
@@ -1080,7 +1116,7 @@ PlanCacheRestoreQuery(CachedPlanSource *plansource)
 
 	Assert(!plansource->is_valid && plansource->query_context == NULL);
 
-	if (plansource->query_image_rawlen > 0)
+	if (image != NULL && plansource->query_image_rawlen > 0)
 	{
 		image_len = plansource->query_image_rawlen;
 		image = palloc(image_len);
@@ -1093,10 +1129,13 @@ PlanCacheRestoreQuery(CachedPlanSource *plansource)
 	querytree_context = AllocSetContextCreate(CurrentMemoryContext,
 											  "CachedPlanQuery",
 											  ALLOCSET_START_SMALL_SIZES);
-	qlist = (List *) FlatNodeRestore((FlatNodeImage *) image, image_len,
-									 querytree_context);
-	if (qlist == NIL)
-		elog(ERROR, "could not restore evicted query tree");
+	if (image != NULL)
+	{
+		qlist = (List *) FlatNodeRestore((FlatNodeImage *) image, image_len,
+										 querytree_context);
+		if (qlist == NIL)
+			elog(ERROR, "could not restore evicted query tree");
+	}
 	if (image != plansource->query_image)
 		pfree(image);
 
@@ -1123,6 +1162,7 @@ PlanCacheRestoreQuery(CachedPlanSource *plansource)
 	plansource->is_valid = true;
 	plansource->evicted_meta = NULL;
 	pfree(meta);
+	PlanCacheListPlannerLocks(plansource);
 	PlanCacheAccountAddQuery(plansource);
 }
 
@@ -1340,6 +1380,8 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	plansource->relationOids = NIL;
 	plansource->invalItems = NIL;
 	plansource->search_path = NULL;
+	plansource->has_planner_locks = false;
+	plansource->planner_locks = NULL;
 
 	/*
 	 * Free the query_context.  We don't really expect MemoryContextDelete to
@@ -1506,6 +1548,7 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 
 	plansource->query_context = querytree_context;
 	plansource->query_list = qlist;
+	PlanCacheListPlannerLocks(plansource);
 	/* count the query tree toward plan_cache_max_size */
 	PlanCacheAccountAddQuery(plansource);
 	}

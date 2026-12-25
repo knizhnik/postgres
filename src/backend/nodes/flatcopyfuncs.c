@@ -588,7 +588,12 @@ flat_copyObject(const void *from)
 		return NULL;
 	}
 
-	check_stack_depth();
+	/* The caller can do without a copy, so don't fail */
+	if (unlikely(stack_is_too_deep()))
+	{
+		flat_state->unsupported = true;
+		return NULL;
+	}
 
 	tag = nodeTag(from);
 
@@ -665,7 +670,7 @@ flat_ptr_to_offset(const FlatCopyState *st, const void *ptr)
  *		Serialize a Node tree into a relocatable FlatNodeImage allocated in
  *		CurrentMemoryContext.  Returns NULL if root is NULL, holds an
  *		unsupported node, an anonymous record constant or an external TOAST
- *		pointer, or exceeds max_bytes (0, and anything above 64MB, means
+ *		pointer, is nested too deeply for the remaining stack, or exceeds max_bytes (0, and anything above 64MB, means
  *		64MB).
  *
  *		If user_types isn't NULL, *user_types is set to a list of the
@@ -772,14 +777,14 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len,
 
 				/*
 				 * The hand-written copy functions above must follow
-				 * copyfuncs.c, so check that nothing was lost.
+				 * copyfuncs.c, so check that both give the same result.
 				 */
 				{
 					void	   *restored = FlatNodeRestore(img, img_len,
 														   scratch_ctx);
 
 					Assert(restored != NULL);
-					Assert(strcmp(nodeToStringWithLocations(root),
+					Assert(strcmp(nodeToStringWithLocations(copyObject(root)),
 								  nodeToStringWithLocations(restored)) == 0);
 				}
 #endif

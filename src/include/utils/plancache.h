@@ -167,6 +167,11 @@ typedef struct CachedPlanSource
 	char	   *query_image;
 	int32		query_image_len;
 	int32		query_image_rawlen; /* length if compressed, else 0 */
+	bool		query_copy_failed;	/* query_list cannot be copied */
+	/* what planning query_list locks, in the query_context; see plancache.c */
+	struct EvictedRelLock *planner_locks;
+	int			nplanner_locks;
+	bool		has_planner_locks;
 	/* fingerprint of query_list, computed when first needed for sharing */
 	uint64		query_hash[2];
 	bool		has_query_hash;

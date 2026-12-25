@@ -138,7 +138,7 @@ extern bool SharedCacheEnsureTupleHintCommitted(struct HeapTupleHeaderData *tup_
  *	 RELCACHE, PARTDESC: cache_id is 0, obj_hash the relation OID, and there
  *		are no key bytes.
  *	 PLAN: cache_id is 0, obj_hash the hash of the key, and key_bytes the
- *		encoded key built by plancache.c.
+ *		encoded key built by sharedplan.c.
  * db_id is the database OID, or InvalidOid for shared catalogs.
  */
 extern ShCacheLookupResult SharedCacheLookupOrBeginLoad(ShCacheKind kind,

@@ -149,7 +149,7 @@ SET DateStyle = 'ISO, MDY';
 SET plan_cache_max_size = '64kB';
 PREPARE dated AS SELECT to_char('01/02/2020'::date, 'YYYY-MM-DD');
 PREPARE shadowed AS SELECT a FROM shadow;
-PREPARE described AS SELECT a FROM shadow;});
+PREPARE reanalyzed AS SELECT a FROM shadow;});
 my @kept = (
 	[ 'EXECUTE dated', '2020-01-02' ],
 	[ 'EXECUTE shadowed', '1' ],
@@ -176,19 +176,21 @@ for my $round (1 .. 2)
 	  for @kept;
 }
 
-# Real invalidation of an evicted statement still repeats it
-$s->query_safe('ALTER TABLE public.shadow ADD COLUMN b int');
-is($s->query_safe('EXECUTE dated'), '2020-01-02',
+# Real invalidation of an evicted statement does repeat parse analysis, which
+# now finds the other table
+$s->query_safe('DROP TABLE s1.shadow; CREATE TABLE s1.shadow AS SELECT 99 AS a');
+is($s->query_safe('EXECUTE reanalyzed'), '1',
 	'unrelated DDL leaves an evicted statement alone');
-$s->query_safe('DROP TABLE s1.shadow');
-$s->query_safe('UPDATE public.shadow SET a = 2');
-is($s->query_safe('EXECUTE described'), '2',
-	'evicted statement works after DDL on its table');
+$s->query_safe("EXECUTE f1_$_") for (1 .. 20);
+$s->query_safe('ALTER TABLE public.shadow ADD COLUMN b int');
+is($s->query_safe('EXECUTE reanalyzed'), '99',
+	'DDL on its table makes an evicted statement be analyzed again');
 
-# The copy of a query tree must not outlive an invalidation of the tree
-$s->query_safe('CREATE VIEW changing AS SELECT 1 AS a');
+# The copy of a query tree must not outlive an invalidation, whether that
+# arrives while the tree is evicted or after it was restored.
+$s->query_safe('CREATE VIEW changing AS SELECT 0 AS a');
 $s->query_safe('PREPARE changing AS SELECT a FROM changing');
-for my $value (1 .. 3)
+for my $value (1 .. 4)
 {
 	$s->query_safe("CREATE OR REPLACE VIEW changing AS SELECT $value AS a");
 	for my $round (1 .. 2)
@@ -198,8 +200,20 @@ for my $value (1 .. 3)
 		$s->query_safe("EXECUTE f1_$_") for (1 .. 20);
 	}
 	is($s->query_safe('EXECUTE changing'),
-		$value, "view returns $value after eviction");
+		$value, "view returns $value after eviction")
+	  if $value % 2 == 0;
 }
+
+# A rule can leave a statement without any query
+$s->query_safe('CREATE RULE nothing AS ON INSERT TO shadow DO INSTEAD NOTHING');
+$s->query_safe('PREPARE nothing AS INSERT INTO shadow VALUES (5)');
+for my $round (1 .. 2)
+{
+	$s->query_safe('EXECUTE nothing');
+	$s->query_safe("EXECUTE f1_$_") for (1 .. 20);
+}
+is($s->query_safe('SELECT count(*) FROM shadow WHERE a = 5'),
+	'0', 'statement without a query works after eviction');
 $s->quit;
 
 # 4. Changing how a type is subscripted replans statements in which the
