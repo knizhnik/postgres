@@ -117,5 +117,105 @@ cmp_ok($after_dealloc, '<', $smaller,
 	"DEALLOCATE ALL freed prepared statement plan/query contexts (now $after_dealloc bytes)");
 
 $s->quit;
+
+# 3. Dropping a query tree must not repeat parse analysis: the statement keeps
+# the meaning it had, although settings and visible names have changed since.
+$node->safe_psql(
+	'postgres', q{
+CREATE SCHEMA s1;
+CREATE TABLE shadow(a int);
+INSERT INTO shadow VALUES (1);
+CREATE FUNCTION date_plpgsql() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text;
+BEGIN
+  SELECT to_char('01/02/2020'::date, 'YYYY-MM-DD') FROM public.shadow INTO r;
+  RETURN r;
+END $$;
+CREATE FUNCTION explain_plpgsql() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text;
+BEGIN
+  FOR r IN EXPLAIN (VERBOSE, COSTS OFF) SELECT a FROM shadow LOOP
+    RETURN r;
+  END LOOP;
+END $$;
+CREATE FUNCTION date_sql() RETURNS text LANGUAGE sql VOLATILE AS $$
+  SELECT to_char('01/02/2020'::date, 'YYYY-MM-DD') FROM public.shadow
+$$;
+});
+$s = $node->background_psql('postgres');
+$s->query_safe(
+	q{SET search_path = s1, public;
+SET DateStyle = 'ISO, MDY';
+SET plan_cache_max_size = '64kB';
+PREPARE dated AS SELECT to_char('01/02/2020'::date, 'YYYY-MM-DD');
+PREPARE shadowed AS SELECT a FROM shadow;
+PREPARE described AS SELECT a FROM shadow;});
+my @kept = (
+	[ 'EXECUTE dated', '2020-01-02' ],
+	[ 'EXECUTE shadowed', '1' ],
+	[ 'SELECT explain_plpgsql()', 'Seq Scan on public.shadow' ],
+	[ 'SELECT date_plpgsql()', '2020-01-02' ],
+	[ 'SELECT date_sql()', '2020-01-02' ]);
+is($s->query_safe($_->[0]), $_->[1], "$_->[0] before eviction") for @kept;
+
+# A setting that parse analysis uses, and a table that hides another one.
+# Neither invalidates a cached statement.
+$s->query_safe(q{SET DateStyle = 'ISO, DMY'; CREATE TABLE s1.shadow(a text);});
+for my $round (1 .. 2)
+{
+	$s->query_safe(join("\n",
+		map { "PREPARE f${round}_$_ AS SELECT $_, relname FROM pg_class WHERE oid = $_; EXECUTE f${round}_$_;" }
+		  (1 .. 60)));
+	is( $s->query_safe(
+			"SELECT count(*) < 20 FROM pg_backend_memory_contexts WHERE name = 'CachedPlanQuery'"
+		),
+		't',
+		"query trees were evicted, round $round");
+	is($s->query_safe($_->[0]), $_->[1],
+		"$_->[0] after eviction, round $round")
+	  for @kept;
+}
+
+# Real invalidation of an evicted statement still repeats it
+$s->query_safe('ALTER TABLE public.shadow ADD COLUMN b int');
+is($s->query_safe('EXECUTE dated'), '2020-01-02',
+	'unrelated DDL leaves an evicted statement alone');
+$s->query_safe('DROP TABLE s1.shadow');
+$s->query_safe('UPDATE public.shadow SET a = 2');
+is($s->query_safe('EXECUTE described'), '2',
+	'evicted statement works after DDL on its table');
+$s->quit;
+
+# 4. Changing how a type is subscripted replans statements in which the
+# expression was folded, also one that came from an inlined function.
+$node->safe_psql(
+	'postgres', q{
+CREATE FUNCTION sub_inline() RETURNS jsonb LANGUAGE sql VOLATILE
+RETURN ('{"a":1}'::jsonb)['a'];
+});
+foreach my $query (q{SELECT ('{"a":1}'::jsonb)['a']}, 'SELECT sub_inline()')
+{
+	my ($ret, $stdout, $stderr) = $node->psql(
+		'postgres', qq{
+SET plan_cache_mode = force_generic_plan;
+PREPARE folded AS $query;
+EXECUTE folded;
+BEGIN;
+ALTER TYPE jsonb SET (SUBSCRIPT = raw_array_subscript_handler);
+EXECUTE folded;
+});
+	is($stdout, '1', "$query uses the old handler only before ALTER TYPE");
+	isnt($ret, 0, "$query is not answered from the folded constant");
+}
+
+# 5. Like the limits on the other caches, only superusers may change this one
+$node->safe_psql('postgres', 'CREATE ROLE regress_plan_user');
+my ($ret, $stdout, $stderr) = $node->psql('postgres',
+	"SET ROLE regress_plan_user; SET plan_cache_max_size = '1MB'");
+like(
+	$stderr,
+	qr/permission denied to set parameter "plan_cache_max_size"/,
+	'plan_cache_max_size needs superuser');
+
 $node->stop;
 done_testing();

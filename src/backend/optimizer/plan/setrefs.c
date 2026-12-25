@@ -2170,9 +2170,7 @@ fix_expr_common(PlannerInfo *root, Node *node)
 	}
 	else if (IsA(node, SubscriptingRef))
 	{
-		/* ALTER TYPE can change which subscripting handler is used */
-		record_plan_type_dependency(root,
-									((SubscriptingRef *) node)->refcontainertype);
+		record_plan_subscript_dependency(root, (SubscriptingRef *) node);
 	}
 	else if (IsA(node, Const))
 	{
@@ -3728,6 +3726,26 @@ record_plan_type_dependency(PlannerInfo *root, Oid typid)
 
 		root->glob->invalItems = lappend(root->glob->invalItems, inval_item);
 	}
+}
+
+/*
+ * record_plan_subscript_dependency
+ *		Mark the current plan as depending on the container type of a
+ *		SubscriptingRef, since ALTER TYPE can change its subscripting handler.
+ *
+ * Unlike record_plan_type_dependency(), this includes built-in types: ALTER
+ * TYPE accepts them, and the expression may be folded to a constant.
+ */
+void
+record_plan_subscript_dependency(PlannerInfo *root, SubscriptingRef *sbsref)
+{
+	PlanInvalItem *inval_item = makeNode(PlanInvalItem);
+
+	inval_item->cacheId = TYPEOID;
+	inval_item->hashValue =
+		GetSysCacheHashValue1(TYPEOID,
+							  ObjectIdGetDatum(sbsref->refcontainertype));
+	root->glob->invalItems = lappend(root->glob->invalItems, inval_item);
 }
 
 /*

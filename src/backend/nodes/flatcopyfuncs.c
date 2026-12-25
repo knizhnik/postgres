@@ -67,6 +67,7 @@ typedef struct FlatCopyState
 	uint32		nrelocs;
 	uint32		reloc_cap;
 
+	bool		collect_types;
 	List	   *user_types;		/* user-defined types of expressions */
 
 	bool		unsupported;	/* tree cannot be moved between backends, or
@@ -606,7 +607,8 @@ flat_copyObject(const void *from)
 		return NULL;
 	}
 
-	flat_note_type((const Node *) from);
+	if (flat_state->collect_types)
+		flat_note_type((const Node *) from);
 
 	switch (tag)
 	{
@@ -666,8 +668,8 @@ flat_ptr_to_offset(const FlatCopyState *st, const void *ptr)
  *		pointer, or exceeds max_bytes (0, and anything above 64MB, means
  *		64MB).
  *
- *		*user_types is set to a list of the user-defined types that the
- *		expressions in the tree have.
+ *		If user_types isn't NULL, *user_types is set to a list of the
+ *		user-defined types that the expressions in the tree have.
  */
 FlatNodeImage *
 FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len,
@@ -682,7 +684,8 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len,
 	Size		img_len;
 	FlatNodeImage *img = NULL;
 
-	*user_types = NIL;
+	if (user_types != NULL)
+		*user_types = NIL;
 	if (root == NULL)
 		return NULL;
 
@@ -696,6 +699,7 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len,
 
 	memset(&st, 0, sizeof(st));
 	st.max_bytes = max_bytes;
+	st.collect_types = (user_types != NULL);
 
 	PG_TRY();
 	{
@@ -763,6 +767,22 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len,
 					*user_types = list_copy(st.user_types);
 					MemoryContextSwitchTo(oldcxt);
 				}
+
+#ifdef USE_ASSERT_CHECKING
+
+				/*
+				 * The hand-written copy functions above must follow
+				 * copyfuncs.c, so check that nothing was lost.
+				 */
+				{
+					void	   *restored = FlatNodeRestore(img, img_len,
+														   scratch_ctx);
+
+					Assert(restored != NULL);
+					Assert(strcmp(nodeToStringWithLocations(root),
+								  nodeToStringWithLocations(restored)) == 0);
+				}
+#endif
 			}
 		}
 	}

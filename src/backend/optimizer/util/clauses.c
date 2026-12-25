@@ -4027,7 +4027,14 @@ eval_const_expressions_mutator(Node *node,
 				node = ece_generic_processing(node);
 				/* If all arguments are Consts, we can fold to a constant */
 				if (ece_all_arguments_const(node))
+				{
+					/* As in fix_expr_common(), which won't see it now */
+					if (IsA(node, SubscriptingRef) &&
+						context->root != NULL && !context->estimate)
+						record_plan_subscript_dependency(context->root,
+														 (SubscriptingRef *) node);
 					return ece_evaluate_expr(node);
+				}
 				return node;
 			}
 		case T_CoalesceExpr:

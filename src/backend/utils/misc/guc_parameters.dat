@@ -2398,7 +2398,7 @@
   max => 'INT_MAX',
 },
 
-{ name => 'plan_cache_max_size', type => 'int', context => 'PGC_USERSET', group => 'RESOURCES_MEM',
+{ name => 'plan_cache_max_size', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
   short_desc => 'Sets a soft limit on the size of cached query plans of each backend.',
   long_desc => '0 means no limit.',
   flags => 'GUC_UNIT_KB',
