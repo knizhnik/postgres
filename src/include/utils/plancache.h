@@ -38,16 +38,6 @@ typedef enum
 /* GUC parameter */
 extern PGDLLIMPORT int plan_cache_mode;
 extern PGDLLIMPORT int plan_cache_max_size;
-extern PGDLLIMPORT bool shared_plan_cache;
-
-/* No shared plan lookup or publishing while this is non-zero */
-extern PGDLLIMPORT int plan_cache_explain_depth;
-
-/*
- * Advanced when the plan being built must not be shared: it is valid
- * only for this backend's snapshot, or depends on something it does not record
- */
-extern PGDLLIMPORT uint64 plan_cache_unshareable_events;
 
 /* Optional callback to editorialize on rewritten parse trees */
 typedef void (*PostRewriteHook) (List *querytree_list, void *arg);

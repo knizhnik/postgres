@@ -42,7 +42,7 @@
 #include "partitioning/partprune.h"
 #include "tcop/tcopprot.h"
 #include "utils/lsyscache.h"
-#include "utils/plancache.h"
+#include "utils/sharedplan.h"
 
 
 /*
@@ -7280,7 +7280,7 @@ make_modifytable(PlannerInfo *root, Plan *subplan,
 				fdwroutine = GetFdwRoutineByRelId(rte->relid);
 
 				/* as in get_relation_info() */
-				plan_cache_unshareable_events++;
+				MarkPlanUnshareable();
 			}
 			else
 				fdwroutine = NULL;

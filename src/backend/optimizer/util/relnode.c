@@ -38,8 +38,8 @@
 #include "rewrite/rewriteManip.h"
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
-#include "utils/plancache.h"
 #include "utils/selfuncs.h"
+#include "utils/sharedplan.h"
 #include "utils/typcache.h"
 
 
@@ -3236,7 +3236,7 @@ init_grouping_targets(PlannerInfo *root, RelOptInfo *rel,
 
 			/* What an extension's function read is not recorded */
 			if (equalimageproc >= FirstUnpinnedObjectId)
-				plan_cache_unshareable_events++;
+				MarkPlanUnshareable();
 
 			/* Create the SortGroupClause. */
 			sgc = makeNode(SortGroupClause);

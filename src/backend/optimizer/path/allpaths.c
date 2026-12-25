@@ -49,8 +49,8 @@
 #include "port/pg_bitutils.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/lsyscache.h"
-#include "utils/plancache.h"
 #include "utils/selfuncs.h"
+#include "utils/sharedplan.h"
 
 
 /* Bitmask flags for pushdown_safety_info.unsafeFlags */
@@ -2491,7 +2491,7 @@ find_window_run_conditions(Query *subquery, AttrNumber attno,
 
 	/* What an extension's support function read is not recorded */
 	if (prosupport >= FirstUnpinnedObjectId)
-		plan_cache_unshareable_events++;
+		MarkPlanUnshareable();
 
 	runopexpr = NULL;
 	runoperator = InvalidOid;

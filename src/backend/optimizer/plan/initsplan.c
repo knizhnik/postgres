@@ -34,8 +34,8 @@
 #include "parser/analyze.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/lsyscache.h"
-#include "utils/plancache.h"
 #include "utils/rel.h"
+#include "utils/sharedplan.h"
 #include "utils/typcache.h"
 
 /* These parameters are set by GUC */
@@ -940,7 +940,7 @@ create_grouping_expr_infos(PlannerInfo *root)
 
 		/* What an extension's function read is not recorded */
 		if (equalimageproc >= FirstUnpinnedObjectId)
-			plan_cache_unshareable_events++;
+			MarkPlanUnshareable();
 
 		exprs = lappend(exprs, tle->expr);
 		sortgrouprefs = lappend_int(sortgrouprefs, tle->ressortgroupref);

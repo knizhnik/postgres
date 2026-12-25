@@ -62,9 +62,9 @@
 #include "utils/acl.h"
 #include "utils/backend_status.h"
 #include "utils/lsyscache.h"
-#include "utils/plancache.h"
 #include "utils/rel.h"
 #include "utils/selfuncs.h"
+#include "utils/sharedplan.h"
 
 /* GUC parameters */
 double		cursor_tuple_fraction = DEFAULT_CURSOR_TUPLE_FRACTION;
@@ -6206,7 +6206,7 @@ optimize_window_clauses(PlannerInfo *root, WindowFuncLists *wflists)
 
 			/* What an extension's support function read is not recorded */
 			if (extension_support)
-				plan_cache_unshareable_events++;
+				MarkPlanUnshareable();
 
 			/* apply the new frame options */
 			wc->frameOptions = optimizedFrameOptions;

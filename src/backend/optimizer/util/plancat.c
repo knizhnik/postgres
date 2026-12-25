@@ -51,8 +51,8 @@
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/partcache.h"
-#include "utils/plancache.h"
 #include "utils/rel.h"
+#include "utils/sharedplan.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -279,7 +279,7 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 				/* A frozen xmin is visible to every snapshot */
 				if (TransactionIdIsNormal(xmin) &&
 					!GlobalVisCheckRemovableXid(relation, xmin))
-					plan_cache_unshareable_events++;
+					MarkPlanUnshareable();
 			}
 
 			info = makeNode(IndexOptInfo);
@@ -561,7 +561,7 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 		rel->fdwroutine = GetFdwRoutineForRelation(relation, true);
 
 		/* what the wrapper puts in the plan can depend on anything */
-		plan_cache_unshareable_events++;
+		MarkPlanUnshareable();
 	}
 	else
 	{

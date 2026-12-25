@@ -61,8 +61,8 @@
 #include "utils/jsonpath.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
-#include "utils/plancache.h"
 #include "utils/rel.h"
+#include "utils/sharedplan.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
@@ -5011,7 +5011,7 @@ simplify_function(Oid funcid, Oid result_type, int32 result_typmod,
 		/* What an extension's support function read is not recorded */
 		if (newexpr && !context->estimate &&
 			func_form->prosupport >= FirstUnpinnedObjectId)
-			plan_cache_unshareable_events++;
+			MarkPlanUnshareable();
 	}
 
 	if (!newexpr && allow_non_const)
@@ -5065,7 +5065,7 @@ simplify_aggref(Aggref *aggref, eval_const_expressions_context *context)
 		{
 			/* As for SupportRequestSimplify */
 			if (!context->estimate && prosupport >= FirstUnpinnedObjectId)
-				plan_cache_unshareable_events++;
+				MarkPlanUnshareable();
 			return newnode;
 		}
 	}
@@ -5842,7 +5842,7 @@ ece_note_folding(Node *node, eval_const_expressions_context *context)
 	folding_scan_walker(node, &scan);
 	if (scan.calls_user_function || scan.builds_user_rowtype ||
 		(scan.calls_function && scan.has_user_type))
-		plan_cache_unshareable_events++;
+		MarkPlanUnshareable();
 }
 
 /*
@@ -5869,7 +5869,7 @@ ece_note_field_selection(Node *arg, eval_const_expressions_context *context)
 			return;
 	}
 
-	plan_cache_unshareable_events++;
+	MarkPlanUnshareable();
 }
 
 /*
@@ -6204,7 +6204,7 @@ inline_function(Oid funcid, Oid result_type, Oid result_collid,
 	 * the function was created.
 	 */
 	if (isNull && !context->estimate)
-		plan_cache_unshareable_events++;
+		MarkPlanUnshareable();
 
 	/*
 	 * Whew --- we can make the substitution.  Copy the modified expression
@@ -6537,7 +6537,7 @@ inline_function_in_from(PlannerInfo *root, RangeTblEntry *rte)
 
 		/* What an extension's support function read is not recorded */
 		if (querytree && funcform->prosupport >= FirstUnpinnedObjectId)
-			plan_cache_unshareable_events++;
+			MarkPlanUnshareable();
 	}
 
 	/*
@@ -6787,7 +6787,7 @@ inline_sql_function_in_from(PlannerInfo *root,
 
 	/* as in inline_function() */
 	if (isNull)
-		plan_cache_unshareable_events++;
+		MarkPlanUnshareable();
 
 	/*
 	 * The columns of the result type are not recorded in the plan, and
@@ -6795,7 +6795,7 @@ inline_sql_function_in_from(PlannerInfo *root,
 	 */
 	if (functypclass == TYPEFUNC_COMPOSITE &&
 		fexpr->funcresulttype >= FirstUnpinnedObjectId)
-		plan_cache_unshareable_events++;
+		MarkPlanUnshareable();
 
 	return querytree;
 }

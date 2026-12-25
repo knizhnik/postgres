@@ -36,8 +36,8 @@
 #include "parser/parse_relation.h"
 #include "partitioning/partdesc.h"
 #include "partitioning/partprune.h"
-#include "utils/plancache.h"
 #include "utils/rel.h"
+#include "utils/sharedplan.h"
 
 
 static void expand_partitioned_rtentry(PlannerInfo *root, RelOptInfo *relinfo,
@@ -343,7 +343,7 @@ expand_partitioned_rtentry(PlannerInfo *root, RelOptInfo *relinfo,
 	 * snapshot, so don't share such a plan with other backends.
 	 */
 	if (partdesc->detached_exist)
-		plan_cache_unshareable_events++;
+		MarkPlanUnshareable();
 
 	/* Nothing further to do here if there are no partitions. */
 	if (partdesc->nparts == 0)

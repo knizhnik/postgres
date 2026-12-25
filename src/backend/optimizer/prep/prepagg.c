@@ -50,7 +50,7 @@
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
-#include "utils/plancache.h"
+#include "utils/sharedplan.h"
 #include "utils/syscache.h"
 
 static bool preprocess_aggrefs_walker(Node *node, PlannerInfo *root);
@@ -535,7 +535,7 @@ find_compatible_trans(PlannerInfo *root, Aggref *newagg, bool shareable,
 			 * 'today' and a date, or a table's name and its OID.
 			 */
 			if (strcmp(initValueText, pertrans->initValueText) != 0)
-				plan_cache_unshareable_events++;
+				MarkPlanUnshareable();
 			return transno;
 		}
 	}
