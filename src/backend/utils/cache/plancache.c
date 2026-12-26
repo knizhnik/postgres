@@ -46,6 +46,16 @@
  * bare-bones; it's the caller's responsibility to build a new expression
  * if the old one gets invalidated.
  *
+ * With plan_cache_max_size set, a backend drops the least recently used query
+ * trees and generic plans.  A dropped query tree leaves a compact copy and a
+ * summary of its dependencies (evicted_meta).  The tree is restored from the
+ * copy when needed, so the limit never causes a new parse analysis, which
+ * could give the statement another meaning.  A generic plan, the backend's own
+ * or one from the shared cache, can be used without restoring the tree.
+ * With shared_plan_cache on and the shared cache enabled, generic plans are
+ * copied into shared memory, where other backends with the same settings and
+ * query tree can use them.
+ *
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -61,8 +71,10 @@
 
 #include "access/transam.h"
 #include "catalog/namespace.h"
+#include "common/pg_lzcompress.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
+#include "nodes/flatcopy.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/analyze.h"
@@ -75,6 +87,7 @@
 #include "utils/memutils.h"
 #include "utils/resowner.h"
 #include "utils/rls.h"
+#include "utils/sharedplan.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -88,12 +101,32 @@
 static dlist_head saved_plan_list = DLIST_STATIC_INIT(saved_plan_list);
 
 /*
+ * plan_cache_max_size accounting.  plancache_lru holds the saved sources
+ * that have counted bytes, least recently used first, so that eviction does
+ * not walk statements with nothing left to free.
+ */
+static uint64 PlanCacheGPlanBytes = 0;
+static uint64 PlanCacheQueryBytes = 0;
+static dlist_head plancache_lru = DLIST_STATIC_INIT(plancache_lru);
+
+#define PLANCACHE_EVICT_MAX_HEADROOM (1024 * 1024)
+
+/*
  * This is the head of the backend's list of CachedExpressions.
  */
 static dlist_head cached_expression_list = DLIST_STATIC_INIT(cached_expression_list);
 
 static void ReleaseGenericPlan(CachedPlanSource *plansource);
-static bool StmtPlanRequiresRevalidation(CachedPlanSource *plansource);
+static void PlanCacheAccountAddGPlan(CachedPlanSource *plansource);
+static void PlanCacheAccountSubGPlan(CachedPlanSource *plansource);
+static void PlanCacheAccountAddQuery(CachedPlanSource *plansource);
+static void PlanCacheAccountSubQuery(CachedPlanSource *plansource);
+static void PlanCacheLruUpdate(CachedPlanSource *plansource);
+static void PlanCacheTouch(CachedPlanSource *plansource);
+static void PlanCacheEvictSome(CachedPlanSource *exclude);
+static void PlanCacheRestoreQuery(CachedPlanSource *plansource);
+static void PlanCacheListPlannerLocks(CachedPlanSource *ps, List *query_list,
+									  MemoryContext querytree_context);
 static bool BuildingPlanRequiresSnapshot(CachedPlanSource *plansource);
 static List *RevalidateCachedQuery(CachedPlanSource *plansource,
 								   QueryEnvironment *queryEnv);
@@ -104,7 +137,6 @@ static bool choose_custom_plan(CachedPlanSource *plansource,
 							   ParamListInfo boundParams);
 static double cached_plan_cost(CachedPlan *plan, bool include_planner);
 static Query *QueryListGetPrimaryStmt(List *stmts);
-static void AcquireExecutorLocks(List *stmt_list, bool acquire);
 static void AcquirePlannerLocks(List *stmt_list, bool acquire);
 static void ScanQueryForLocks(Query *parsetree, bool acquire);
 static bool ScanQueryWalker(Node *node, bool *acquire);
@@ -144,6 +176,7 @@ ResourceOwnerForgetPlanCacheRef(ResourceOwner owner, CachedPlan *plan)
 
 /* GUC parameter */
 int			plan_cache_mode = PLAN_CACHE_MODE_AUTO;
+int			plan_cache_max_size = 0;
 
 /*
  * InitPlanCache: initialize module during InitPostgres.
@@ -416,6 +449,10 @@ CompleteCachedPlan(CachedPlanSource *plansource,
 	Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
 	Assert(!plansource->is_complete);
 
+	/* Make room here, because SaveCachedPlan() must not throw */
+	if (!plansource->is_oneshot)
+		PlanCacheEvictSome(NULL);
+
 	/*
 	 * If caller supplied a querytree_context, reparent it underneath the
 	 * CachedPlanSource's context; otherwise, create a suitable context and
@@ -470,6 +507,8 @@ CompleteCachedPlan(CachedPlanSource *plansource,
 		 * commands, because this could result in catalog accesses.
 		 */
 		plansource->search_path = GetSearchPathMatcher(querytree_context);
+		PlanCacheListPlannerLocks(plansource, querytree_list,
+								  querytree_context);
 	}
 
 	/*
@@ -586,6 +625,8 @@ SaveCachedPlan(CachedPlanSource *plansource)
 	dlist_push_tail(&saved_plan_list, &plansource->node);
 
 	plansource->is_saved = true;
+	/* count the query tree toward plan_cache_max_size */
+	PlanCacheAccountAddQuery(plansource);
 }
 
 /*
@@ -610,6 +651,8 @@ DropCachedPlan(CachedPlanSource *plansource)
 
 	/* Decrement generic CachedPlan's refcount and drop if no longer needed */
 	ReleaseGenericPlan(plansource);
+	/* uncount the query tree */
+	PlanCacheAccountSubQuery(plansource);
 
 	/* Mark it no longer valid */
 	plansource->magic = 0;
@@ -628,6 +671,9 @@ DropCachedPlan(CachedPlanSource *plansource)
 static void
 ReleaseGenericPlan(CachedPlanSource *plansource)
 {
+	/* uncount the plan */
+	PlanCacheAccountSubGPlan(plansource);
+
 	/* Be paranoid about the possibility that ReleaseCachedPlan fails */
 	if (plansource->gplan)
 	{
@@ -640,6 +686,571 @@ ReleaseGenericPlan(CachedPlanSource *plansource)
 }
 
 /*
+ * Keep plansource on plancache_lru exactly while it has counted bytes.
+ */
+static void
+PlanCacheLruUpdate(CachedPlanSource *plansource)
+{
+	bool		counted = plansource->gplan_bytes + plansource->query_bytes > 0;
+
+	if (counted && dlist_node_is_detached(&plansource->lru_node))
+		dlist_push_tail(&plancache_lru, &plansource->lru_node);
+	else if (!counted && !dlist_node_is_detached(&plansource->lru_node))
+		dlist_delete_thoroughly(&plansource->lru_node);
+}
+
+static void
+PlanCacheAccountAddGPlan(CachedPlanSource *plansource)
+{
+	PlanCacheAccountSubGPlan(plansource);
+	if (plansource->is_saved && plansource->gplan != NULL)
+	{
+		Size		sz = MemoryContextMemAllocated(plansource->gplan->context, true);
+
+		plansource->gplan_bytes = sz;
+		PlanCacheGPlanBytes += sz;
+		PlanCacheLruUpdate(plansource);
+	}
+}
+
+static void
+PlanCacheAccountSubGPlan(CachedPlanSource *plansource)
+{
+	if (plansource->gplan_bytes > 0)
+	{
+		Assert(PlanCacheGPlanBytes >= plansource->gplan_bytes);
+		PlanCacheGPlanBytes -= plansource->gplan_bytes;
+		plansource->gplan_bytes = 0;
+		PlanCacheLruUpdate(plansource);
+	}
+}
+
+static void
+PlanCacheAccountAddQuery(CachedPlanSource *plansource)
+{
+	/* drop any earlier count before counting the current tree */
+	PlanCacheAccountSubQuery(plansource);
+	if (plansource->is_saved && plansource->query_context != NULL)
+	{
+		Size		sz = MemoryContextMemAllocated(plansource->query_context, true);
+
+		plansource->query_bytes = sz;
+		PlanCacheQueryBytes += sz;
+		PlanCacheLruUpdate(plansource);
+	}
+}
+
+static void
+PlanCacheAccountSubQuery(CachedPlanSource *plansource)
+{
+	if (plansource->query_bytes > 0)
+	{
+		Assert(PlanCacheQueryBytes >= plansource->query_bytes);
+		PlanCacheQueryBytes -= plansource->query_bytes;
+		plansource->query_bytes = 0;
+		PlanCacheLruUpdate(plansource);
+	}
+}
+
+static void
+PlanCacheTouch(CachedPlanSource *plansource)
+{
+	if (!dlist_node_is_detached(&plansource->lru_node))
+		dlist_move_tail(&plancache_lru, &plansource->lru_node);
+}
+
+typedef struct CollectLocksContext
+{
+	EvictedRelLock *locks;		/* NULL while counting */
+	int			nlocks;
+} CollectLocksContext;
+
+static bool CollectPlannerLocksWalker(Node *node, void *context);
+
+static void
+CollectPlannerLock(CollectLocksContext *cxt, RangeTblEntry *rte)
+{
+	if (cxt->locks != NULL)
+	{
+		cxt->locks[cxt->nlocks].relid = rte->relid;
+		cxt->locks[cxt->nlocks].lockmode = rte->rellockmode;
+	}
+	cxt->nlocks++;
+}
+
+/*
+ * List what ScanQueryForLocks() would lock, in the same order to avoid new
+ * deadlocks, without allocating.
+ */
+static void
+CollectPlannerLocks(Query *parsetree, CollectLocksContext *cxt)
+{
+	ListCell   *lc;
+
+	foreach(lc, parsetree->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_RELATION)
+			CollectPlannerLock(cxt, rte);
+		else if (rte->rtekind == RTE_SUBQUERY)
+		{
+			/* a view */
+			if (OidIsValid(rte->relid))
+				CollectPlannerLock(cxt, rte);
+			CollectPlannerLocks(rte->subquery, cxt);
+		}
+	}
+
+	foreach(lc, parsetree->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+		CollectPlannerLocks(castNode(Query, cte->ctequery), cxt);
+	}
+
+	if (parsetree->hasSubLinks)
+		query_tree_walker(parsetree, CollectPlannerLocksWalker, cxt,
+						  QTW_IGNORE_RC_SUBQUERIES);
+}
+
+/*
+ * Walker to find sublinks for CollectPlannerLocks()
+ */
+static bool
+CollectPlannerLocksWalker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+		CollectPlannerLocks(castNode(Query, ((SubLink *) node)->subselect),
+							(CollectLocksContext *) context);
+	return expression_tree_walker(node, CollectPlannerLocksWalker, context);
+}
+
+/*
+ * List the planner locks of a new query tree for its eviction.  Walking
+ * a tree can run out of stack, which should be reported to whoever uses this
+ * statement, not to the unrelated one that needs room.  For the same reason,
+ * call this before linking querytree_context into a saved plansource: after an
+ * error, the tree would stay there without counting toward the limit.
+ */
+static void
+PlanCacheListPlannerLocks(CachedPlanSource *ps, List *query_list,
+						  MemoryContext querytree_context)
+{
+	CollectLocksContext cxt = {0};
+	ListCell   *lc;
+
+	ps->has_planner_locks = false;
+	ps->planner_locks = NULL;
+	if (plan_cache_max_size <= 0 || ps->is_oneshot)
+		return;
+
+	foreach(lc, query_list)
+	{
+		Query	   *query = lfirst_node(Query, lc);
+
+		/* Utility statements lock differently; don't bother */
+		if (query->commandType == CMD_UTILITY)
+			return;
+		CollectPlannerLocks(query, &cxt);
+	}
+
+	ps->nplanner_locks = cxt.nlocks;
+	cxt.locks = (EvictedRelLock *)
+		MemoryContextAlloc(querytree_context,
+						   Max(cxt.nlocks, 1) * sizeof(EvictedRelLock));
+	cxt.nlocks = 0;
+	foreach(lc, query_list)
+		CollectPlannerLocks(lfirst_node(Query, lc), &cxt);
+	Assert(cxt.nlocks == ps->nplanner_locks);
+
+	ps->planner_locks = cxt.locks;
+	ps->has_planner_locks = true;
+}
+
+/*
+ * Forget the compact copy of a query tree that is no longer valid.
+ */
+static void
+PlanCacheFreeQueryImage(CachedPlanSource *plansource)
+{
+	if (plansource->query_image != NULL)
+	{
+		pfree(plansource->query_image);
+		plansource->query_image = NULL;
+	}
+	plansource->query_copy_failed = false;
+}
+
+/*
+ * An evicted query tree was invalidated, so forget all of it.
+ */
+static void
+PlanCacheFreeEvictedMeta(CachedPlanSource *plansource)
+{
+	if (plansource->evicted_meta != NULL)
+	{
+		pfree(plansource->evicted_meta);
+		plansource->evicted_meta = NULL;
+		PlanCacheFreeQueryImage(plansource);
+	}
+}
+
+/*
+ * Can TryFastGenericPlan() serve this statement without its query tree?
+ * Callers that use parser hooks or a post-rewrite hook look at the query tree
+ * themselves.  Call this while the tree is present; evicted_meta remembers the
+ * answer.
+ */
+static bool
+PlanCacheFastPathAllowed(CachedPlanSource *ps)
+{
+	return ps->has_planner_locks && ps->parserSetup == NULL &&
+		ps->postRewrite == NULL && ps->raw_parse_tree != NULL;
+}
+
+/*
+ * Copy a query tree into plansource->query_image as a flat image, which
+ * is compressed since it is mostly small integers and null pointers.  That
+ * takes longer than restoring it, so the image is kept until the tree is
+ * invalidated, and evicting a restored tree again costs little.
+ *
+ * Returns false if the tree cannot be copied, and remembers that, so that later
+ * evictions don't try again.  Running out of stack is not remembered, since it
+ * depends on how deep the current caller is.
+ */
+static bool
+PlanCacheMakeQueryImage(CachedPlanSource *ps)
+{
+	FlatNodeImage *raw;
+	Size		raw_sz;
+	char	   *buf;
+	char	   *image;
+	int32		sz;
+	int32		len;
+	bool		stack_too_deep;
+
+	if (ps->query_copy_failed)
+		return false;
+	/* A rule can leave no query at all, and then there is nothing to copy */
+	if (ps->query_image != NULL || ps->query_list == NIL)
+		return true;
+
+	raw = FlatNodeSerialize(ps->query_list, 0, &raw_sz, NULL,
+							&stack_too_deep);
+	if (raw == NULL)
+	{
+		ps->query_copy_failed = !stack_too_deep;
+		return false;
+	}
+
+	buf = palloc(PGLZ_MAX_OUTPUT(raw_sz));
+	sz = pglz_compress((char *) raw, (int32) raw_sz, buf,
+					   PGLZ_strategy_default);
+	len = (sz >= 0) ? sz : (int32) raw_sz;
+	image = MemoryContextAlloc(ps->context, len);
+	memcpy(image, (sz >= 0) ? buf : (char *) raw, len);
+	ps->query_image = image;
+	ps->query_image_len = len;
+	ps->query_image_rawlen = (sz >= 0) ? (int32) raw_sz : 0;
+	pfree(buf);
+	pfree(raw);
+	return true;
+}
+
+/*
+ * Fill evicted_meta from a valid query tree.  Returns false if the tree
+ * cannot be copied, in which case it must be kept.
+ */
+static bool
+PlanCacheSaveEvictedMeta(CachedPlanSource *ps)
+{
+	int			nschemas;
+	int			nrels;
+	int			ninvals;
+	int			nlocks = 0;
+	Size		meta_sz;
+	Size		rels_sz;
+	Size		invals_sz;
+	Size		list_sz = 0;
+	Size		locks_sz;
+	char	   *mem;
+	char	   *p;
+	EvictedQueryMeta *meta;
+	ListCell   *lc;
+	int			idx;
+
+	Assert(ps->is_valid && ps->is_saved && !ps->is_oneshot);
+	Assert(ps->search_path != NULL);
+	Assert(ps->evicted_meta == NULL);
+
+	if (!PlanCacheMakeQueryImage(ps))
+		return false;
+
+	nschemas = list_length(ps->search_path->schemas);
+	nrels = list_length(ps->relationOids);
+	ninvals = list_length(ps->invalItems);
+
+	meta_sz = MAXALIGN(sizeof(EvictedQueryMeta));
+	rels_sz = MAXALIGN((Size) nrels * sizeof(Oid));
+	invals_sz = MAXALIGN((Size) ninvals * sizeof(EvictedInvalItem));
+	if (nschemas > 0)
+		list_sz = MAXALIGN(offsetof(List, initial_elements) +
+						   (Size) nschemas * sizeof(ListCell));
+
+	if (ps->has_planner_locks)
+		nlocks = ps->nplanner_locks;
+	locks_sz = MAXALIGN((Size) nlocks * sizeof(EvictedRelLock));
+
+	mem = (char *) MemoryContextAlloc(ps->context,
+									  meta_sz + rels_sz + invals_sz +
+									  list_sz + locks_sz);
+
+	meta = (EvictedQueryMeta *) mem;
+	p = mem + meta_sz;
+
+	meta->search_path.addCatalog = ps->search_path->addCatalog;
+	meta->search_path.addTemp = ps->search_path->addTemp;
+	meta->search_path.generation = ps->search_path->generation;
+	meta->nrels = nrels;
+	meta->ninvals = ninvals;
+	meta->fast_path = PlanCacheFastPathAllowed(ps);
+
+	if (nrels > 0)
+	{
+		meta->rels = (Oid *) p;
+		idx = 0;
+		foreach(lc, ps->relationOids)
+			meta->rels[idx++] = lfirst_oid(lc);
+		p += rels_sz;
+	}
+	else
+		meta->rels = NULL;
+
+	if (ninvals > 0)
+	{
+		meta->invals = (EvictedInvalItem *) p;
+		idx = 0;
+		foreach(lc, ps->invalItems)
+		{
+			PlanInvalItem *item = (PlanInvalItem *) lfirst(lc);
+
+			meta->invals[idx].cacheId = (int32) item->cacheId;
+			meta->invals[idx].hashValue = item->hashValue;
+			idx++;
+		}
+		p += invals_sz;
+	}
+	else
+		meta->invals = NULL;
+
+	if (nschemas > 0)
+	{
+		List	   *slist = (List *) p;
+
+		slist->type = T_OidList;
+		slist->length = nschemas;
+		slist->max_length = nschemas;
+		slist->elements = slist->initial_elements;
+		idx = 0;
+		foreach(lc, ps->search_path->schemas)
+			slist->elements[idx++].oid_value = lfirst_oid(lc);
+		meta->search_path.schemas = slist;
+		p += list_sz;
+	}
+	else
+		meta->search_path.schemas = NIL;
+
+	meta->nlocks = nlocks;
+	if (nlocks > 0)
+	{
+		meta->locks = (EvictedRelLock *) p;
+		memcpy(meta->locks, ps->planner_locks,
+			   nlocks * sizeof(EvictedRelLock));
+	}
+	else
+		meta->locks = NULL;
+
+	ps->evicted_meta = meta;
+	return true;
+}
+
+/*
+ * Drop a query tree to free memory, keeping a compact copy unless it was
+ * invalidated already.  Does nothing if the tree cannot be copied.
+ */
+static void
+PlanCacheEvictQueryContext(CachedPlanSource *ps)
+{
+	MemoryContext qcxt;
+
+	if (!ps->is_valid)
+		PlanCacheFreeQueryImage(ps);
+	else if (!PlanCacheSaveEvictedMeta(ps))
+		return;
+
+	ps->is_valid = false;
+	ps->query_list = NIL;
+	ps->relationOids = NIL;
+	ps->invalItems = NIL;
+	ps->search_path = NULL;
+	ps->has_planner_locks = false;
+	ps->planner_locks = NULL;
+	PlanCacheAccountSubQuery(ps);
+	qcxt = ps->query_context;
+	ps->query_context = NULL;
+	MemoryContextDelete(qcxt);
+}
+
+/*
+ * Bring back a query tree dropped by PlanCacheEvictQueryContext().  This
+ * reads no catalogs, so no invalidation can arrive meanwhile.  As with a tree
+ * that was never dropped, the caller must still check search_path and row
+ * security, and lock the relations.
+ */
+static void
+PlanCacheRestoreQuery(CachedPlanSource *plansource)
+{
+	EvictedQueryMeta *meta = plansource->evicted_meta;
+	MemoryContext querytree_context;
+	MemoryContext oldcxt;
+	List	   *qlist = NIL;
+	List	   *relationOids = NIL;
+	List	   *invalItems = NIL;
+	SearchPathMatcher *search_path;
+	char	   *image = plansource->query_image;
+	int32		image_len = plansource->query_image_len;
+
+	Assert(!plansource->is_valid && plansource->query_context == NULL);
+
+	if (image != NULL && plansource->query_image_rawlen > 0)
+	{
+		image_len = plansource->query_image_rawlen;
+		image = palloc(image_len);
+		if (pglz_decompress(plansource->query_image,
+							plansource->query_image_len,
+							image, image_len, true) != image_len)
+			elog(ERROR, "could not decompress evicted query tree");
+	}
+
+	querytree_context = AllocSetContextCreate(CurrentMemoryContext,
+											  "CachedPlanQuery",
+											  ALLOCSET_START_SMALL_SIZES);
+	if (image != NULL)
+	{
+		qlist = (List *) FlatNodeRestore((FlatNodeImage *) image, image_len,
+										 querytree_context);
+		if (qlist == NIL)
+			elog(ERROR, "could not restore evicted query tree");
+	}
+	if (image != plansource->query_image)
+		pfree(image);
+
+	oldcxt = MemoryContextSwitchTo(querytree_context);
+	for (int i = 0; i < meta->nrels; i++)
+		relationOids = lappend_oid(relationOids, meta->rels[i]);
+	for (int i = 0; i < meta->ninvals; i++)
+	{
+		PlanInvalItem *item = makeNode(PlanInvalItem);
+
+		item->cacheId = meta->invals[i].cacheId;
+		item->hashValue = meta->invals[i].hashValue;
+		invalItems = lappend(invalItems, item);
+	}
+	search_path = CopySearchPathMatcher(&meta->search_path);
+	MemoryContextSwitchTo(oldcxt);
+	PlanCacheListPlannerLocks(plansource, qlist, querytree_context);
+
+	/* Nothing below can fail */
+	MemoryContextSetParent(querytree_context, plansource->context);
+	plansource->query_context = querytree_context;
+	plansource->query_list = qlist;
+	plansource->relationOids = relationOids;
+	plansource->invalItems = invalItems;
+	plansource->search_path = search_path;
+	plansource->is_valid = true;
+	plansource->evicted_meta = NULL;
+	pfree(meta);
+	PlanCacheAccountAddQuery(plansource);
+}
+
+/*
+ * PlanCacheEvictSome
+ *		Trim backend-local cached generic plans and rewritten query trees to
+ *		stay within plan_cache_max_size (soft limit), evicting least-recently
+ *		used entries first.
+ */
+static void
+PlanCacheEvictSome(CachedPlanSource *exclude)
+{
+	uint64		limit_bytes;
+	uint64		headroom;
+	uint64		target;
+	dlist_mutable_iter iter;
+
+	if (plan_cache_max_size <= 0)
+		return;
+
+	limit_bytes = (uint64) plan_cache_max_size * 1024;
+	if (PlanCacheGPlanBytes + PlanCacheQueryBytes <= limit_bytes)
+		return;
+
+	headroom = Min(limit_bytes / 10, (uint64) PLANCACHE_EVICT_MAX_HEADROOM);
+	target = limit_bytes - headroom;
+
+	/*
+	 * Pass 1: drop the query trees of entries that have a valid, unpinned
+	 * generic plan, which TryFastGenericPlan() can use without them.
+	 */
+	dlist_foreach_modify(iter, &plancache_lru)
+	{
+		CachedPlanSource *ps = dlist_container(CachedPlanSource, lru_node,
+											   iter.cur);
+
+		if (PlanCacheGPlanBytes + PlanCacheQueryBytes <= target)
+			break;
+		if (ps == exclude || ps->active_depth > 0)
+			continue;
+		if (!ps->is_valid || ps->gplan == NULL || !ps->gplan->is_valid ||
+			ps->gplan->refcount > 1)
+			continue;
+		if (ps->query_context == NULL || !StmtPlanRequiresRevalidation(ps))
+			continue;
+		if (!PlanCacheFastPathAllowed(ps))
+			continue;			/* would only have to be restored */
+
+		PlanCacheEvictQueryContext(ps);
+	}
+
+	/*
+	 * Pass 2: unified LRU eviction of cold entries (dropping both gplan and
+	 * query_context of each cold entry before touching warmer entries).
+	 */
+	dlist_foreach_modify(iter, &plancache_lru)
+	{
+		CachedPlanSource *ps = dlist_container(CachedPlanSource, lru_node,
+											   iter.cur);
+
+		if (PlanCacheGPlanBytes + PlanCacheQueryBytes <= target)
+			break;
+		if (ps == exclude || ps->active_depth > 0)
+			continue;
+		if (ps->gplan != NULL)
+		{
+			if (ps->gplan->refcount > 1)
+				continue;
+			ReleaseGenericPlan(ps);
+		}
+		if (PlanCacheGPlanBytes + PlanCacheQueryBytes > target &&
+			ps->query_context != NULL &&
+			StmtPlanRequiresRevalidation(ps))
+			PlanCacheEvictQueryContext(ps);
+	}
+}
+
+/*
  * We must skip "overhead" operations that involve database access when the
  * cached plan's subject statement is a transaction control command or one
  * that requires a snapshot not to be set yet (such as SET or LOCK).  More
@@ -647,7 +1258,7 @@ ReleaseGenericPlan(CachedPlanSource *plansource)
  * activity never need to be revalidated, so we can treat them all like that.
  * For the convenience of postgres.c, treat empty statements that way too.
  */
-static bool
+bool
 StmtPlanRequiresRevalidation(CachedPlanSource *plansource)
 {
 	if (plansource->raw_parse_tree != NULL)
@@ -698,6 +1309,9 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	List	   *qlist;			/* permanent query-tree list */
 	TupleDesc	resultDesc;
 	MemoryContext querytree_context;
+	List	   *relationOids;
+	List	   *invalItems;
+	SearchPathMatcher *search_path;
 	MemoryContext oldcxt;
 
 	/*
@@ -712,6 +1326,10 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 		Assert(plansource->is_valid);
 		return NIL;
 	}
+
+	/* A query tree dropped for memory is as valid as before */
+	if (plansource->evicted_meta != NULL)
+		PlanCacheRestoreQuery(plansource);
 
 	/*
 	 * If the query is currently valid, we should have a saved search_path ---
@@ -775,6 +1393,8 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	plansource->relationOids = NIL;
 	plansource->invalItems = NIL;
 	plansource->search_path = NULL;
+	plansource->has_planner_locks = false;
+	plansource->planner_locks = NULL;
 
 	/*
 	 * Free the query_context.  We don't really expect MemoryContextDelete to
@@ -782,6 +1402,9 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	 * reasonably sane state.  (The generic plan won't get unlinked yet, but
 	 * that's acceptable.)
 	 */
+	/* Uncount the query tree before freeing it, and drop its copy */
+	PlanCacheAccountSubQuery(plansource);
+	PlanCacheFreeQueryImage(plansource);
 	if (plansource->query_context)
 	{
 		MemoryContext qcxt = plansource->query_context;
@@ -793,6 +1416,10 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	/* Drop the generic plan reference if any */
 	ReleaseGenericPlan(plansource);
 
+	/* Nested statements must not evict this query tree or plan */
+	plansource->active_depth++;
+	PG_TRY();
+	{
 	/*
 	 * Now re-do parse analysis and rewrite.  This not incidentally acquires
 	 * the locks we need to do planning safely.
@@ -908,10 +1535,14 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	 * Use the planner machinery to extract dependencies.  Data is saved in
 	 * query_context.  (We assume that not a lot of extra cruft is created by
 	 * this call.)
+	 *
+	 * Keep pointers into querytree_context in local variables until
+	 * nothing can fail: CopyCachedPlan() reads these fields of the
+	 * plansource even if it is not valid.
 	 */
 	extract_query_dependencies((Node *) qlist,
-							   &plansource->relationOids,
-							   &plansource->invalItems,
+							   &relationOids,
+							   &invalItems,
 							   &plansource->dependsOnRLS);
 
 	/* Update RLS info as well. */
@@ -923,15 +1554,29 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	 * not generate much extra cruft either, since almost certainly the path
 	 * is already valid.)
 	 */
-	plansource->search_path = GetSearchPathMatcher(querytree_context);
+	search_path = GetSearchPathMatcher(querytree_context);
+	/* the new tree needs a new shared plan key */
+	plansource->has_query_hash = false;
 
 	MemoryContextSwitchTo(oldcxt);
+	PlanCacheListPlannerLocks(plansource, qlist, querytree_context);
 
 	/* Now reparent the finished query_context and save the links */
 	MemoryContextSetParent(querytree_context, plansource->context);
 
 	plansource->query_context = querytree_context;
 	plansource->query_list = qlist;
+	plansource->relationOids = relationOids;
+	plansource->invalItems = invalItems;
+	plansource->search_path = search_path;
+	/* count the query tree toward plan_cache_max_size */
+	PlanCacheAccountAddQuery(plansource);
+	}
+	PG_FINALLY();
+	{
+		plansource->active_depth--;
+	}
+	PG_END_TRY();
 
 	/*
 	 * Note: we do not reset generic_cost or total_custom_cost, although we
@@ -1097,8 +1742,18 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
 	/*
 	 * Generate the plan.
 	 */
-	plist = pg_plan_queries(qlist, plansource->query_string,
-							plansource->cursor_options, boundParams);
+	/* Nested statements must not evict this query tree or plan */
+	plansource->active_depth++;
+	PG_TRY();
+	{
+		plist = pg_plan_queries(qlist, plansource->query_string,
+								plansource->cursor_options, boundParams);
+	}
+	PG_FINALLY();
+	{
+		plansource->active_depth--;
+	}
+	PG_END_TRY();
 
 	/* Release snapshot if we got one */
 	if (snapshot_set)
@@ -1285,6 +1940,197 @@ cached_plan_cost(CachedPlan *plan, bool include_planner)
 }
 
 /*
+ * The part of TryFastGenericPlan() that runs with the planner locks held.
+ */
+static CachedPlan *
+TryLockedGenericPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
+					 QueryEnvironment *queryEnv)
+{
+	CachedPlan *plan;
+	char		key_stack[1024];
+	char	   *key_buf = NULL;
+	uint16		key_len = 0;
+	uint32		key_hash = 0;
+	ShCacheLoadHandle sh_handle;
+	void	   *sh_payload = NULL;
+	Size		sh_payload_len = 0;
+	ShCacheLookupResult sh_res;
+	double		sh_generic_cost = -1;
+	bool		stale_deps = false;
+
+	/* Case A: valid L1 gplan is still resident */
+	plan = plansource->gplan;
+	if (plan != NULL && plan->is_valid)
+	{
+		Assert(plan->magic == CACHEDPLAN_MAGIC);
+		Assert(!plan->is_oneshot);
+		Assert(plan->refcount > 0);
+
+		if (plan->dependsOnRole && plan->planRoleId != GetUserId())
+			plan->is_valid = false;
+		else if (TransactionIdIsValid(plan->saved_xmin) &&
+				 !TransactionIdEquals(plan->saved_xmin, TransactionXmin))
+			plan->is_valid = false;
+		else
+		{
+			AcquireExecutorLocks(plan->stmt_list, true);
+			AcceptInvalidationMessages();
+
+			if (plansource->evicted_meta != NULL && plan->is_valid)
+				return plan;
+
+			AcquireExecutorLocks(plan->stmt_list, false);
+			return NULL;
+		}
+	}
+
+	/* Case B: no usable local generic plan, try the shared cache */
+	if (!BuildSharedPlanKey(plansource, queryEnv, true,
+							key_stack, sizeof(key_stack),
+							&key_buf, &key_len, &key_hash))
+		return NULL;
+
+	sh_res = SharedCacheLookupOrBeginLoad(SHCACHE_KIND_PLAN,
+										  MyDatabaseId, 0,
+										  key_hash,
+										  key_buf, key_len,
+										  &sh_payload,
+										  &sh_payload_len,
+										  &sh_handle);
+	if (sh_res == SHCACHE_FOUND)
+	{
+		plan = RestoreSharedPlan(plansource, sh_payload, sh_payload_len,
+								 &sh_handle, true,
+								 &sh_generic_cost, &stale_deps);
+		pfree(sh_payload);
+		if (plan == NULL && stale_deps)
+			SharedCacheInvalidateKey(SHCACHE_KIND_PLAN,
+									 MyDatabaseId, 0,
+									 key_hash, key_buf, key_len);
+	}
+	else if (sh_res == SHCACHE_MISS_LOAD)
+	{
+		SharedCacheAbortLoad(&sh_handle);
+		plan = NULL;
+	}
+	else
+	{
+		plan = NULL;
+	}
+
+	if (key_buf != key_stack)
+		pfree(key_buf);
+
+	if (plan == NULL)
+		return NULL;
+
+	/* Link the restored generic plan into plansource */
+	ReleaseGenericPlan(plansource);
+	plansource->gplan = plan;
+	plan->refcount++;
+	MemoryContextSetParent(plan->context, CacheMemoryContext);
+	plan->is_saved = true;
+	PlanCacheAccountAddGPlan(plansource);
+	plansource->generic_cost = sh_generic_cost;
+
+	if (choose_custom_plan(plansource, boundParams))
+	{
+		AcquireExecutorLocks(plan->stmt_list, false);
+		ReleaseGenericPlan(plansource);
+		return NULL;
+	}
+
+	return plan;
+}
+
+static void
+LockEvictedRels(const EvictedRelLock *locks, int nlocks, bool acquire)
+{
+	for (int i = 0; i < nlocks; i++)
+	{
+		if (acquire)
+			LockRelationOid(locks[i].relid, locks[i].lockmode);
+		else
+			UnlockRelationOid(locks[i].relid, locks[i].lockmode);
+	}
+}
+
+/*
+ * TryFastGenericPlan
+ *		Fast path when plansource->query_context was evicted by
+ *		plan_cache_max_size (not DDL-invalidated) and plansource->evicted_meta
+ *		holds the compact dependency snapshot.  If a generic plan is wanted
+ *		and search_path/RLS still match, satisfy the call from either the
+ *		local L1 gplan or the shared L2 cache without restoring
+ *		the query tree.
+ */
+static CachedPlan *
+TryFastGenericPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
+				   QueryEnvironment *queryEnv)
+{
+	EvictedQueryMeta *meta = plansource->evicted_meta;
+	SearchPathMatcher search_path;
+	EvictedRelLock *locks;
+	int			nlocks;
+	CachedPlan *plan;
+
+	Assert(meta != NULL && plansource->is_saved && !plansource->is_oneshot);
+
+	if (queryEnv != NULL || !meta->fast_path)
+		return NULL;
+
+	/* Don't bother if there is no plan to be found */
+	if (!(plansource->gplan != NULL && plansource->gplan->is_valid) &&
+		!(shared_plan_cache && shared_cache_max_size > 0 &&
+		  plansource->has_query_hash))
+		return NULL;
+
+	/* Only applies when a generic plan is wanted */
+	if (choose_custom_plan(plansource, boundParams))
+		return NULL;
+
+	/*
+	 * Verify search_path and RLS environment still match.  Matching may read
+	 * catalogs and run invalidation callbacks that free evicted_meta, so match
+	 * a copy and look the metadata up again.
+	 */
+	search_path = meta->search_path;
+	search_path.schemas = list_copy(search_path.schemas);
+	if (!SearchPathMatchesCurrentEnvironment(&search_path))
+	{
+		list_free(search_path.schemas);
+		return NULL;
+	}
+	list_free(search_path.schemas);
+	meta = plansource->evicted_meta;
+	if (meta == NULL)
+		return NULL;
+	meta->search_path.generation = search_path.generation;
+	if (plansource->dependsOnRLS &&
+		(plansource->rewriteRoleId != GetUserId() ||
+		 plansource->rewriteRowSecurity != row_security))
+		return NULL;
+
+	/*
+	 * Take the locks RevalidateCachedQuery() would: a plan need not reference
+	 * every relation of its query tree (unused CTEs, sublinks folded away).
+	 * Locking can run callbacks that free evicted_meta, so copy the list.
+	 */
+	nlocks = meta->nlocks;
+	locks = palloc_array(EvictedRelLock, nlocks);
+	if (nlocks > 0)
+		memcpy(locks, meta->locks, sizeof(EvictedRelLock) * nlocks);
+	LockEvictedRels(locks, nlocks, true);
+
+	plan = TryLockedGenericPlan(plansource, boundParams, queryEnv);
+	if (plan == NULL)
+		LockEvictedRels(locks, nlocks, false);
+	pfree(locks);
+
+	return plan;
+}
+
+/*
  * GetCachedPlan: get a cached plan from a CachedPlanSource.
  *
  * This function hides the logic that decides whether to use a generic
@@ -1318,6 +2164,21 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 	if (owner && !plansource->is_saved)
 		elog(ERROR, "cannot apply ResourceOwner to non-saved cached plan");
 
+	/*
+	 * Fast path: if query_context was evicted by plan_cache_max_size (not
+	 * DDL-invalidated), try satisfying a generic plan request from L1 gplan
+	 * or shared plan L2 without restoring the query tree.
+	 */
+	if (plansource->evicted_meta != NULL)
+	{
+		plan = TryFastGenericPlan(plansource, boundParams, queryEnv);
+		if (plan != NULL)
+		{
+			customplan = false;
+			goto have_plan;
+		}
+	}
+
 	/* Make sure the querytree list is valid and we have parse-time locks */
 	qlist = RevalidateCachedQuery(plansource, queryEnv);
 
@@ -1334,8 +2195,109 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 		}
 		else
 		{
-			/* Build a new generic plan */
-			plan = BuildCachedPlan(plansource, qlist, NULL, queryEnv);
+			char		key_stack[1024];
+			char	   *key_buf = NULL;
+			uint16		key_len = 0;
+			uint32		key_hash = 0;
+			ShCacheLoadHandle sh_handle;
+			bool		sh_need_publish = false;
+			bool		sh_hit = false;
+			double		sh_generic_cost = -1;
+			uint64		unshareable_events;
+
+			if (BuildSharedPlanKey(plansource, queryEnv, false,
+								   key_stack, sizeof(key_stack),
+								   &key_buf, &key_len, &key_hash))
+			{
+				void	   *sh_payload = NULL;
+				Size		sh_payload_len = 0;
+				ShCacheLookupResult sh_res;
+
+				sh_res = SharedCacheLookupOrBeginLoad(SHCACHE_KIND_PLAN,
+													  MyDatabaseId, 0,
+													  key_hash,
+													  key_buf, key_len,
+													  &sh_payload,
+													  &sh_payload_len,
+													  &sh_handle);
+				if (sh_res == SHCACHE_FOUND)
+				{
+					bool		stale_deps = false;
+
+					plan = RestoreSharedPlan(plansource, sh_payload, sh_payload_len,
+											 &sh_handle, false,
+											 &sh_generic_cost,
+											 &stale_deps);
+					pfree(sh_payload);
+					if (plan != NULL)
+					{
+						sh_hit = true;
+					}
+					else if (stale_deps)
+					{
+						SharedCacheInvalidateKey(SHCACHE_KIND_PLAN,
+												 MyDatabaseId, 0,
+												 key_hash, key_buf, key_len);
+						/*
+						 * Look up again to get a handle for publishing the
+						 * plan built below.  If another backend has published
+						 * one meanwhile, neither use it nor publish.  Skip
+						 * this if the query tree is about to be re-analyzed.
+						 */
+						if (plansource->is_valid)
+						{
+							sh_payload = NULL;
+							sh_payload_len = 0;
+							sh_res = SharedCacheLookupOrBeginLoad(SHCACHE_KIND_PLAN,
+																  MyDatabaseId, 0,
+																  key_hash,
+																  key_buf, key_len,
+																  &sh_payload,
+																  &sh_payload_len,
+																  &sh_handle);
+							if (sh_res == SHCACHE_FOUND)
+							{
+								SharedCacheRejectHitInstall(&sh_handle);
+								pfree(sh_payload);
+							}
+							else if (sh_res == SHCACHE_MISS_LOAD)
+								sh_need_publish = true;
+						}
+					}
+				}
+				else if (sh_res == SHCACHE_MISS_LOAD)
+				{
+					sh_need_publish = true;
+				}
+
+				if (key_buf != key_stack)
+					pfree(key_buf);
+			}
+
+			unshareable_events = plan_cache_unshareable_events;
+
+			if (!sh_hit)
+			{
+				if (sh_need_publish)
+				{
+					PG_TRY();
+					{
+						plan = BuildCachedPlan(plansource, qlist, NULL, queryEnv);
+					}
+					PG_CATCH();
+					{
+						SharedCacheAbortLoadOnError(&sh_handle);
+						PG_RE_THROW();
+					}
+					PG_END_TRY();
+				}
+				else
+				{
+					/* Build a new generic plan */
+					plan = BuildCachedPlan(plansource, qlist, NULL, queryEnv);
+				}
+			}
+
 			/* Just make real sure plansource->gplan is clear */
 			ReleaseGenericPlan(plansource);
 			/* Link the new generic plan into the plansource */
@@ -1347,6 +2309,7 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 				/* saved plans all live under CacheMemoryContext */
 				MemoryContextSetParent(plan->context, CacheMemoryContext);
 				plan->is_saved = true;
+				PlanCacheAccountAddGPlan(plansource);
 			}
 			else
 			{
@@ -1355,7 +2318,10 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 									   MemoryContextGetParent(plansource->context));
 			}
 			/* Update generic_cost whenever we make a new generic plan */
-			plansource->generic_cost = cached_plan_cost(plan, false);
+			if (sh_hit)
+				plansource->generic_cost = sh_generic_cost;
+			else
+				plansource->generic_cost = cached_plan_cost(plan, false);
 
 			/*
 			 * If, based on the now-known value of generic_cost, we'd not have
@@ -1367,6 +2333,36 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 			 * plan.
 			 */
 			customplan = choose_custom_plan(plansource, boundParams);
+
+			if (sh_need_publish)
+			{
+				if (!customplan &&
+					unshareable_events == plan_cache_unshareable_events)
+				{
+					PG_TRY();
+					{
+						PublishSharedPlan(plansource, plan,
+										  plansource->generic_cost,
+										  &sh_handle);
+					}
+					PG_CATCH();
+					{
+						SharedCacheAbortLoadOnError(&sh_handle);
+						PG_RE_THROW();
+					}
+					PG_END_TRY();
+				}
+				else
+					SharedCacheAbortLoad(&sh_handle);
+			}
+
+			if (customplan)
+			{
+				/* A restored plan arrives with its executor locks held */
+				if (sh_hit)
+					AcquireExecutorLocks(plan->stmt_list, false);
+				ReleaseGenericPlan(plansource);
+			}
 
 			/*
 			 * If we choose to plan again, we need to re-copy the query_list,
@@ -1388,10 +2384,15 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 	}
 	else
 	{
+have_plan:
 		plansource->num_generic_plans++;
 	}
 
 	Assert(plan != NULL);
+
+	/* This can throw, so do it before taking a reference */
+	PlanCacheTouch(plansource);
+	PlanCacheEvictSome(plansource);
 
 	/* Flag the plan as in use by caller */
 	if (owner)
@@ -1496,7 +2497,9 @@ CachedPlanAllowsSimpleValidityCheck(CachedPlanSource *plansource,
 	Assert(plan->magic == CACHEDPLAN_MAGIC);
 	Assert(plan->is_valid);
 	Assert(plan == plansource->gplan);
-	Assert(plansource->search_path != NULL);
+	/* NULL if the query tree was evicted; such a plan needs full checks */
+	if (plansource->search_path == NULL)
+		return false;
 	Assert(SearchPathMatchesCurrentEnvironment(plansource->search_path));
 
 	/* We don't support oneshot plans here. */
@@ -1623,6 +2626,8 @@ CachedPlanIsSimplyValid(CachedPlanSource *plansource, CachedPlan *plan,
 	if (!SearchPathMatchesCurrentEnvironment(plansource->search_path))
 		return false;
 
+	PlanCacheTouch(plansource);
+
 	/* It's still good.  Bump refcount if requested. */
 	if (owner)
 	{
@@ -1696,6 +2701,10 @@ CopyCachedPlan(CachedPlanSource *plansource)
 	if (plansource->is_oneshot)
 		elog(ERROR, "cannot copy a one-shot cached plan");
 
+	/* The copy is not saved, so give it a whole query tree */
+	if (plansource->evicted_meta != NULL)
+		PlanCacheRestoreQuery(plansource);
+
 	source_context = AllocSetContextCreate(CurrentMemoryContext,
 										   "CachedPlanSource",
 										   ALLOCSET_START_SMALL_SIZES);
@@ -1739,6 +2748,15 @@ CopyCachedPlan(CachedPlanSource *plansource)
 	newsource->invalItems = copyObject(plansource->invalItems);
 	if (plansource->search_path)
 		newsource->search_path = CopySearchPathMatcher(plansource->search_path);
+	if (plansource->has_planner_locks)
+	{
+		Size		locks_sz = plansource->nplanner_locks * sizeof(EvictedRelLock);
+
+		newsource->planner_locks = palloc(locks_sz);
+		memcpy(newsource->planner_locks, plansource->planner_locks, locks_sz);
+		newsource->nplanner_locks = plansource->nplanner_locks;
+		newsource->has_planner_locks = true;
+	}
 	newsource->query_context = querytree_context;
 	newsource->rewriteRoleId = plansource->rewriteRoleId;
 	newsource->rewriteRowSecurity = plansource->rewriteRowSecurity;
@@ -1775,7 +2793,8 @@ bool
 CachedPlanIsValid(CachedPlanSource *plansource)
 {
 	Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
-	return plansource->is_valid;
+	/* a query tree dropped for memory was not invalidated */
+	return plansource->is_valid || plansource->evicted_meta != NULL;
 }
 
 /*
@@ -1916,7 +2935,7 @@ QueryListGetPrimaryStmt(List *stmts)
  * AcquireExecutorLocks: acquire locks needed for execution of a cached plan;
  * or release them if acquire is false.
  */
-static void
+void
 AcquireExecutorLocks(List *stmt_list, bool acquire)
 {
 	ListCell   *lc1;
@@ -2139,8 +3158,10 @@ PlanCacheRelCallback(Datum arg, Oid relid)
 
 		Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
 
-		/* No work if it's already invalidated */
-		if (!plansource->is_valid)
+		/* No work if it's already invalidated and has no evicted meta / live gplan */
+		if (!plansource->is_valid &&
+			plansource->evicted_meta == NULL &&
+			(plansource->gplan == NULL || !plansource->gplan->is_valid))
 			continue;
 
 		/* Never invalidate if parse/plan would be a no-op anyway */
@@ -2148,15 +3169,43 @@ PlanCacheRelCallback(Datum arg, Oid relid)
 			continue;
 
 		/*
-		 * Check the dependency list for the rewritten querytree.
+		 * Check the dependency list for the rewritten querytree (or its
+		 * compact evicted-meta snapshot).
 		 */
-		if ((relid == InvalidOid) ? plansource->relationOids != NIL :
-			list_member_oid(plansource->relationOids, relid))
+		if (plansource->is_valid &&
+			((relid == InvalidOid) ? plansource->relationOids != NIL :
+			 list_member_oid(plansource->relationOids, relid)))
 		{
 			/* Invalidate the querytree and generic plan */
 			plansource->is_valid = false;
 			if (plansource->gplan)
 				plansource->gplan->is_valid = false;
+		}
+		else if (plansource->evicted_meta != NULL)
+		{
+			EvictedQueryMeta *meta = plansource->evicted_meta;
+			bool		matched = false;
+
+			if (relid == InvalidOid)
+				matched = (meta->nrels > 0);
+			else
+			{
+				for (int i = 0; i < meta->nrels; i++)
+				{
+					if (meta->rels[i] == relid)
+					{
+						matched = true;
+						break;
+					}
+				}
+			}
+			if (matched)
+			{
+				/* the evicted tree's saved dependencies are stale now */
+				PlanCacheFreeEvictedMeta(plansource);
+				if (plansource->gplan)
+					plansource->gplan->is_valid = false;
+			}
 		}
 
 		/*
@@ -2224,8 +3273,10 @@ PlanCacheObjectCallback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 
 		Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
 
-		/* No work if it's already invalidated */
-		if (!plansource->is_valid)
+		/* No work if it's already invalidated and has no evicted meta / live gplan */
+		if (!plansource->is_valid &&
+			plansource->evicted_meta == NULL &&
+			(plansource->gplan == NULL || !plansource->gplan->is_valid))
 			continue;
 
 		/* Never invalidate if parse/plan would be a no-op anyway */
@@ -2233,22 +3284,45 @@ PlanCacheObjectCallback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 			continue;
 
 		/*
-		 * Check the dependency list for the rewritten querytree.
+		 * Check the dependency list for the rewritten querytree (or its
+		 * compact evicted-meta snapshot).
 		 */
-		foreach(lc, plansource->invalItems)
+		if (plansource->is_valid)
 		{
-			PlanInvalItem *item = (PlanInvalItem *) lfirst(lc);
-
-			if (item->cacheId != cacheid)
-				continue;
-			if (hashvalue == 0 ||
-				item->hashValue == hashvalue)
+			foreach(lc, plansource->invalItems)
 			{
-				/* Invalidate the querytree and generic plan */
-				plansource->is_valid = false;
-				if (plansource->gplan)
-					plansource->gplan->is_valid = false;
-				break;
+				PlanInvalItem *item = (PlanInvalItem *) lfirst(lc);
+
+				if (item->cacheId != cacheid)
+					continue;
+				if (hashvalue == 0 ||
+					item->hashValue == hashvalue)
+				{
+					/* Invalidate the querytree and generic plan */
+					plansource->is_valid = false;
+					if (plansource->gplan)
+						plansource->gplan->is_valid = false;
+					break;
+				}
+			}
+		}
+		else if (plansource->evicted_meta != NULL)
+		{
+			EvictedQueryMeta *meta = plansource->evicted_meta;
+
+			for (int i = 0; i < meta->ninvals; i++)
+			{
+				if (meta->invals[i].cacheId != (int32) cacheid)
+					continue;
+				if (hashvalue == 0 ||
+					meta->invals[i].hashValue == hashvalue)
+				{
+					/* the evicted tree's saved dependencies are stale now */
+					PlanCacheFreeEvictedMeta(plansource);
+					if (plansource->gplan)
+						plansource->gplan->is_valid = false;
+					break;
+				}
 			}
 		}
 
@@ -2341,8 +3415,10 @@ PlanCacheRoleCallback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 
 		Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
 
-		/* No work if it's already invalidated */
-		if (!plansource->is_valid)
+		/* No work if it's already invalidated and has no evicted meta / live gplan */
+		if (!plansource->is_valid &&
+			plansource->evicted_meta == NULL &&
+			(plansource->gplan == NULL || !plansource->gplan->is_valid))
 			continue;
 
 		/* Never invalidate if parse/plan would be a no-op anyway */
@@ -2353,6 +3429,8 @@ PlanCacheRoleCallback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 		{
 			/* Invalidate the querytree and generic plan */
 			plansource->is_valid = false;
+			/* the evicted tree's saved dependencies are stale now */
+			PlanCacheFreeEvictedMeta(plansource);
 			if (plansource->gplan)
 				plansource->gplan->is_valid = false;
 		}
@@ -2391,8 +3469,10 @@ ResetPlanCache(void)
 
 		Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
 
-		/* No work if it's already invalidated */
-		if (!plansource->is_valid)
+		/* No work if it's already invalidated and has no evicted meta / live gplan */
+		if (!plansource->is_valid &&
+			plansource->evicted_meta == NULL &&
+			(plansource->gplan == NULL || !plansource->gplan->is_valid))
 			continue;
 
 		/*
@@ -2407,6 +3487,8 @@ ResetPlanCache(void)
 			continue;
 
 		plansource->is_valid = false;
+		/* the evicted tree's saved dependencies are stale now */
+		PlanCacheFreeEvictedMeta(plansource);
 		if (plansource->gplan)
 			plansource->gplan->is_valid = false;
 	}

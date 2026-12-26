@@ -12,6 +12,7 @@ backend_sources += files(
   'relcache.c',
   'relfilenumbermap.c',
   'relmapper.c',
+  'sharedplan.c',
   'shcache.c',
   'spccache.c',
   'syscache.c',

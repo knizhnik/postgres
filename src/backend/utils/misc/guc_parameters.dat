@@ -2398,6 +2398,16 @@
   max => 'INT_MAX',
 },
 
+{ name => 'plan_cache_max_size', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'Sets a soft limit on the size of cached query plans of each backend.',
+  long_desc => '0 means no limit.  The compressed copies kept for evicted statements are not counted.',
+  flags => 'GUC_UNIT_KB',
+  variable => 'plan_cache_max_size',
+  boot_val => '0',
+  min => '0',
+  max => 'MAX_KILOBYTES',
+},
+
 { name => 'plan_cache_mode', type => 'enum', context => 'PGC_USERSET', group => 'QUERY_TUNING_OTHER',
   short_desc => 'Controls the planner\'s selection of custom or generic plan.',
   long_desc => 'Prepared statements can have custom and generic plans, and the planner will attempt to choose which is better.  This can be set to override the default behavior.',
@@ -2763,8 +2773,8 @@
 },
 
 { name => 'shared_cache_max_size', type => 'int', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
-  short_desc => 'Sets a soft limit on the size of the catalog and relation cache shared by all backends.',
-  long_desc => 'Backends copy catalog tuples and relation descriptors from this shared memory cache when they miss in their own caches. 0 disables the shared cache.',
+  short_desc => 'Sets a soft limit on the size of the cache shared by all backends for catalog data, relation data and generic plans.',
+  long_desc => 'Backends copy catalog tuples, relation descriptors and generic plans from this shared memory cache when they miss in their own caches. 0 disables the shared cache.',
   flags => 'GUC_UNIT_KB',
   variable => 'shared_cache_max_size',
   boot_val => '0',
@@ -2797,6 +2807,13 @@
   variable => 'shared_memory_type',
   boot_val => 'DEFAULT_SHARED_MEMORY_TYPE',
   options => 'shared_memory_options',
+},
+
+{ name => 'shared_plan_cache', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'Enables sharing generic cached query plans between backends.',
+  long_desc => 'Plans are kept in the shared cache, so this takes effect only when shared_cache_max_size is greater than zero.',
+  variable => 'shared_plan_cache',
+  boot_val => 'false',
 },
 
 { name => 'shared_preload_libraries', type => 'string', context => 'PGC_POSTMASTER', group => 'CLIENT_CONN_PRELOAD',

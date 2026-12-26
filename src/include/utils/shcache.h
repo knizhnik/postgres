@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
  *
  * shcache.h
- *	  Shared L2 catalog and relation metadata cache backed by DSA.
+ *	  Shared L2 cache for catalog and relation metadata and generic plans,
+ *	  backed by DSA.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -21,6 +22,7 @@ typedef enum ShCacheKind
 	SHCACHE_KIND_CATLIST = 2,	/* non-empty ordered CatCList + members */
 	SHCACHE_KIND_RELCACHE = 3,	/* serialized Relation descriptor image */
 	SHCACHE_KIND_PARTDESC = 4,	/* serialized PartitionDesc image */
+	SHCACHE_KIND_PLAN = 5,		/* serialized generic CachedPlan image */
 } ShCacheKind;
 
 typedef enum ShCacheLookupResult
@@ -65,8 +67,9 @@ typedef struct ShCacheLoadHandle
 	ShCacheStamp start;
 	uint64		global_epoch;	/* shcache_ctl->global_epoch at lookup */
 	uint64		kind_epoch;		/* catlist_epoch[cache_id] for CATLIST,
-								 * relcache_epoch for RELCACHE/PARTDESC, 1 for
-								 * CATTUP, sampled at lookup */
+								 * relcache_epoch for RELCACHE/PARTDESC,
+								 * plan_global_epoch for PLAN, 1 for CATTUP,
+								 * sampled at lookup */
 	dsa_pointer stub_dp;
 	uint16		key_len;
 	char	   *key_alloc;		/* CurTransactionContext copy of long keys */
@@ -83,9 +86,11 @@ typedef struct ShCacheStats
 	uint64		cat_misses;
 	uint64		rel_hits;		/* RELCACHE and PARTDESC lookups */
 	uint64		rel_misses;
+	uint64		plan_hits;		/* PLAN lookups */
+	uint64		plan_misses;
 	uint64		evictions;		/* live entries evicted for space */
-	uint64		invals;			/* point deletes, db purges (>=1), global or
-								 * relcache epoch resets */
+	uint64		invals;			/* point deletes, db purges (>=1), global,
+								 * relcache or plan-global epoch resets */
 } ShCacheStats;
 
 /* GUC: soft limit on shared L2 cache size, in kB (0 = disabled) */
@@ -124,13 +129,16 @@ extern void SharedCacheClearHistoricTaint(void);
 extern bool SharedCacheEnsureTupleHintCommitted(struct HeapTupleHeaderData *tup_hdr);
 
 /*
- * Look up an entry in shared L2 or reserve a LOADING stub on a miss.
+ * Look up an entry in shared L2 or, except for CATTUP and PLAN, reserve a
+ * LOADING stub on a miss.
  *
  * Identifies one L2 entry:
  *	 CATTUP, CATLIST: cache_id is the syscache ID, obj_hash the CatCache hash
  *		value, and key_bytes the encoded lookup keys (exact match).
  *	 RELCACHE, PARTDESC: cache_id is 0, obj_hash the relation OID, and there
  *		are no key bytes.
+ *	 PLAN: cache_id is 0, obj_hash the hash of the key, and key_bytes the
+ *		encoded key built by sharedplan.c.
  * db_id is the database OID, or InvalidOid for shared catalogs.
  */
 extern ShCacheLookupResult SharedCacheLookupOrBeginLoad(ShCacheKind kind,
@@ -153,6 +161,22 @@ extern void SharedCacheFinishLoad(ShCacheLoadHandle *handle,
 
 extern void SharedCacheAbortLoad(ShCacheLoadHandle *handle);
 extern void SharedCacheAbortLoadOnError(ShCacheLoadHandle *handle);
+
+extern void SharedCacheInvalidateKey(ShCacheKind kind,
+									 Oid db_id,
+									 int16 cache_id,
+									 uint32 obj_hash,
+									 const void *key_bytes,
+									 uint16 key_len);
+
+extern Size SharedCacheMaxPlanPayloadBytes(void);
+/* version counters that shared plan dependencies hash into */
+#define SHCACHE_PLAN_EPOCH_BUCKETS	1024
+extern uint16 SharedCachePlanRelBucket(Oid relid);
+/* All functions of a database share one bucket; hashval is ignored for them */
+extern uint16 SharedCachePlanObjBucket(Oid db_id, int16 cache_id, uint32 hashval);
+extern uint64 SharedCachePlanReadRoleEpoch(void);
+extern uint64 SharedCachePlanReadDepEpoch(uint16 bucket);
 
 extern void SharedCacheGetStats(ShCacheStats *stats);
 

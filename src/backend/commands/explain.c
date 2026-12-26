@@ -41,6 +41,7 @@
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/ruleutils.h"
+#include "utils/sharedplan.h"
 #include "utils/snapmgr.h"
 #include "utils/tuplesort.h"
 #include "utils/tuplestore.h"
@@ -224,17 +225,27 @@ ExplainQuery(ParseState *pstate, ExplainStmt *stmt,
 	{
 		ListCell   *l;
 
-		/* Explain every plan */
-		foreach(l, rewritten)
+		/* bypass the shared plan cache under EXPLAIN */
+		plan_cache_explain_depth++;
+		PG_TRY();
 		{
-			ExplainOneQuery(lfirst_node(Query, l),
-							CURSOR_OPT_PARALLEL_OK, NULL, es,
-							pstate, params);
+			/* Explain every plan */
+			foreach(l, rewritten)
+			{
+				ExplainOneQuery(lfirst_node(Query, l),
+								CURSOR_OPT_PARALLEL_OK, NULL, es,
+								pstate, params);
 
-			/* Separate plans with an appropriate separator */
-			if (lnext(rewritten, l) != NULL)
-				ExplainSeparatePlans(es);
+				/* Separate plans with an appropriate separator */
+				if (lnext(rewritten, l) != NULL)
+					ExplainSeparatePlans(es);
+			}
 		}
+		PG_FINALLY();
+		{
+			plan_cache_explain_depth--;
+		}
+		PG_END_TRY();
 	}
 
 	/* emit closing boilerplate */

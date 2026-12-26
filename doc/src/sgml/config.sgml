@@ -2124,6 +2124,120 @@ include_dir 'conf.d'
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-catalog-cache-max-size" xreflabel="catalog_cache_max_size">
+      <term>
+       <varname>catalog_cache_max_size</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>catalog_cache_max_size</varname> configuration parameter</primary>
+       </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Sets a soft limit on the memory used by the system catalog cache of
+        each server process.  When it is exceeded, entries that are not in use
+        are discarded, and are read again when needed.  If this value is
+        specified without units, it is taken as kilobytes.  The default is
+        <literal>0</literal>, which means no limit.  Only superusers and users
+        with the appropriate <literal>SET</literal> privilege can change this
+        setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-relation-cache-max-size" xreflabel="relation_cache_max_size">
+      <term>
+       <varname>relation_cache_max_size</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>relation_cache_max_size</varname> configuration parameter</primary>
+       </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Sets a soft limit on the memory used by the relation cache of each
+        server process.  When it is exceeded, entries that are not in use are
+        discarded, and are built again when needed.  If this value is
+        specified without units, it is taken as kilobytes.  The default is
+        <literal>0</literal>, which means no limit.  Only superusers and users
+        with the appropriate <literal>SET</literal> privilege can change this
+        setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-plan-cache-max-size" xreflabel="plan_cache_max_size">
+      <term>
+       <varname>plan_cache_max_size</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>plan_cache_max_size</varname> configuration parameter</primary>
+       </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Sets a soft limit on the memory used by the cached query plans and
+        query trees of each server process.  When it is exceeded, the least
+        recently used ones are discarded.  A discarded plan is built again
+        when needed.  A discarded query tree is kept as a compressed copy, so
+        that the statement keeps its meaning.  These copies are not counted
+        toward the limit, so memory use still grows with the number of
+        prepared statements.  If this value is specified without units, it is
+        taken as kilobytes.  The default is <literal>0</literal>, which means
+        no limit.  Only superusers and users with the appropriate
+        <literal>SET</literal> privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-shared-cache-max-size" xreflabel="shared_cache_max_size">
+      <term>
+       <varname>shared_cache_max_size</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>shared_cache_max_size</varname> configuration parameter</primary>
+       </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Sets a soft limit on the size of a cache, in dynamic shared memory, of
+        system catalog entries, relation descriptors and generic plans.  A
+        server process that does not find an object in its own cache copies it
+        from the shared cache instead of reading the system catalogs or
+        planning the statement.  This does not reduce the memory used by the
+        caches of each process; see <xref linkend="guc-catalog-cache-max-size"/>
+        and <xref linkend="guc-relation-cache-max-size"/> for that.  The
+        <function>pg_cache_stats</function> function reports the sizes of the
+        calling process's caches and the size and hit counts of the shared
+        cache; it is executable by superusers and roles with privileges of
+        <literal>pg_read_all_stats</literal>.  If this value is specified
+        without units, it is taken as kilobytes.  The default is
+        <literal>0</literal>, which disables the shared cache.  This parameter
+        can only be set in the <filename>postgresql.conf</filename> file or on
+        the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-shared-plan-cache" xreflabel="shared_plan_cache">
+      <term>
+       <varname>shared_plan_cache</varname> (<type>boolean</type>)
+       <indexterm>
+        <primary><varname>shared_plan_cache</varname> configuration parameter</primary>
+       </indexterm>
+      </term>
+      <listitem>
+       <para>
+        When on, the generic plans of statements prepared with
+        <command>PREPARE</command> or the extended query protocol are stored in
+        the shared cache, and reused by other server processes that run the
+        same statement with the same role, search path and planner settings.
+        Plans are not shared if the session has temporary objects, or if
+        planning depended on state that other sessions cannot check.  This has
+        an effect only when <xref linkend="guc-shared-cache-max-size"/> is
+        greater than zero.  The default is <literal>off</literal>.  Only
+        superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-vacuum-buffer-usage-limit" xreflabel="vacuum_buffer_usage_limit">
       <term>
        <varname>vacuum_buffer_usage_limit</varname> (<type>integer</type>)

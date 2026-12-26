@@ -35,6 +35,7 @@
 #include "optimizer/restrictinfo.h"
 #include "utils/lsyscache.h"
 #include "utils/selfuncs.h"
+#include "utils/sharedplan.h"
 
 
 /* XXX see PartCollMatchesExprColl */
@@ -3099,6 +3100,10 @@ get_index_clause_from_support(PlannerInfo *root,
 		IndexClause *iclause = makeNode(IndexClause);
 		List	   *indexquals = NIL;
 		ListCell   *lc;
+
+		/* What an extension's support function read is not recorded */
+		if (prosupport >= FirstUnpinnedObjectId)
+			MarkPlanUnshareable();
 
 		/*
 		 * The support function API says it should just give back bare

@@ -37,6 +37,7 @@ typedef enum
 
 /* GUC parameter */
 extern PGDLLIMPORT int plan_cache_mode;
+extern PGDLLIMPORT int plan_cache_max_size;
 
 /* Optional callback to editorialize on rewritten parse trees */
 typedef void (*PostRewriteHook) (List *querytree_list, void *arg);
@@ -52,6 +53,8 @@ typedef void (*PostRewriteHook) (List *querytree_list, void *arg);
  * query tree, as well as adjunct data.  Cache invalidation can happen as a
  * result of DDL affecting objects used by the query.  In that case we discard
  * the analyzed-and-rewritten query tree, and rebuild it when next needed.
+ * plan_cache_max_size also replaces query trees by compact copies, to bound
+ * memory; such a tree is restored without repeating parse analysis.
  *
  * There are two ways in which the source query can be represented: either
  * as a raw parse tree, or as an analyzed-but-not-rewritten parse tree.
@@ -144,6 +147,34 @@ typedef struct CachedPlanSource
 	double		total_custom_cost;	/* total cost of custom plans so far */
 	int64		num_custom_plans;	/* # of custom plans included in total */
 	int64		num_generic_plans;	/* # of generic plans */
+
+	/*
+	 * state for plan_cache_max_size and shared generic plans.  Fields
+	 * are appended here to keep upstream offsets.
+	 */
+	dlist_node	lru_node;		/* link in LRU list, while bytes are counted */
+	Size		gplan_bytes;	/* accounted gplan->context bytes */
+	Size		query_bytes;	/* accounted query_context bytes */
+	int			active_depth;	/* analysis or planning in progress */
+
+	/*
+	 * Dependencies of a query tree dropped for memory: is_valid is false, but
+	 * nothing has invalidated the statement.  NULL if the query tree is
+	 * present or was invalidated.
+	 */
+	struct EvictedQueryMeta *evicted_meta;
+	/* compact copy of query_list, made when it is first dropped */
+	char	   *query_image;
+	int32		query_image_len;
+	int32		query_image_rawlen; /* length if compressed, else 0 */
+	bool		query_copy_failed;	/* query_list cannot be copied */
+	/* what planning query_list locks, in the query_context; see plancache.c */
+	struct EvictedRelLock *planner_locks;
+	int			nplanner_locks;
+	bool		has_planner_locks;
+	/* fingerprint of query_list, computed when first needed for sharing */
+	uint64		query_hash[2];
+	bool		has_query_hash;
 } CachedPlanSource;
 
 /*

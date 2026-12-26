@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
  *
  * shcache.c
- *	  Shared L2 catalog and relation metadata cache backed by DSA.
+ *	  Shared L2 cache for catalog and relation metadata and generic plans,
+ *	  backed by DSA.
  *
  * The backend-local caches (catcache.c, relcache.c and the PartitionDesc
  * built by partdesc.c) are the first level ("L1").  This module is a second
@@ -15,11 +16,12 @@
  * Cached kinds: positive catcache tuples (CATTUP) and non-empty ordered
  * catcache lists (CATLIST), including those of shared catalogs (with db_id
  * InvalidOid); relation descriptors (RELCACHE) and PartitionDescs (PARTDESC)
- * of user relations.  System catalogs and other shared relations, views,
- * materialized views, foreign tables, temporary relations, relations created
- * or rewritten in the current transaction, and relations with rules,
- * triggers, row security or non-built-in AMs keep their descriptors in L1
- * only (see RelCacheIsShareable()).
+ * of user relations; and generic plans (PLAN), keyed by sharedplan.c.  System
+ * catalogs and other shared relations, views, materialized views, foreign
+ * tables, temporary relations, relations created or rewritten in the current
+ * transaction, and relations with rules, triggers, row security or
+ * non-built-in AMs keep their descriptors in L1 only (see
+ * RelCacheIsShareable()).
  *
  * Visibility.  ROLLBACK sends no invalidations, so L2 must never contain
  * anything another backend could see as uncommitted.  SharedCacheCanUse()
@@ -49,7 +51,11 @@
  * flushes (DROP DATABASE, non-shared catalog rewrites) purge only that
  * database's entries; shared catalog flushes, CLOG truncation, CatCList
  * flushes and sinval queue resets are O(1) bumps of global_epoch,
- * relcache_epoch or catlist_epoch.
+ * relcache_epoch or catlist_epoch.  Plan entries are not deleted when an
+ * object they use changes: invalidations advance per-object, role or
+ * plan-global epochs.  All functions of a database share one per-object epoch.
+ * A lookup here rejects entries with an old plan-global epoch; sharedplan.c
+ * compares the other two when it reads an entry.
  *
  * Memory.  Entries live in a DSA area rooted in a 256 kB in-place header in
  * fixed shared memory; when shared_cache_max_size starts at 0, buckets and the
@@ -168,12 +174,13 @@ typedef struct ShCacheEntry
 	uint16		pad;
 	pg_atomic_uint32 clock_ref; /* updated under LW_SHARED */
 	Oid			db_id;			/* database OID, or InvalidOid if shared */
-	uint32		obj_hash;		/* CatCache hashValue, or relation OID */
+	uint32		obj_hash;		/* CatCache hashValue, relation OID, or plan
+								 * key hash */
 	ProcNumber	loader_proc;	/* backend owning SHCACHE_FLAG_LOADING */
 	uint32		alloc_size;		/* bytes charged against shared_cache_max_size */
 	uint32		data_len;		/* serialized payload length */
 	uint64		global_epoch;	/* ctl->global_epoch when created */
-	uint64		kind_epoch;		/* catlist_epoch or relcache_epoch when
+	uint64		kind_epoch;		/* catlist, relcache or plan-global epoch when
 								 * created */
 } ShCacheEntry;
 
@@ -185,6 +192,8 @@ typedef struct ShCacheEntry
 	((char *) (e) + SHCACHE_ENTRY_DATA_OFFSET((e)->key_len))
 
 #define SHCACHE_NUM_SIZE_CLASSES		11
+
+#define SHCACHE_PLAN_EPOCH_MASK			(SHCACHE_PLAN_EPOCH_BUCKETS - 1)
 
 typedef struct ShCachePartition
 {
@@ -200,6 +209,8 @@ typedef struct ShCachePartition
 	pg_atomic_uint64 cat_misses;
 	pg_atomic_uint64 rel_hits;
 	pg_atomic_uint64 rel_misses;
+	pg_atomic_uint64 plan_hits;
+	pg_atomic_uint64 plan_misses;
 	pg_atomic_uint64 evictions;
 }			pg_attribute_aligned(PG_CACHE_LINE_SIZE)
 ShCachePartition;
@@ -227,6 +238,9 @@ typedef struct SharedCacheShmemControl
 	pg_atomic_uint64 invals;
 	pg_atomic_uint64 global_epoch;
 	pg_atomic_uint64 relcache_epoch;
+	pg_atomic_uint64 plan_global_epoch;
+	pg_atomic_uint64 plan_role_epoch;
+	pg_atomic_uint64 plan_dep_epoch[SHCACHE_PLAN_EPOCH_BUCKETS];
 	pg_atomic_uint64 catlist_epoch[SysCacheSize];
 	ShCachePartition parts[SHCACHE_NUM_PARTITIONS];
 	dsa_pointer buckets[FLEXIBLE_ARRAY_MEMBER];
@@ -458,6 +472,11 @@ SharedCacheShmemInit(void *arg)
 	pg_atomic_init_u64(&ctl->invals, 0);
 	pg_atomic_init_u64(&ctl->global_epoch, 1);
 	pg_atomic_init_u64(&ctl->relcache_epoch, 1);
+	pg_atomic_init_u64(&ctl->plan_global_epoch, 1);
+	pg_atomic_init_u64(&ctl->plan_role_epoch, 1);
+
+	for (int i = 0; i < SHCACHE_PLAN_EPOCH_BUCKETS; i++)
+		pg_atomic_init_u64(&ctl->plan_dep_epoch[i], 1);
 
 	for (int i = 0; i < SysCacheSize; i++)
 		pg_atomic_init_u64(&ctl->catlist_epoch[i], 1);
@@ -477,6 +496,8 @@ SharedCacheShmemInit(void *arg)
 		pg_atomic_init_u64(&ctl->parts[i].cat_misses, 0);
 		pg_atomic_init_u64(&ctl->parts[i].rel_hits, 0);
 		pg_atomic_init_u64(&ctl->parts[i].rel_misses, 0);
+		pg_atomic_init_u64(&ctl->parts[i].plan_hits, 0);
+		pg_atomic_init_u64(&ctl->parts[i].plan_misses, 0);
 		pg_atomic_init_u64(&ctl->parts[i].evictions, 0);
 	}
 
@@ -615,6 +636,8 @@ ShCacheCurrentKindEpoch(ShCacheKind kind, int16 cache_id)
 		case SHCACHE_KIND_RELCACHE:
 		case SHCACHE_KIND_PARTDESC:
 			return pg_atomic_read_u64(&shcache_ctl->relcache_epoch);
+		case SHCACHE_KIND_PLAN:
+			return pg_atomic_read_u64(&shcache_ctl->plan_global_epoch);
 	}
 	return 1;
 }
@@ -640,6 +663,8 @@ ShCacheRecordHit(ShCachePartition *part, ShCacheKind kind)
 {
 	if (kind == SHCACHE_KIND_CATTUP || kind == SHCACHE_KIND_CATLIST)
 		pg_atomic_fetch_add_u64(&part->cat_hits, 1);
+	else if (kind == SHCACHE_KIND_PLAN)
+		pg_atomic_fetch_add_u64(&part->plan_hits, 1);
 	else
 		pg_atomic_fetch_add_u64(&part->rel_hits, 1);
 }
@@ -649,14 +674,16 @@ ShCacheRecordMiss(ShCachePartition *part, ShCacheKind kind)
 {
 	if (kind == SHCACHE_KIND_CATTUP || kind == SHCACHE_KIND_CATLIST)
 		pg_atomic_fetch_add_u64(&part->cat_misses, 1);
+	else if (kind == SHCACHE_KIND_PLAN)
+		pg_atomic_fetch_add_u64(&part->plan_misses, 1);
 	else
 		pg_atomic_fetch_add_u64(&part->rel_misses, 1);
 }
 
 /*
- * Higher-cost entries (PartitionDesc, RelCacheImage, CatCList) get higher
- * CLOCK retention counts so one-off CatCTup scans cannot displace them when
- * L2 is smaller than the total metadata working set.
+ * Higher-cost entries (PartitionDesc, RelCacheImage, Plan, CatCList) get
+ * higher CLOCK retention counts so one-off CatCTup scans cannot displace them
+ * when L2 is smaller than the total metadata working set.
  */
 static inline uint8
 ShCacheInitialClockRef(ShCacheKind kind)
@@ -665,6 +692,7 @@ ShCacheInitialClockRef(ShCacheKind kind)
 	{
 		case SHCACHE_KIND_PARTDESC:
 		case SHCACHE_KIND_RELCACHE:
+		case SHCACHE_KIND_PLAN:
 			return 3;
 		case SHCACHE_KIND_CATLIST:
 			return 2;
@@ -681,6 +709,7 @@ ShCacheHitClockRef(ShCacheKind kind)
 	{
 		case SHCACHE_KIND_PARTDESC:
 		case SHCACHE_KIND_RELCACHE:
+		case SHCACHE_KIND_PLAN:
 			return 3;
 		case SHCACHE_KIND_CATLIST:
 		case SHCACHE_KIND_CATTUP:
@@ -1511,6 +1540,47 @@ SharedCacheSyncInvalidations(void)
 					pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
 				}
 
+				switch (msg->cc.id)
+				{
+					case PROCOID:
+					case TYPEOID:
+						{
+							uint16		b = SharedCachePlanObjBucket(msg->cc.dbId,
+																	 msg->cc.id,
+																	 msg->cc.hashValue);
+
+							pg_atomic_fetch_add_u64(&shcache_ctl->plan_dep_epoch[b], 1);
+						}
+						break;
+
+					case AUTHMEMROLEMEM:
+					case AUTHOID:
+						pg_atomic_fetch_add_u64(&shcache_ctl->plan_role_epoch, 1);
+						break;
+
+					case NAMESPACEOID:
+					case FOREIGNSERVEROID:
+					case FOREIGNDATAWRAPPEROID:
+					case CLAOID:	/* default operator classes */
+					case OPEROID:
+					case AMOPOPID:
+					case AMPROCNUM:
+					case CASTSOURCETARGET:	/* casts in inlined functions */
+						/* Text search objects are folded into plan constants */
+					case TSCONFIGOID:
+					case TSCONFIGMAP:
+					case TSDICTOID:
+					case TSPARSEROID:
+					case TSTEMPLATEOID:
+					case TABLESPACEOID: /* planner cost parameters */
+						pg_atomic_fetch_add_u64(&shcache_ctl->plan_global_epoch, 1);
+						pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
+						break;
+
+					default:
+						break;
+				}
+
 				ShCacheInvalidateBucketKey(SHCACHE_KIND_CATTUP,
 										   msg->cc.dbId,
 										   msg->cc.id,
@@ -1532,26 +1602,35 @@ SharedCacheSyncInvalidations(void)
 							else
 							{
 								pg_atomic_fetch_add_u64(&shcache_ctl->relcache_epoch, 1);
+								pg_atomic_fetch_add_u64(&shcache_ctl->plan_global_epoch, 1);
 								pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
 							}
 						}
-						else if (msg->rc.relId >= FirstNormalObjectId &&
-								 OidIsValid(msg->rc.dbId))
+						else
 						{
-							ShCacheInvalidateBucketKey(SHCACHE_KIND_RELCACHE,
-													   msg->rc.dbId, 0,
-													   msg->rc.relId);
-							ShCacheInvalidateBucketKey(SHCACHE_KIND_PARTDESC,
-													   msg->rc.dbId, 0,
-													   msg->rc.relId);
+							uint16		b = SharedCachePlanRelBucket(msg->rc.relId);
+
+							pg_atomic_fetch_add_u64(&shcache_ctl->plan_dep_epoch[b], 1);
+
+							if (msg->rc.relId >= FirstNormalObjectId &&
+								OidIsValid(msg->rc.dbId))
+							{
+								ShCacheInvalidateBucketKey(SHCACHE_KIND_RELCACHE,
+														   msg->rc.dbId, 0,
+														   msg->rc.relId);
+								ShCacheInvalidateBucketKey(SHCACHE_KIND_PARTDESC,
+														   msg->rc.dbId, 0,
+														   msg->rc.relId);
+							}
 						}
 
 						/*
 						 * System catalog relcache flushes (e.g. VACUUM
 						 * pg_class/pg_index relstats) and shared relations
-						 * are not cached in RELCACHE/PARTDESC; VACUUM FULL /
-						 * CLUSTER emit SHAREDINVALCATALOG_ID and CLOG
-						 * truncation invalidates L2 globally.
+						 * are not cached in RELCACHE/PARTDESC, though plans
+						 * touching them are tracked via plan_dep_epoch above.
+						 * VACUUM FULL / CLUSTER emit SHAREDINVALCATALOG_ID
+						 * and CLOG truncation invalidates L2 globally.
 						 */
 						break;
 
@@ -1754,12 +1833,14 @@ ShCacheEvictPartitionLocked(uint32 part_idx, uint64 part_target_bytes)
 	ShCachePartition *part = &shcache_ctl->parts[part_idx];
 	uint64		global_epoch;
 	uint64		rel_epoch;
+	uint64		plan_epoch;
 
 	if (pg_atomic_read_u64(&part->bytes) <= part_target_bytes)
 		return;
 
 	global_epoch = pg_atomic_read_u64(&shcache_ctl->global_epoch);
 	rel_epoch = pg_atomic_read_u64(&shcache_ctl->relcache_epoch);
+	plan_epoch = pg_atomic_read_u64(&shcache_ctl->plan_global_epoch);
 
 	for (uint32 step = 0;
 		 step < SHCACHE_EVICT_MAX_STEPS(shcache_ctl) &&
@@ -1789,6 +1870,8 @@ ShCacheEvictPartitionLocked(uint32 part_idx, uint64 part_target_bytes)
 				expired = true;
 			else if (e->kind == SHCACHE_KIND_RELCACHE || e->kind == SHCACHE_KIND_PARTDESC)
 				expired = (e->kind_epoch != rel_epoch);
+			else if (e->kind == SHCACHE_KIND_PLAN)
+				expired = (e->kind_epoch != plan_epoch);
 			else if (e->kind == SHCACHE_KIND_CATLIST &&
 					 e->cache_id >= 0 && e->cache_id < SysCacheSize)
 				expired = (e->kind_epoch != pg_atomic_read_u64(&shcache_ctl->catlist_epoch[e->cache_id]));
@@ -2043,9 +2126,9 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 	 * (CATTUP) misses, so that a working set larger than
 	 * shared_cache_max_size does not keep replacing entries that are still
 	 * hit.  A frequently used key still gets in after a few misses.
-	 * PartitionDescs are always admitted.
+	 * PartitionDescs and plans are always admitted.
 	 */
-	if (kind != SHCACHE_KIND_PARTDESC)
+	if (kind != SHCACHE_KIND_PARTDESC && kind != SHCACHE_KIND_PLAN)
 	{
 		uint64		part_quota = ShCacheLimitBytes() / SHCACHE_NUM_PARTITIONS;
 
@@ -2100,14 +2183,16 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 	 * a LOADING stub so concurrent backends wait rather than stampeding the
 	 * system catalogs, while nested misses never create loader-to-loader wait
 	 * chains.  Skip LOADING stubs for single-tuple CATTUP lookups to halve
-	 * DSA/LWLock traffic on misses.
+	 * DSA/LWLock traffic on misses, and for plans: planning loads catalog
+	 * entries itself and often ends without publishing.
 	 */
 
 	/*
 	 * If we waited for another loader that then did not publish, the entry is
 	 * probably not shareable; don't make the next waiter wait for us.
 	 */
-	if (!shcache_loading && kind != SHCACHE_KIND_CATTUP && !sleeping)
+	if (!shcache_loading && kind != SHCACHE_KIND_CATTUP &&
+		kind != SHCACHE_KIND_PLAN && !sleeping)
 	{
 		Size		stub_sz = SHCACHE_ENTRY_KEY_OFFSET + MAXALIGN((Size) key_len);
 		dsa_pointer stub_dp;
@@ -2247,7 +2332,7 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 
 /*
  * Final check immediately before linking a materialized L2 hit into a
- * backend-local cache (catcache, relcache, or PartitionDesc).  Enforces the
+ * backend-local cache (catcache, relcache, PartitionDesc, or plan cache).  Enforces the
  * invariant that a copied hit is never made reachable in L1 once the lookup
  * stamp, inval_gap_count, pending/buffered sinval state, or relevant cache
  * epochs have moved during materialization.
@@ -2699,6 +2784,116 @@ SharedCacheGetStats(ShCacheStats *stats)
 		stats->cat_misses += pg_atomic_read_u64(&part->cat_misses);
 		stats->rel_hits += pg_atomic_read_u64(&part->rel_hits);
 		stats->rel_misses += pg_atomic_read_u64(&part->rel_misses);
+		stats->plan_hits += pg_atomic_read_u64(&part->plan_hits);
+		stats->plan_misses += pg_atomic_read_u64(&part->plan_misses);
 		stats->evictions += pg_atomic_read_u64(&part->evictions);
 	}
+}
+
+/*
+ * Remove a specific exact-key entry from L2 (e.g. a cached plan whose
+ * per-relation dependency epoch has advanced).
+ */
+void
+SharedCacheInvalidateKey(ShCacheKind kind,
+						 Oid db_id,
+						 int16 cache_id,
+						 uint32 obj_hash,
+						 const void *key_bytes,
+						 uint16 key_len)
+{
+	uint32		bucket_hash;
+	uint32		part_idx;
+	uint32		bucket_idx;
+	ShCachePartition *part;
+	dsa_pointer *prev_ptr;
+	dsa_pointer cur_dp;
+
+	if (shcache_ctl == NULL || !ShCacheEnsureAttached())
+		return;
+
+	bucket_hash = ShCacheComputeBucketHash(kind, db_id, cache_id, obj_hash);
+	part_idx = ShCachePartIdx(bucket_hash);
+	bucket_idx = ShCacheBucketIdx(bucket_hash);
+	part = &shcache_ctl->parts[part_idx];
+
+	LWLockAcquire(&part->lock, LW_EXCLUSIVE);
+	prev_ptr = ShCacheBucketPtr(shcache_ctl, part_idx, bucket_idx);
+	cur_dp = *prev_ptr;
+	while (DsaPointerIsValid(cur_dp))
+	{
+		ShCacheEntry *e = (ShCacheEntry *) dsa_get_address(shcache_dsa, cur_dp);
+		dsa_pointer next_dp = e->next;
+
+		if (!(e->flags & SHCACHE_FLAG_LOADING) &&
+			e->kind == (uint8) kind &&
+			e->db_id == db_id &&
+			e->cache_id == cache_id &&
+			e->obj_hash == obj_hash &&
+			e->key_len == key_len &&
+			(key_len == 0 || memcmp(SHCACHE_ENTRY_KEY_PTR(e), key_bytes, key_len) == 0))
+		{
+			*prev_ptr = next_dp;
+			ShCacheFreeEntryLocked(part, cur_dp, e);
+			pg_atomic_fetch_add_u64(&shcache_ctl->invals, 1);
+			cur_dp = next_dp;
+			continue;
+		}
+		prev_ptr = &e->next;
+		cur_dp = next_dp;
+	}
+	ShCacheFlushGarbageLocked(part);
+	LWLockRelease(&part->lock);
+}
+
+Size
+SharedCacheMaxPlanPayloadBytes(void)
+{
+	uint64		limit = ShCacheLimitBytes();
+	uint64		cap = limit / 4;
+
+	if (cap > (uint64) (8 * 1024 * 1024))
+		cap = (uint64) (8 * 1024 * 1024);
+	return (Size) cap;
+}
+
+uint16
+SharedCachePlanRelBucket(Oid relid)
+{
+	return (uint16) (murmurhash32((uint32) relid) & SHCACHE_PLAN_EPOCH_MASK);
+}
+
+/*
+ * All functions of a database share a bucket.  The planner uses functions that
+ * the plan does not record, such as those called by constraints, partition
+ * bounds, type I/O or other functions, so changing any function has to discard
+ * every plan of the database.
+ */
+uint16
+SharedCachePlanObjBucket(Oid db_id, int16 cache_id, uint32 hashval)
+{
+	uint32		h;
+
+	if (cache_id == PROCOID)
+		hashval = murmurhash32((uint32) db_id);
+	h = hash_combine(murmurhash32((uint32) cache_id), hashval);
+
+	return (uint16) (h & SHCACHE_PLAN_EPOCH_MASK);
+}
+
+uint64
+SharedCachePlanReadRoleEpoch(void)
+{
+	if (shcache_ctl == NULL)
+		return 0;
+	return pg_atomic_read_u64(&shcache_ctl->plan_role_epoch);
+}
+
+uint64
+SharedCachePlanReadDepEpoch(uint16 bucket)
+{
+	if (shcache_ctl == NULL)
+		return 0;
+	Assert(bucket < SHCACHE_PLAN_EPOCH_BUCKETS);
+	return pg_atomic_read_u64(&shcache_ctl->plan_dep_epoch[bucket]);
 }

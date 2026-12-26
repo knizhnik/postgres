@@ -8799,9 +8799,9 @@
 { oid => '8528', descr => 'size and eviction counters of this backend\'s catcache and relcache, and of the cache shared by all backends',
   proname => 'pg_cache_stats', provolatile => 'v', proparallel => 'r',
   prorettype => 'record', proargtypes => '',
-  proallargtypes => '{int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8}',
-  proargmodes => '{o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o}',
-  proargnames => '{catcache_bytes,catcache_tuples,catcache_lists,catcache_loads,catcache_evictions,relcache_bytes,relcache_entries,relcache_builds,relcache_evictions,cache_context_bytes,top_context_bytes,shcache_bytes,shcache_dsa_bytes,shcache_entries,shcache_cat_hits,shcache_cat_misses,shcache_rel_hits,shcache_rel_misses,shcache_evictions,shcache_invals}',
+  proallargtypes => '{int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8,int8}',
+  proargmodes => '{o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o}',
+  proargnames => '{catcache_bytes,catcache_tuples,catcache_lists,catcache_loads,catcache_evictions,relcache_bytes,relcache_entries,relcache_builds,relcache_evictions,cache_context_bytes,top_context_bytes,shcache_bytes,shcache_dsa_bytes,shcache_entries,shcache_cat_hits,shcache_cat_misses,shcache_rel_hits,shcache_rel_misses,shcache_evictions,shcache_invals,shcache_plan_hits,shcache_plan_misses}',
   prosrc => 'pg_cache_stats',
   proacl => '{POSTGRES=X,pg_read_all_stats=X}' },
 

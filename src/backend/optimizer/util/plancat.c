@@ -52,6 +52,7 @@
 #include "utils/lsyscache.h"
 #include "utils/partcache.h"
 #include "utils/rel.h"
+#include "utils/sharedplan.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -264,6 +265,21 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 				root->glob->transientPlan = true;
 				index_close(indexRelation, NoLock);
 				continue;
+			}
+
+			/*
+			 * we may use the index, but a backend with an older
+			 * snapshot may not, so such a plan must not be shared with it.
+			 */
+			if (index->indcheckxmin)
+			{
+				TransactionId xmin;
+
+				xmin = HeapTupleHeaderGetXmin(indexRelation->rd_indextuple->t_data);
+				/* A frozen xmin is visible to every snapshot */
+				if (TransactionIdIsNormal(xmin) &&
+					!GlobalVisCheckRemovableXid(relation, xmin))
+					MarkPlanUnshareable();
 			}
 
 			info = makeNode(IndexOptInfo);
@@ -543,6 +559,9 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 
 		rel->serverid = GetForeignServerIdByRelId(RelationGetRelid(relation));
 		rel->fdwroutine = GetFdwRoutineForRelation(relation, true);
+
+		/* what the wrapper puts in the plan can depend on anything */
+		MarkPlanUnshareable();
 	}
 	else
 	{

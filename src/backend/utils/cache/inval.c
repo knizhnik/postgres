@@ -54,9 +54,9 @@
  *	Also, whenever we see an operation on a pg_class, pg_attribute,
  *	pg_index (for both indexrelid and indrelid), pg_constraint (for any
  *	relation constraint), pg_attrdef, pg_statistic_ext, pg_inherits (for both
- *	child and parent), or pg_partitioned_table tuple, we register a relcache
- *	flush operation for the affected relation(s) (as specified in
- *	CacheInvalidateHeapTupleCommon()).
+ *	child and parent), pg_partitioned_table, or pg_statistic tuple of a user
+ *	table, we register a relcache flush operation for the affected relation(s)
+ *	(as specified in CacheInvalidateHeapTupleCommon()).
  *
  *	We keep the relcache flush requests in lists separate from the catcache
  *	tuple flush requests.  This allows us to issue all the pending catcache
@@ -117,11 +117,13 @@
 #include <limits.h>
 
 #include "access/htup_details.h"
+#include "access/transam.h"
 #include "access/xact.h"
 #include "access/xloginsert.h"
 #include "catalog/catalog.h"
 #include "catalog/pg_attrdef.h"
 #include "catalog/pg_constraint.h"
+#include "catalog/pg_statistic.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_partitioned_table.h"
 #include "catalog/pg_statistic_ext.h"
@@ -1549,6 +1551,25 @@ CacheInvalidateHeapTupleCommon(Relation relation,
 			RegisterRelcacheInvalidation(info, MyDatabaseId,
 										 indextup->indrelid);
 		relationId = indextup->indexrelid;
+		databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == StatisticRelationId)
+	{
+		Form_pg_statistic stattup = (Form_pg_statistic) GETSTRUCT(tuple);
+
+		/*
+		 * Shared plans outlive the sessions that built them, so new
+		 * statistics must discard them even if pg_class does not change.
+		 *
+		 * This happens with the shared caches off too, so that a standby or
+		 * a later change that enables them cannot find stale plans.  An
+		 * ANALYZE of a user table therefore drops the local relcache entry
+		 * and replans cached statements that use the table, even when
+		 * pg_class does not change.
+		 */
+		if (stattup->starelid < FirstUnpinnedObjectId)
+			return;
+		relationId = stattup->starelid;
 		databaseId = MyDatabaseId;
 	}
 	else if (tupleRelId == ConstraintRelationId)
