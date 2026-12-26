@@ -1560,6 +1560,12 @@ CacheInvalidateHeapTupleCommon(Relation relation,
 		/*
 		 * Shared plans outlive the sessions that built them, so new
 		 * statistics must discard them even if pg_class does not change.
+		 *
+		 * This happens with the shared caches off too, so that a standby or
+		 * a later change that enables them cannot find stale plans.  An
+		 * ANALYZE of a user table therefore drops the local relcache entry
+		 * and replans cached statements that use the table, even when
+		 * pg_class does not change.
 		 */
 		if (stattup->starelid < FirstUnpinnedObjectId)
 			return;

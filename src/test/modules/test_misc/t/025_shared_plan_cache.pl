@@ -1456,6 +1456,46 @@ $victim->quit;
 is($node->safe_psql('postgres', $race . 'EXECUTE p_race;'),
 	'2026-02-01|11', 'other sessions keep their analysis');
 
+# A planning error after a shared plan lookup has missed must leave the key
+# publishable.  The planner locks partitions, and lock_timeout is not part of
+# the key, so planning fails only while one is locked.
+$node->safe_psql(
+	'postgres', q(
+CREATE TABLE pt_abort (id int, val text) PARTITION BY RANGE (id);
+CREATE TABLE pt_abort1 PARTITION OF pt_abort FOR VALUES FROM (0) TO (100);
+INSERT INTO pt_abort VALUES (1, 'x');
+));
+my $prep_abort = q(
+SET lock_timeout = '100ms';
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_abort(int) AS SELECT val FROM pt_abort WHERE id = $1;
+);
+my $part_locker = $node->background_psql('postgres');
+$part_locker->query_safe('BEGIN; LOCK TABLE pt_abort1 IN ACCESS EXCLUSIVE MODE;');
+my $timed_out = $node->background_psql('postgres', on_error_stop => 0);
+$timed_out->query_safe($prep_abort);
+my ($h_a0, $m_a0) = plan_stats();
+$timed_out->query('EXECUTE p_abort(1);');
+like($timed_out->{stderr}, qr/lock timeout/,
+	'planning fails on the locked partition');
+$timed_out->{stderr} = '';
+$part_locker->query_safe('COMMIT;');
+$part_locker->quit;
+my ($h_a1, $m_a1) = plan_stats();
+cmp_ok($m_a1, '>', $m_a0, 'the failed execution had looked up a shared plan');
+
+# The failed session stays connected while others use the same key.
+is($node->safe_psql('postgres', $prep_abort . 'EXECUTE p_abort(1);'),
+	'x', 'another session plans after the failure');
+my ($h_a2, $m_a2) = plan_stats();
+is($node->safe_psql('postgres', $prep_abort . 'EXECUTE p_abort(1);'),
+	'x', 'a third session runs the statement');
+my ($h_a3, $m_a3) = plan_stats();
+cmp_ok($h_a3, '>', $h_a2, 'the plan was published after the failed planning');
+is($timed_out->query_safe('EXECUTE p_abort(1);'),
+	'x', 'the failed session recovers');
+$timed_out->quit;
+
 $node->stop;
 
 # pg_stat_statements slices query_string with the positions in the plan, so a

@@ -113,6 +113,28 @@ SharedPlanQueryHash(CachedPlanSource *plansource)
  * Keys are compared byte for byte; settings and the query tree enter as hashes.
  * When use_evicted_meta is true, reads search_path/relationOids/invalItems
  * from plansource->evicted_meta instead of plansource's live query_context.
+ *
+ * A backend may run another backend's plan only if planning the statement
+ * itself would give an equivalent plan.  So everything the planner reads must
+ * be covered by one of:
+ *
+ * - this key: the planner settings, query string and analyzed query tree,
+ *   role, database owner, search_path, cursor options, parameter and result
+ *   types, and the relations and catalog items of the query tree;
+ * - the version counters checked before a plan is used: those it records for
+ *   its relations, catalog items and user-defined types (with the columns of
+ *   composite types) and for the database's functions; the role counter; and
+ *   the global counter for objects the planner reads without recording them
+ *   (see SharedCacheSyncInvalidations());
+ * - MarkPlanUnshareable(), for anything else, such as state of this
+ *   transaction (snapshot-dependent index use, detached partitions) or what
+ *   an extension's code reads.
+ *
+ * A new planner input must be added to one of these.  Nothing detects a
+ * missing one: another backend just gets a wrong plan.  Likewise, a node type
+ * that carries a type of its own must be listed in flat_note_type().
+ * Node types that FlatNodeSerialize() refuses, such as custom scans and
+ * extensible nodes, are never shared.
  */
 bool
 BuildSharedPlanKey(CachedPlanSource *plansource,

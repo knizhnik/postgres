@@ -2400,7 +2400,7 @@
 
 { name => 'plan_cache_max_size', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
   short_desc => 'Sets a soft limit on the size of cached query plans of each backend.',
-  long_desc => '0 means no limit.',
+  long_desc => '0 means no limit.  The compressed copies kept for evicted statements are not counted.',
   flags => 'GUC_UNIT_KB',
   variable => 'plan_cache_max_size',
   boot_val => '0',
