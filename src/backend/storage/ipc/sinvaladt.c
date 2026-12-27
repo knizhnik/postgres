@@ -792,8 +792,9 @@ SharedInvalidHasPendingMessages(void)
 	if (stateP->procPid == 0 || stateP->sendOnly)
 		return true;
 
+	pg_read_barrier();
 	pending = stateP->hasMessages || stateP->resetState ||
-		stateP->nextMsgNum != pg_atomic_read_membarrier_u32(&segP->maxMsgNum);
+		stateP->nextMsgNum != pg_atomic_read_u32(&segP->maxMsgNum);
 	pg_read_barrier();
 	return pending;
 }
@@ -807,9 +808,14 @@ SharedInvalidHasPendingMessages(void)
 uint64
 SharedInvalidGetTotalSeq(void)
 {
+	uint64		seq;
+
 	if (shmInvalBuffer == NULL)
 		return 0;
-	return pg_atomic_read_membarrier_u64(&shmInvalBuffer->totalMsgSeq);
+	pg_read_barrier();
+	seq = pg_atomic_read_u64(&shmInvalBuffer->totalMsgSeq);
+	pg_read_barrier();
+	return seq;
 }
 
 /*
@@ -838,7 +844,9 @@ SharedInvalidNeedsShCacheDrain(void)
 	if (segP == NULL)
 		return false;
 
-	max = pg_atomic_read_membarrier_u32(&segP->maxMsgNum);
+	pg_read_barrier();
+	max = pg_atomic_read_u32(&segP->maxMsgNum);
+	pg_read_barrier();
 	needs_drain = *((volatile const bool *) &segP->shcacheResetState) ||
 		*((volatile const uint32 *) &segP->shcacheNextMsgNum) != max;
 
