@@ -131,6 +131,7 @@ plpgsql_compile(FunctionCallInfo fcinfo, bool forValidator)
 	PLpgSQL_fn_extra *link = (PLpgSQL_fn_extra *) fcinfo->flinfo->fn_extra;
 	PLpgSQL_function *prev = (!forValidator && link) ? link->func : NULL;
 	PLpgSQL_function *function;
+	CachedFunctionSizeCallback scallback;
 
 	/*
 	 * funccache.c manages re-use and eviction of PLpgSQL_function caches.
@@ -140,13 +141,21 @@ plpgsql_compile(FunctionCallInfo fcinfo, bool forValidator)
 	 * PLpgSQL_function headers once no FmgrInfo points to them.  Also, we
 	 * don't need to make the cache key depend on composite result type (at
 	 * least for now).
+	 *
+	 * Opt out of eviction when a PLpgSQL_plugin (such as plpgsql_check) is
+	 * active: third-party plugins may retain raw PLpgSQL_function pointers in
+	 * session-scoped caches across calls without calling
+	 * cached_function_ref_link() and assume compiled headers stay valid until
+	 * pg_proc invalidation.
 	 */
+	scallback = (plpgsql_plugin_ptr != NULL && *plpgsql_plugin_ptr != NULL) ?
+		NULL : plpgsql_size_callback;
 	function = (PLpgSQL_function *)
 		cached_function_compile(fcinfo,
 								(CachedFunction *) prev,
 								plpgsql_compile_callback,
 								plpgsql_delete_callback,
-								plpgsql_size_callback,
+								scallback,
 								sizeof(PLpgSQL_function),
 								false,
 								forValidator);

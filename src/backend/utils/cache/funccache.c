@@ -752,6 +752,17 @@ cached_function_notify_unused(void)
 }
 
 /*
+ * Permanently opt an already-compiled function out of function_cache_max_size
+ * eviction by detaching it from the CLOCK list and clearing scallback.
+ */
+void
+cached_function_disable_eviction(CachedFunction *function)
+{
+	cfunc_clock_delete(function);
+	function->scallback = NULL;
+}
+
+/*
  * GUC assign hook for function_cache_max_size.
  */
 void
@@ -947,13 +958,16 @@ recheck:
 	}
 
 	/*
-	 * On a cache hit, record at most one access per transaction for the
-	 * function_cache_max_size CLOCK sweep.
+	 * On a cache hit, either opt out of eviction if the caller now passes
+	 * scallback == NULL (e.g. a PLpgSQL_plugin was loaded mid-session), or
+	 * record at most one access per transaction for the CLOCK sweep.
 	 */
 	if (function_valid)
 	{
-		if (function->scallback != NULL &&
-			function->fn_cache_tick != funccache_tick)
+		if (scallback == NULL && function->scallback != NULL)
+			cached_function_disable_eviction(function);
+		else if (function->scallback != NULL &&
+				 function->fn_cache_tick != funccache_tick)
 		{
 			function->fn_cache_tick = funccache_tick;
 			if (function->fn_cache_count < FUNCCACHE_MAX_ACCESS_COUNT)

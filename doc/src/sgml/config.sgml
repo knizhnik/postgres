@@ -2206,7 +2206,9 @@ include_dir 'conf.d'
         query trees while keeping the compiled function, whereas
         <varname>function_cache_max_size</varname> evicts the entire compiled
         function entry.  Functions in other languages, such as PL/Python, are
-        not counted toward this limit and are never evicted by it.  If this
+        not counted toward this limit and are never evicted by it, nor are
+        PL/pgSQL functions once a <structname>PLpgSQL_plugin</structname>
+        instrumentation extension is loaded in the session.  If this
         value is specified without units,
         it is taken as kilobytes.  The default is <literal>0</literal>, which
         means no limit.  Only superusers and users with the appropriate

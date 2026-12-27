@@ -180,6 +180,14 @@ extern void cached_function_refresh_size(CachedFunction *function);
  */
 extern void cached_function_notify_unused(void);
 
+/*
+ * Permanently opt an already-compiled function out of function_cache_max_size
+ * eviction (removing it from the CLOCK list and clearing scallback).  Used
+ * when a PL/pgSQL instrumentation plugin is loaded mid-session and may retain
+ * raw PLpgSQL_function pointers across calls.
+ */
+extern void cached_function_disable_eviction(CachedFunction *function);
+
 /* Transaction-end eviction hook and pg_cache_stats() reporter */
 extern void AtEOXact_FuncCache(void);
 extern void FuncCacheGetLimitStats(uint64 *bytes, int64 *nentries,
