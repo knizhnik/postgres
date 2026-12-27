@@ -209,7 +209,7 @@ StaticAssertDecl(sizeof(ShCachePartition) % PG_CACHE_LINE_SIZE == 0,
 
 typedef struct SharedCacheShmemControl
 {
-	LWLock		inval_lock;
+	/* Read-mostly fields, isolated on their own cache line */
 	void	   *raw_dsa_area;
 	uint32		buckets_per_part;
 	uint32		buckets_mask;
@@ -220,6 +220,10 @@ typedef struct SharedCacheShmemControl
 												 * insert, or deferred
 												 * dsa_trim left when
 												 * disabling to 0 */
+	char		inval_pad[PG_CACHE_LINE_SIZE];
+
+	/* Invalidation state modified by commits, DDL, and L2 drains */
+	LWLock		inval_lock;
 	pg_atomic_uint32 inval_gap_count;	/* commits/inplace updates visible
 										 * before their sinvals are queued */
 	pg_atomic_uint64 drain_seq; /* bumped before each batch, reset, purge, or
@@ -407,8 +411,11 @@ ShCacheEnsureInitialized(void)
 {
 	uint32		limit_kb;
 
-	if (likely(pg_atomic_read_membarrier_u32(&shcache_ctl->dsa_initialized) != 0))
+	if (likely(pg_atomic_read_u32(&shcache_ctl->dsa_initialized) != 0))
+	{
+		pg_read_barrier();
 		return true;
+	}
 
 	if (LWLockHoldingAny() || CritSectionCount > 0)
 		return false;
@@ -506,12 +513,13 @@ ShCacheEnsureAttached(void)
 		!shcache_callbacks_registered)
 		return false;
 
-	if (pg_atomic_read_membarrier_u32(&shcache_ctl->dsa_initialized) == 0)
+	if (pg_atomic_read_u32(&shcache_ctl->dsa_initialized) == 0)
 	{
 		if (pg_atomic_read_u32(&shcache_ctl->config_limit) == 0 ||
 			!ShCacheEnsureInitialized())
 			return false;
 	}
+	pg_read_barrier();
 
 	/*
 	 * Nothing may fail between the attach, which bumps the refcount of the
@@ -1225,8 +1233,8 @@ SharedCacheCanUse(void)
 		return false;
 
 	/*
-	 * Check inval_gap_count with a full barrier before checking pending
-	 * sinval messages: if a committer has already exited the gap, its
+	 * Check inval_gap_count before checking pending sinval messages, ordered
+	 * by a read barrier: if a committer has already exited the gap, its
 	 * barriered decrement guarantees we observe the sinval messages it
 	 * queued.
 	 */
@@ -1234,8 +1242,11 @@ SharedCacheCanUse(void)
 		shcache_historic_tainted ||
 		IsInParallelMode() ||
 		TransactionHasPendingInvalidations() ||
-		pg_atomic_read_membarrier_u32(&shcache_ctl->inval_gap_count) != 0 ||
-		SharedInvalidHasPendingMessages() ||
+		pg_atomic_read_u32(&shcache_ctl->inval_gap_count) != 0)
+		return false;
+
+	pg_read_barrier();
+	if (SharedInvalidHasPendingMessages() ||
 		SharedInvalidHasBufferedMessages())
 		return false;
 
@@ -1611,21 +1622,27 @@ SharedCacheTakeStamp(ShCacheStamp *stamp)
 
 	stamp->msg_seq = SharedInvalidGetTotalSeq();
 	SharedCacheSyncInvalidations();
+	pg_read_barrier();
 	stamp->drain_seq = shcache_ctl != NULL ?
-		pg_atomic_read_membarrier_u64(&shcache_ctl->drain_seq) : 0;
+		pg_atomic_read_u64(&shcache_ctl->drain_seq) : 0;
+	pg_read_barrier();
 }
 
 /*
  * True if no invalidation was queued or applied to L2 since the stamp was
- * taken.  To be checked under the entry's partition lock before publishing.
+ * taken.  Callers must hold part->lock or issue a memory barrier beforehand.
  */
 static inline bool
 ShCacheStampIsCurrent(const ShCacheStamp *stamp)
 {
-	return pg_atomic_read_membarrier_u32(&shcache_ctl->inval_gap_count) == 0 &&
-		!SharedInvalidNeedsShCacheDrain() &&
-		SharedInvalidGetTotalSeq() == stamp->msg_seq &&
-		pg_atomic_read_membarrier_u64(&shcache_ctl->drain_seq) == stamp->drain_seq;
+	if (pg_atomic_read_u32(&shcache_ctl->inval_gap_count) != 0)
+		return false;
+	pg_read_barrier();
+	if (SharedInvalidNeedsShCacheDrain() ||
+		SharedInvalidGetTotalSeq() != stamp->msg_seq)
+		return false;
+	pg_read_barrier();
+	return pg_atomic_read_u64(&shcache_ctl->drain_seq) == stamp->drain_seq;
 }
 
 /*
@@ -1646,7 +1663,7 @@ ShCacheHitIsStillValid(const ShCacheStamp *start, ShCacheKind kind,
 		SharedInvalidHasBufferedMessages())
 		return false;
 
-	if (pg_atomic_read_membarrier_u64(&shcache_ctl->global_epoch) != global_epoch ||
+	if (pg_atomic_read_u64(&shcache_ctl->global_epoch) != global_epoch ||
 		ShCacheCurrentKindEpoch(kind, cache_id) != kind_epoch)
 		return false;
 
@@ -2678,13 +2695,14 @@ SharedCacheGetStats(ShCacheStats *stats)
 		 pg_atomic_read_u32(&shcache_ctl->config_limit) ||
 		 pg_atomic_read_u32(&shcache_ctl->disable_cleanup_pending) != 0) &&
 		(pg_atomic_read_u32(&shcache_ctl->config_limit) > 0 ||
-		 pg_atomic_read_membarrier_u32(&shcache_ctl->dsa_initialized) != 0))
+		 pg_atomic_read_u32(&shcache_ctl->dsa_initialized) != 0))
 		ShCacheEnforceLimit();
 
 	stats->invals = pg_atomic_read_u64(&shcache_ctl->invals);
 
-	if (pg_atomic_read_membarrier_u32(&shcache_ctl->dsa_initialized) == 0)
+	if (pg_atomic_read_u32(&shcache_ctl->dsa_initialized) == 0)
 		return;
+	pg_read_barrier();
 
 	if (shcache_dsa != NULL || (ShCacheLimitBytes() > 0 && ShCacheEnsureAttached()))
 		stats->dsa_bytes = dsa_get_total_size(shcache_dsa);
