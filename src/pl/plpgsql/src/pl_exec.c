@@ -4286,8 +4286,8 @@ plpgsql_update_expr_memsize(PLpgSQL_execstate *estate, PLpgSQL_expr *expr)
 	Size		new_sz;
 	Size		total;
 
-	/* Inline DO blocks are not stored in funccache */
-	if (func->cfunc.fn_hashkey == NULL)
+	/* Skip inline DO blocks, invalidated entries, and non-evictable functions */
+	if (func->cfunc.scallback == NULL)
 		return;
 
 	new_sz = expr->plan ? SPI_plan_memsize(expr->plan) : 0;
