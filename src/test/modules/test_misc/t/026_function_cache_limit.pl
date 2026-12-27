@@ -2,7 +2,7 @@
 
 # Test per-backend function_cache_max_size soft limit (CLOCK eviction of
 # compiled PL/pgSQL and SQL functions, fn_extra link tracking, memory bounds,
-# and interaction with plan_cache_max_size and PL/Python SD).
+# and interaction with plan_cache_max_size and PL/Python opt-out).
 
 use strict;
 use warnings FATAL => 'all';
@@ -297,7 +297,8 @@ is($s->query_safe('SELECT fc_sql_0(1)'), '2',
 $s->quit;
 
 # ---------------------------------------------------------------------------
-# 7. Recursive / in-use protection (use_count > 0 must never be evicted)
+# 7. In-use protection (use_count > 0 across COMMIT + recursion) and
+#    cached_function_notify_unused() re-arming
 # ---------------------------------------------------------------------------
 $node->safe_psql(
 	'postgres', q{
@@ -306,95 +307,168 @@ DECLARE
   v int := 0;
 BEGIN
   IF n <= 0 THEN
-    -- Call several other functions while fc_rec has use_count > 1
     v := fc_pl_0(1) + fc_pl_1(1) + fc_pl_2(1) + fc_pl_3(1) + fc_pl_4(1);
     RETURN v;
   END IF;
   RETURN n + fc_rec(n - 1);
 END;
 $$;
+
+-- Oversized non-atomic procedure (> 64kB once its SPI plans are prepared)
+-- that executes COMMIT mid-procedure so AtEOXact_FuncCache() runs while
+-- use_count == 1, testing both use_count > 0 protection and
+-- cached_function_notify_unused() re-arming on procedure exit.
+CREATE TABLE fc_proc_log (step int, val int);
+DO $$
+DECLARE
+  body text := 'DECLARE r int := 0; BEGIN ';
+  j int;
+BEGIN
+  FOR j IN 1..15 LOOP
+    body := body || format(
+      'SELECT length(v) + %s INTO STRICT r FROM fc_data WHERE id = %s; ',
+      j, j);
+  END LOOP;
+  body := body || 'INSERT INTO fc_proc_log VALUES (1, r); COMMIT; ';
+  FOR j IN 16..25 LOOP
+    body := body || format(
+      'SELECT length(v) + %s INTO STRICT r FROM fc_data WHERE id = %s; ',
+      j, j);
+  END LOOP;
+  body := body || 'INSERT INTO fc_proc_log VALUES (2, r); COMMIT; END;';
+  EXECUTE format(
+    'CREATE PROCEDURE fc_commit_proc() LANGUAGE plpgsql AS %L', body);
+END $$;
 });
 
 $s = $node->background_psql('postgres');
 $s->query_safe("SET function_cache_max_size = '64kB'");
-# Warm some cold entries first, then invoke recursion
 for my $i (10 .. 25)
 {
 	$s->query_safe("SELECT fc_pl_$i(1)");
 }
 is($s->query_safe('SELECT fc_rec(10)'),
 	55 + 16 + 18 + 20 + 22 + 24,
-	'recursive function protected by use_count > 0 under tight limit');
+	'recursive function completes cleanly under tight limit');
+$s->quit;
+
+# Fresh session: only fc_commit_proc is compiled (> 64kB).  Its internal
+# COMMIT triggers AtEOXact_FuncCache() while use_count == 1 (must not evict
+# itself, and clears funccache_eoxact_dirty).  On exit, plpgsql_call_handler
+# drops use_count to 0 and calls cached_function_notify_unused(), so the
+# outer transaction's COMMIT evicts fc_commit_proc without any further compiles.
+$s = $node->background_psql('postgres');
+$s->query_safe("SET function_cache_max_size = '64kB'");
+$s->query_safe('CALL fc_commit_proc()');
+is($s->query_safe('SELECT count(*) FROM fc_proc_log'),
+	'2', 'non-atomic procedure survived mid-execution COMMIT while use_count == 1');
+my ($proc_bytes, $proc_evict) = split(/\|/,
+	$s->query_safe('SELECT funccache_bytes, funccache_evictions FROM pg_cache_stats()'));
+cmp_ok($proc_evict, '>=', 1,
+	"cached_function_notify_unused() re-armed eviction on procedure exit (evictions=$proc_evict)");
+cmp_ok($proc_bytes, '<=', 64 * 1024,
+	"oversized procedure evicted at commit after use_count dropped to 0 (got $proc_bytes bytes)");
 $s->quit;
 
 # ---------------------------------------------------------------------------
-# 8. Long-lived FmgrInfo / fn_extra across eviction (prepared stmts + expr index)
+# 8. Long-lived FmgrInfo / fn_extra across eviction (TypeCacheEntry rng_cmp_proc_finfo)
 # ---------------------------------------------------------------------------
+# Range type subtype_opclass comparators are initialized with
+# fmgr_info_cxt(..., &typentry->rng_cmp_proc_finfo, CacheMemoryContext) and
+# invoked directly via FunctionCall2Coll(&typcache->rng_cmp_proc_finfo, ...),
+# so their FmgrInfo and PLpgSQL_fn_extra links persist in CacheMemoryContext
+# across transactions and evictions.
 $node->safe_psql(
 	'postgres', q{
-CREATE FUNCTION fc_idx_fn(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$
-BEGIN
-  RETURN $1 * 3 + 1;
-END;
-$$;
-CREATE FUNCTION fc_prep_fn(int) RETURNS int LANGUAGE plpgsql AS $$
+CREATE FUNCTION fc_pl_cmp(a int4, b int4) RETURNS int4
+  LANGUAGE plpgsql IMMUTABLE AS $$
 DECLARE
-  r int;
+  r int4;
 BEGIN
-  SELECT id + $1 INTO r FROM fc_data WHERE id = 1;
+  IF a < b THEN
+    r := -1;
+  ELSIF a > b THEN
+    r := 1;
+  ELSE
+    r := 0;
+  END IF;
   RETURN r;
 END;
 $$;
-CREATE TABLE fc_idx_tbl (a int);
-CREATE INDEX fc_idx_expr ON fc_idx_tbl (fc_idx_fn(a));
+
+CREATE OPERATOR CLASS fc_pl_int_ops FOR TYPE int4 USING btree AS
+  OPERATOR 1 <,
+  OPERATOR 2 <=,
+  OPERATOR 3 =,
+  OPERATOR 4 >=,
+  OPERATOR 5 >,
+  FUNCTION 1 fc_pl_cmp(int4, int4);
+
+CREATE TYPE fc_pl_rng1 AS RANGE (subtype = int4, subtype_opclass = fc_pl_int_ops);
+CREATE TYPE fc_pl_rng2 AS RANGE (subtype = int4, subtype_opclass = fc_pl_int_ops);
 });
 
 $s = $node->background_psql('postgres');
 $s->query_safe("SET function_cache_max_size = '64kB'");
 
-# Two prepared statements pointing at the same function (two fn_extra links)
-# plus an expression index insert (long-lived relcache FmgrInfo).
-$s->query_safe('PREPARE p_fn1(int) AS SELECT fc_prep_fn($1)');
-$s->query_safe('PREPARE p_fn2(int) AS SELECT fc_prep_fn($1)');
-is($s->query_safe('EXECUTE p_fn1(10)'), '11', 'p_fn1 initial execute');
-is($s->query_safe('EXECUTE p_fn2(20)'), '21', 'p_fn2 initial execute');
-$s->query_safe('INSERT INTO fc_idx_tbl VALUES (5)');
+# Populate both TypeCacheEntry.rng_cmp_proc_finfo fn_extra links -> link_count == 2
+is($s->query_safe("SELECT '[1,5]'::fc_pl_rng1 @> 3"), 't', 'fc_pl_rng1 initial call');
+is($s->query_safe("SELECT '[1,5]'::fc_pl_rng2 @> 3"), 't', 'fc_pl_rng2 initial call');
 
-# Churn other functions across transactions to evict fc_prep_fn and fc_idx_fn
+# Path A: evict fc_pl_cmp (header survives because link_count == 2), then
+# touch fc_pl_rng1 (reuses evicted header in place while preserving
+# saved_link_count == 2), then touch fc_pl_rng2 (hits the reused header with
+# zero extra compiles).
 for my $i (0 .. 25)
 {
 	$s->query_safe("SELECT fc_pl_$i(1)");
 }
+my $compiles_before_reuse = $s->query_safe('SELECT funccache_compiles FROM pg_cache_stats()');
+is($s->query_safe("SELECT '[2,8]'::fc_pl_rng1 @> 4"), 't',
+	'fc_pl_rng1 works after eviction (in-place reuse)');
+my $compiles_after_rng1 = $s->query_safe('SELECT funccache_compiles FROM pg_cache_stats()');
+is($compiles_after_rng1, $compiles_before_reuse + 1,
+	'first long-lived typcache fn_extra recompiled evicted fc_pl_cmp in place');
+is($s->query_safe("SELECT '[2,8]'::fc_pl_rng2 @> 4"), 't',
+	'fc_pl_rng2 works after in-place reuse');
+my $compiles_after_rng2 = $s->query_safe('SELECT funccache_compiles FROM pg_cache_stats()');
+is($compiles_after_rng2, $compiles_after_rng1,
+	'second long-lived typcache fn_extra hit the reused header with zero extra compiles');
 
-# Re-execute through the stale fn_extra links (p_fn1 recompiles/reuses, p_fn2
-# must find the replacement without inserting a duplicate hash key)
-is($s->query_safe('EXECUTE p_fn1(100)'), '101',
-	'p_fn1 works after function eviction via fn_extra');
-is($s->query_safe('EXECUTE p_fn2(200)'), '201',
-	'p_fn2 finds replacement after eviction without duplicate hash key');
-$s->query_safe('INSERT INTO fc_idx_tbl VALUES (7)');
-is( $s->query_safe(
-		'SET enable_seqscan = off; SELECT a FROM fc_idx_tbl WHERE fc_idx_fn(a) = 22'
-	),
-	'7',
-	'expression index FmgrInfo works after function eviction');
+# Path B: evict fc_pl_cmp again, then call fc_pl_cmp() directly via a fresh
+# FmgrInfo (inserting a NEW CachedFunction F2 into cfunc_hashtable while both
+# typcache fn_extra links still point at evicted F1).  Subsequent calls via
+# fc_pl_rng1 and fc_pl_rng2 must recheck cfunc_hashtable, adopt F2 without
+# recompiling, and pfree F1 once the second link switches to F2.
+for my $i (0 .. 25)
+{
+	$s->query_safe("SELECT fc_pl_$i(1)");
+}
+is($s->query_safe('SELECT fc_pl_cmp(1, 2)'), '-1',
+	'direct call compiles replacement entry F2 after eviction');
+my $compiles_after_direct = $s->query_safe('SELECT funccache_compiles FROM pg_cache_stats()');
+is($s->query_safe("SELECT '[3,9]'::fc_pl_rng1 @> 5"), 't',
+	'fc_pl_rng1 adopts F2 via hashtable recheck');
+is($s->query_safe("SELECT '[3,9]'::fc_pl_rng2 @> 5"), 't',
+	'fc_pl_rng2 adopts F2 via hashtable recheck and pfrees evicted F1');
+my $compiles_after_recheck = $s->query_safe('SELECT funccache_compiles FROM pg_cache_stats()');
+is($compiles_after_recheck, $compiles_after_direct,
+	'both stale typcache fn_extra links adopted F2 without duplicate insert or recompile');
 
-# CREATE OR REPLACE FUNCTION after eviction (and while live)
+# Path C: CREATE OR REPLACE FUNCTION while both long-lived typcache links exist
 $node->safe_psql(
 	'postgres', q{
-CREATE OR REPLACE FUNCTION fc_prep_fn(int) RETURNS int LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION fc_pl_cmp(a int4, b int4) RETURNS int4
+  LANGUAGE plpgsql IMMUTABLE AS $$
 BEGIN
-  RETURN $1 + 1000;
+  RETURN CASE WHEN a < b THEN -1 WHEN a > b THEN 1 ELSE 0 END;
 END;
 $$;
 });
-is($s->query_safe('EXECUTE p_fn1(5)'), '1005',
-	'p_fn1 sees CREATE OR REPLACE after eviction');
-is($s->query_safe('EXECUTE p_fn2(6)'), '1006',
-	'p_fn2 sees CREATE OR REPLACE after eviction');
-
-# Deallocate prepared statements to exercise RemovePLpgSQLFnExtra callbacks
-$s->query_safe('DEALLOCATE ALL');
+is($s->query_safe("SELECT '[1,10]'::fc_pl_rng1 @> 7"), 't',
+	'fc_pl_rng1 sees CREATE OR REPLACE on long-lived typcache FmgrInfo');
+is($s->query_safe("SELECT '[1,10]'::fc_pl_rng2 @> 7"), 't',
+	'fc_pl_rng2 sees CREATE OR REPLACE on long-lived typcache FmgrInfo');
 $s->quit;
 
 # ---------------------------------------------------------------------------
@@ -417,39 +491,88 @@ cmp_ok($ab_bytes, '<=', 96 * 1024,
 $s->quit;
 
 # ---------------------------------------------------------------------------
-# 10. WITH HOLD cursor pinning an SQL SRF across transactions
+# 10. SQL function pinned across transactions (use_count > 0) and
+#     RemoveSQLFunctionCache -> cached_function_notify_unused() re-arming
 # ---------------------------------------------------------------------------
 $node->safe_psql(
 	'postgres', q{
-CREATE FUNCTION fc_srf_sql() RETURNS SETOF int LANGUAGE sql VOLATILE AS $$
-  SELECT g FROM generate_series(1, 5) g;
+CREATE FUNCTION fc_sql_cmp(a int4, b int4) RETURNS int4
+  LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN a < b THEN -1 WHEN a > b THEN 1 ELSE 0 END;
 $$;
+
+CREATE OPERATOR CLASS fc_sql_int_ops FOR TYPE int4 USING btree AS
+  OPERATOR 1 <,
+  OPERATOR 2 <=,
+  OPERATOR 3 =,
+  OPERATOR 4 >=,
+  OPERATOR 5 >,
+  FUNCTION 1 fc_sql_cmp(int4, int4);
+
+CREATE TYPE fc_sql_rng AS RANGE (subtype = int4, subtype_opclass = fc_sql_int_ops);
+
+CREATE FUNCTION fc_sql_pin(x int) RETURNS int LANGUAGE sql VOLATILE AS $$
+  SELECT id + $1 FROM fc_data WHERE id = 1;
+$$;
+CREATE TABLE fc_sql_pin_log (evictions bigint, entries bigint, bytes bigint);
 });
 
+# Part 10a: SQL function permanently pinned in TypeCacheEntry.rng_cmp_proc_finfo
+# (fn_mcxt = CacheMemoryContext) keeps use_count == 1 across COMMITs and must
+# never be evicted even when exceeding function_cache_max_size.
 $s = $node->background_psql('postgres');
-$s->query_safe("SET function_cache_max_size = '64kB'");
-$s->query_safe('BEGIN');
-$s->query_safe('DECLARE hc CURSOR WITH HOLD FOR SELECT * FROM fc_srf_sql()');
-is($s->query_safe('FETCH 1 FROM hc'), '1', 'WITH HOLD cursor first fetch');
-$s->query_safe('COMMIT');
+$s->query_safe("SET function_cache_max_size = '4kB'");
+is($s->query_safe("SELECT '[1,5]'::fc_sql_rng @> 3"), 't',
+	'fc_sql_rng pins fc_sql_cmp in CacheMemoryContext typcache');
+$s->query_safe('SELECT 1');
+my ($pin_bytes, $pin_entries, $pin_evict) = split(/\|/,
+	$s->query_safe(
+		'SELECT funccache_bytes, funccache_entries, funccache_evictions FROM pg_cache_stats()'
+	));
+cmp_ok($pin_bytes, '>', 4 * 1024,
+	"pinned SQL function in typcache exceeded 4kB limit without eviction ($pin_bytes bytes)");
+is($pin_entries, '1', 'pinned SQL function remained in cache across COMMIT');
+is($pin_evict, '0', 'pinned SQL function had zero evictions while use_count == 1');
+$s->quit;
 
-# Churn functions while hc is held open across transactions
-for my $i (0 .. 15)
-{
-	$s->query_safe("SELECT fc_pl_$i(1)");
-}
-is($s->query_safe('FETCH 2 FROM hc'), "2\n3",
-	'WITH HOLD cursor continues fetching after eviction churn');
-$s->query_safe('CLOSE hc');
+# Part 10b: Non-atomic DO block keeps simple_eval_estate alive across an inner
+# COMMIT (pinning fc_sql_pin with use_count == 1 while AtEOXact_FuncCache runs
+# and clears funccache_eoxact_dirty).  On DO exit, FreeExecutorState runs
+# RemoveSQLFunctionCache() -> cached_function_notify_unused(), and the outer
+# COMMIT evicts fc_sql_pin with zero new function compiles.
+$s = $node->background_psql('postgres');
+$s->query_safe("SET function_cache_max_size = '4kB'");
+$s->query_safe(q{
+	DO $$
+	DECLARE
+	  v int;
+	  ev bigint;
+	  en bigint;
+	  fbytes bigint;
+	BEGIN
+	  v := fc_sql_pin(10);
+	  COMMIT;
+	  SELECT funccache_evictions, funccache_entries, funccache_bytes
+	    INTO ev, en, fbytes FROM pg_cache_stats();
+	  INSERT INTO fc_sql_pin_log VALUES (ev, en, fbytes);
+	END $$;
+});
+my ($mid_ev, $mid_en, $mid_by) = split(/\|/,
+	$s->query_safe('SELECT evictions, entries, bytes FROM fc_sql_pin_log'));
+is($mid_ev, '0',
+	'SQL function pinned in DO simple_eval_estate was not evicted at inner COMMIT');
+is($mid_en, '1', 'SQL function remained cached after inner COMMIT while use_count == 1');
+cmp_ok($mid_by, '>', 4 * 1024,
+	"pinned SQL function exceeded 4kB limit at inner COMMIT ($mid_by bytes)");
 
-# After closing cursor, cached_function_notify_unused re-arms EOXact eviction
-for my $i (16 .. 25)
-{
-	$s->query_safe("SELECT fc_pl_$i(1)");
-}
-my $post_hc_bytes = $s->query_safe('SELECT funccache_bytes FROM pg_cache_stats()');
-cmp_ok($post_hc_bytes, '<=', 96 * 1024,
-	"eviction stays active after WITH HOLD cursor closes (got $post_hc_bytes bytes)");
+my ($unpin_bytes, $unpin_entries, $unpin_evict) = split(/\|/,
+	$s->query_safe(
+		'SELECT funccache_bytes, funccache_entries, funccache_evictions FROM pg_cache_stats()'
+	));
+is($unpin_evict, '1',
+	'RemoveSQLFunctionCache -> cached_function_notify_unused re-armed eviction on DO exit');
+is($unpin_entries, '0', 'unpinned SQL function was evicted at outer COMMIT');
+is($unpin_bytes, '0', 'funccache_bytes returned to 0 after unpinned SQL function eviction');
 $s->quit;
 
 # ---------------------------------------------------------------------------
@@ -489,33 +612,35 @@ for my $i (0 .. 29)
 {
 	$s->query_safe("SELECT fc_pl_$i(1)");
 }
-my $unlimited_bytes = $s->query_safe('SELECT funccache_bytes FROM pg_cache_stats()');
-cmp_ok($unlimited_bytes, '>', 200 * 1024,
-	"unlimited session accumulated >200kB of compiled functions ($unlimited_bytes bytes)");
 
-# Enabling limit mid-session triggers refresh and trims at transaction end
+# Do NOT call pg_cache_stats() before enabling the limit, so
+# assign_function_cache_max_size() -> FuncCacheRefreshAllSizes() is what
+# populates the deferred fn_memsize values and triggers eviction at commit.
 $s->query_safe("SET function_cache_max_size = '64kB'");
 my ($trimmed_bytes, $trimmed_evict) = split(/\|/,
 	$s->query_safe('SELECT funccache_bytes, funccache_evictions FROM pg_cache_stats()'));
 cmp_ok($trimmed_evict, '>', 0,
-	"lowering function_cache_max_size mid-session evicted entries ($trimmed_evict)");
+	"enabling function_cache_max_size mid-session refreshed sizes and evicted entries ($trimmed_evict)");
 cmp_ok($trimmed_bytes, '<=', 96 * 1024,
-	"lowering function_cache_max_size trimmed cache (got $trimmed_bytes bytes)");
+	"enabling function_cache_max_size trimmed cache (got $trimmed_bytes bytes)");
 
-# Disabling stops further evictions
+# Disabling stops further evictions and lets cache grow past 200kB again
 $s->query_safe('SET function_cache_max_size = 0');
 my $evict_before_disable = $s->query_safe('SELECT funccache_evictions FROM pg_cache_stats()');
-for my $i (0 .. 20)
+for my $i (0 .. 29)
 {
 	$s->query_safe("SELECT fc_pl_$i(1)");
 }
-my $evict_after_disable = $s->query_safe('SELECT funccache_evictions FROM pg_cache_stats()');
+my ($unlimited_bytes, $evict_after_disable) = split(/\|/,
+	$s->query_safe('SELECT funccache_bytes, funccache_evictions FROM pg_cache_stats()'));
 is($evict_after_disable, $evict_before_disable,
 	'setting function_cache_max_size = 0 stops evictions');
+cmp_ok($unlimited_bytes, '>', 200 * 1024,
+	"unlimited session accumulated >200kB of compiled functions ($unlimited_bytes bytes)");
 $s->quit;
 
 # ---------------------------------------------------------------------------
-# 13. PL/Python SD opt-out (run when plpython3u is installed in this build)
+# 13. PL/Python eviction opt-out (run when plpython3u is installed)
 # ---------------------------------------------------------------------------
 my $has_plpython = $node->safe_psql('postgres',
 	"SELECT count(*) FROM pg_available_extensions WHERE name = 'plpython3u'");
@@ -523,20 +648,36 @@ if ($has_plpython)
 {
 	$node->safe_psql('postgres', q{
 		CREATE EXTENSION plpython3u;
-		CREATE FUNCTION fc_py_sd() RETURNS int LANGUAGE plpython3u AS $$
+		CREATE FUNCTION fc_py_state() RETURNS text LANGUAGE plpython3u AS $$
 			SD['n'] = SD.get('n', 0) + 1
-			return SD['n']
+			globals()['g'] = globals().get('g', 0) + 1
+			return f"{SD['n']}:{globals()['g']}"
 		$$;
 	});
 	$s = $node->background_psql('postgres');
 	$s->query_safe("SET function_cache_max_size = '64kB'");
-	is($s->query_safe('SELECT fc_py_sd()'), '1', 'PL/Python SD initial call');
+	is($s->query_safe('SELECT fc_py_state()'), '1:1',
+		'PL/Python initial call populates SD and per-procedure globals');
+	my ($py_entries, $py_compiles) = split(/\|/,
+		$s->query_safe('SELECT funccache_entries, funccache_compiles FROM pg_cache_stats()'));
+	is($py_entries, 0,
+		'PL/Python entry is not tracked in evictable function cache');
+	is($py_compiles, 1,
+		'PL/Python compile is counted in funccache_compiles');
 	for my $i (0 .. 25)
 	{
 		$s->query_safe("SELECT fc_pl_$i(1)");
 	}
-	is($s->query_safe('SELECT fc_py_sd()'), '2',
-		'PL/Python SD state preserved across function_cache_max_size evictions');
+	my ($compiles_before, $evictions_before) = split(/\|/,
+		$s->query_safe('SELECT funccache_compiles, funccache_evictions FROM pg_cache_stats()'));
+	cmp_ok($evictions_before, '>', 0,
+		'PL/pgSQL churn triggered evictions while PL/Python entry was live');
+	is($s->query_safe('SELECT fc_py_state()'), '2:2',
+		'PL/Python SD and per-procedure globals preserved across evictions');
+	my $compiles_after =
+		$s->query_safe('SELECT funccache_compiles FROM pg_cache_stats()');
+	is($compiles_after, $compiles_before,
+		'PL/Python function was not evicted or recompiled');
 	$s->quit;
 }
 

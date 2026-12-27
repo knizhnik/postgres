@@ -135,6 +135,7 @@ typedef struct SQLFunctionHashEntry
 	bool		raw_source;		/* true if source_list contains RawStmts */
 
 	List	   *plansource_list;	/* CachedPlanSources for fn's queries */
+	Size		plans_memsize;	/* sum of plansource memory sizes */
 
 	MemoryContext pcontext;		/* memory context holding source_list */
 	MemoryContext hcontext;		/* memory context holding all else */
@@ -211,6 +212,7 @@ static void sql_compile_callback(FunctionCallInfo fcinfo,
 								 CachedFunction *cfunc,
 								 bool forValidator);
 static void sql_delete_callback(CachedFunction *cfunc);
+static Size sql_plansource_memsize(CachedPlanSource *ps);
 static Size sql_size_callback(CachedFunction *cfunc);
 static void sql_postrewrite_callback(List *querytree_list, void *arg);
 static void postquel_start(execution_state *es, SQLFunctionCachePtr fcache);
@@ -621,7 +623,8 @@ init_sql_fcache(FunctionCallInfo fcinfo, bool lazyEvalOK)
 		{
 			Assert(fcache->func->cfunc.use_count > 0);
 			fcache->func->cfunc.use_count--;
-			if (fcache->func->cfunc.use_count == 0)
+			if (unlikely(function_cache_max_size > 0) &&
+				fcache->func->cfunc.use_count == 0)
 				cached_function_notify_unused();
 		}
 		fcache->func = func;
@@ -699,13 +702,20 @@ init_execution_state(SQLFunctionCachePtr fcache)
 	 * cowner here is mostly paranoia, but this way we needn't assume that
 	 * CurrentResourceOwner will be the same when ShutdownSQLFunction runs.)
 	 */
-	fcache->cowner = CurrentResourceOwner;
-	fcache->cplan = GetCachedPlan(plansource,
-								  fcache->paramLI,
-								  fcache->cowner,
-								  NULL);
-	if (unlikely(function_cache_max_size > 0))
-		cached_function_refresh_size(&fcache->func->cfunc);
+	{
+		CachedPlan *prev_gplan = plansource->gplan;
+		MemoryContext prev_qctx = plansource->query_context;
+
+		fcache->cowner = CurrentResourceOwner;
+		fcache->cplan = GetCachedPlan(plansource,
+									  fcache->paramLI,
+									  fcache->cowner,
+									  NULL);
+		if (unlikely(function_cache_max_size > 0) &&
+			(plansource->gplan != prev_gplan ||
+			 plansource->query_context != prev_qctx))
+			cached_function_refresh_size(&fcache->func->cfunc);
+	}
 
 	/*
 	 * If necessary, make esarray[] bigger to hold the needed state.
@@ -1032,7 +1042,15 @@ prepare_next_query(SQLFunctionHashEntry *func)
 		func->pcontext = NULL;
 	}
 
-	cached_function_refresh_size(&func->cfunc);
+	if (unlikely(function_cache_max_size > 0))
+	{
+		Size		total = sizeof(SQLFunctionHashEntry);
+
+		func->plans_memsize += sql_plansource_memsize(plansource);
+		if (func->hcontext)
+			total += MemoryContextMemAllocated(func->hcontext, true);
+		cached_function_set_size(&func->cfunc, total + func->plans_memsize);
+	}
 }
 
 /*
@@ -1242,17 +1260,33 @@ sql_delete_callback(CachedFunction *cfunc)
 	func->hcontext = NULL;
 }
 
+static Size
+sql_plansource_memsize(CachedPlanSource *ps)
+{
+	Size		sz = 0;
+
+	if (ps->context)
+		sz += MemoryContextMemAllocated(ps->context, true);
+	if (ps->gplan && ps->gplan->context)
+		sz += MemoryContextMemAllocated(ps->gplan->context, true);
+
+	return sz;
+}
+
 /*
  * Size callback for funccache.c.
  *
  * Returns the memory owned by this SQLFunctionHashEntry: its header,
  * hcontext (which includes pcontext as a child while present), and each
- * CachedPlanSource's context and generic plan context.
+ * CachedPlanSource's context and generic plan context.  Also resyncs
+ * func->plans_memsize so incremental updates in prepare_next_query() stay
+ * drift-free.
  */
 static Size
 sql_size_callback(CachedFunction *cfunc)
 {
 	SQLFunctionHashEntry *func = (SQLFunctionHashEntry *) cfunc;
+	Size		plans_total = 0;
 	Size		total = sizeof(SQLFunctionHashEntry);
 	ListCell   *lc;
 
@@ -1263,13 +1297,11 @@ sql_size_callback(CachedFunction *cfunc)
 	{
 		CachedPlanSource *ps = (CachedPlanSource *) lfirst(lc);
 
-		if (ps->context)
-			total += MemoryContextMemAllocated(ps->context, true);
-		if (ps->gplan && ps->gplan->context)
-			total += MemoryContextMemAllocated(ps->gplan->context, true);
+		plans_total += sql_plansource_memsize(ps);
 	}
+	func->plans_memsize = plans_total;
 
-	return total;
+	return total + plans_total;
 }
 
 /*
@@ -2059,7 +2091,8 @@ RemoveSQLFunctionCache(void *arg)
 	{
 		Assert(fcache->func->cfunc.use_count > 0);
 		fcache->func->cfunc.use_count--;
-		if (fcache->func->cfunc.use_count == 0)
+		if (unlikely(function_cache_max_size > 0) &&
+			fcache->func->cfunc.use_count == 0)
 			cached_function_notify_unused();
 		/* This should be unnecessary, but let's just be sure: */
 		fcache->func = NULL;

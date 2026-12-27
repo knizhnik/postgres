@@ -4251,7 +4251,7 @@ acl      | {postgres=arwdDxtm/postgres,foo=r/postgres}
        </para>
        <para>
         Total bytes currently accounted for evictable compiled functions
-        (PL/pgSQL and SQL functions, including their cached SPI plans) in this
+        (PL/pgSQL and SQL functions, including their cached plans) in this
         backend.
        </para></entry>
       </row>
@@ -4271,7 +4271,9 @@ acl      | {postgres=arwdDxtm/postgres,foo=r/postgres}
         <structfield>funccache_compiles</structfield> <type>bigint</type>
        </para>
        <para>
-        Total function compilations performed by this backend since startup.
+        Total compilations performed through this backend's function cache
+        since startup (including non-evictable languages such as PL/Python
+        and validator compiles).
        </para></entry>
       </row>
 

@@ -4260,11 +4260,19 @@ exec_prepare_plan(PLpgSQL_execstate *estate,
 	SPI_keepplan(plan);
 	expr->plan = plan;
 
+	/*
+	 * Account for the newly saved plan before exec_simple_check_plan(), which
+	 * can throw a planner error while leaving expr->plan installed.
+	 */
+	if (unlikely(function_cache_max_size > 0))
+		plpgsql_update_expr_memsize(estate, expr);
+
 	/* Check to see if it's a simple expression */
 	exec_simple_check_plan(estate, expr);
 
-	/* Update function cache memory accounting */
-	plpgsql_update_expr_memsize(estate, expr);
+	/* Update accounting if exec_simple_check_plan() attached a generic plan */
+	if (unlikely(function_cache_max_size > 0))
+		plpgsql_update_expr_memsize(estate, expr);
 }
 
 /*

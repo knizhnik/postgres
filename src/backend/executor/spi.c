@@ -1049,7 +1049,7 @@ SPI_freeplan(SPIPlanPtr plan)
 /*
  * Estimate total allocated memory owned by a saved SPI plan, including its
  * plan context, CachedPlanSource contexts (with query trees), and generic
- * CachedPlan contexts.
+ * CachedPlan contexts.  Returns 0 for NULL, invalid, or one-shot plans.
  */
 Size
 SPI_plan_memsize(SPIPlanPtr plan)
@@ -1057,7 +1057,8 @@ SPI_plan_memsize(SPIPlanPtr plan)
 	Size		total;
 	ListCell   *lc;
 
-	if (plan == NULL || plan->magic != _SPI_PLAN_MAGIC)
+	if (plan == NULL || plan->magic != _SPI_PLAN_MAGIC ||
+		plan->oneshot || plan->plancxt == NULL)
 		return 0;
 
 	total = MemoryContextMemAllocated(plan->plancxt, true);
@@ -1066,8 +1067,10 @@ SPI_plan_memsize(SPIPlanPtr plan)
 	{
 		CachedPlanSource *plansource = (CachedPlanSource *) lfirst(lc);
 
-		total += MemoryContextMemAllocated(plansource->context, true);
-		if (plansource->gplan != NULL)
+		if (!plansource->is_oneshot && plansource->context != NULL)
+			total += MemoryContextMemAllocated(plansource->context, true);
+		if (plansource->gplan != NULL && !plansource->gplan->is_oneshot &&
+			plansource->gplan->context != NULL)
 			total += MemoryContextMemAllocated(plansource->gplan->context, true);
 	}
 

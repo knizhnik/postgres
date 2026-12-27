@@ -759,9 +759,9 @@ plpgsql_free_function_memory(PLpgSQL_function *func)
 	func->action = NULL;
 
 	/*
-	 * And finally, release all memory except the PLpgSQL_function struct
-	 * itself (which has to be kept around because there may be multiple
-	 * fn_extra pointers to it).
+	 * And finally, release all subsidiary memory.  The PLpgSQL_function
+	 * struct itself is managed by funccache.c and freed once no fn_extra
+	 * links (link_count == 0) reference it.
 	 */
 	if (func->fn_cxt)
 		MemoryContextDelete(func->fn_cxt);

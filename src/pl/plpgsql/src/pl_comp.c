@@ -129,7 +129,7 @@ PLpgSQL_function *
 plpgsql_compile(FunctionCallInfo fcinfo, bool forValidator)
 {
 	PLpgSQL_fn_extra *link = (PLpgSQL_fn_extra *) fcinfo->flinfo->fn_extra;
-	PLpgSQL_function *prev = link ? link->func : NULL;
+	PLpgSQL_function *prev = (!forValidator && link) ? link->func : NULL;
 	PLpgSQL_function *function;
 
 	/*

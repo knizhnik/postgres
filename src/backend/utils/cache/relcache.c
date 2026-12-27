@@ -3433,8 +3433,8 @@ RelCacheGetLimitStats(uint64 *bytes, int64 *nentries, uint64 *builds,
 }
 
 /*
- * pg_cache_stats - SQL-callable report of catcache, relcache, and shared L2
- * cache sizes and hit/miss/eviction counters.
+ * pg_cache_stats - SQL-callable report of catcache, relcache, function cache,
+ * and shared L2 cache sizes and hit/miss/eviction counters.
  */
 Datum
 pg_cache_stats(PG_FUNCTION_ARGS)

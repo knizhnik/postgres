@@ -284,7 +284,7 @@ plpgsql_call_handler(PG_FUNCTION_ARGS)
 	{
 		/* Decrement use-count, restore cur_estate */
 		func->cfunc.use_count--;
-		if (func->cfunc.use_count == 0)
+		if (unlikely(function_cache_max_size > 0) && func->cfunc.use_count == 0)
 			cached_function_notify_unused();
 		func->cur_estate = save_cur_estate;
 
