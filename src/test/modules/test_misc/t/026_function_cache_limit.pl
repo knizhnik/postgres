@@ -474,7 +474,7 @@ $s->quit;
 # Path D (at default function_cache_max_size = 0): failed recompile while
 # long-lived TypeCacheEntry fn_extra links exist must preserve link_count across
 # the in-place header reuse and recover cleanly once a valid body is restored.
-$s = $node->background_psql('postgres');
+$s = $node->background_psql('postgres', on_error_stop => 0);
 is($s->query_safe("SELECT '[1,10]'::fc_pl_rng1 @> 5"), 't',
 	'Path D: fc_pl_rng1 link populated at limit 0');
 is($s->query_safe("SELECT '[1,10]'::fc_pl_rng2 @> 5"), 't',
@@ -485,19 +485,25 @@ SET check_function_bodies = off;
 CREATE OR REPLACE FUNCTION fc_pl_cmp(a int4, b int4) RETURNS int4
   LANGUAGE plpgsql IMMUTABLE AS $$
 BEGIN
-  RETURN nonexistent_var_for_failed_recompile;
+  INVALID SYNTAX FOR FAILED RECOMPILE;
 END;
 $$;
 });
 my ($out, $err) = $s->query("SELECT '[1,10]'::fc_pl_rng1 @> 5");
 is($err, 1, 'Path D: fc_pl_rng1 fails cleanly on broken body');
-is($out, '', 'Path D: fc_pl_rng1 returns no output on compile error');
+like($s->{stderr}, qr/syntax error/,
+	'Path D: fc_pl_rng1 reports PL/pgSQL compile error');
+$s->{stderr} = '';
 ($out, $err) = $s->query("SELECT '[1,10]'::fc_pl_rng2 @> 5");
 is($err, 1, 'Path D: fc_pl_rng2 fails cleanly on broken body');
-is($out, '', 'Path D: fc_pl_rng2 returns no output on compile error');
+like($s->{stderr}, qr/syntax error/,
+	'Path D: fc_pl_rng2 reports PL/pgSQL compile error');
+$s->{stderr} = '';
 ($out, $err) = $s->query("SELECT fc_pl_cmp(1, 2)");
 is($err, 1, 'Path D: direct call fails cleanly on broken body');
-is($out, '', 'Path D: direct call returns no output on compile error');
+like($s->{stderr}, qr/syntax error/,
+	'Path D: direct call reports PL/pgSQL compile error');
+$s->{stderr} = '';
 $node->safe_psql(
 	'postgres', q{
 CREATE OR REPLACE FUNCTION fc_pl_cmp(a int4, b int4) RETURNS int4
