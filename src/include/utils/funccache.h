@@ -141,7 +141,10 @@ typedef struct CachedFunction
 	/* this field changes when the function is used: */
 	uint64		use_count;
 
-	/* number of fn_extra link structs referencing this struct */
+	/*
+	 * number of cached_function_ref_link() references (fn_extra pointers kept
+	 * without holding use_count, e.g. PL/pgSQL)
+	 */
 	uint64		link_count;
 
 	/* bookkeeping for function_cache_max_size; managed by funccache.c only */
@@ -161,8 +164,11 @@ extern CachedFunction *cached_function_compile(FunctionCallInfo fcinfo,
 											   bool forValidator);
 /*
  * Reference tracking for callers that store a CachedFunction pointer in
- * fn_extra without keeping use_count > 0 across calls.  When scallback != NULL,
- * evicted structs are pfree()'d as soon as use_count == 0 && link_count == 0.
+ * fn_extra without keeping use_count > 0 across calls.  An unhashed struct
+ * whose storage has been released (evicted, superseded after a pg_proc change,
+ * or left empty by a failed recompile) is pfree()'d as soon as
+ * use_count == 0 && link_count == 0, regardless of scallback or
+ * function_cache_max_size.
  */
 extern void cached_function_ref_link(CachedFunction *function);
 extern void cached_function_unref_link(CachedFunction *function);

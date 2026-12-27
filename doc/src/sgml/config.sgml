@@ -2201,7 +2201,10 @@ include_dir 'conf.d'
         When it is exceeded, compiled functions that are not currently in use
         are evicted using a clock sweep and are recompiled when called again.
         Functions used in the current transaction are kept until it ends, so a
-        single transaction can exceed the limit.
+        single transaction can exceed the limit.  Functions currently in use
+        (or pinned by long-lived caches) still count toward the limit; if they
+        alone exceed it, all other idle functions will be evicted at
+        transaction end.
         When <xref linkend="guc-plan-cache-max-size"/> is also set, a
         function's cached plans count toward both limits;
         <varname>plan_cache_max_size</varname> may discard generic plans and

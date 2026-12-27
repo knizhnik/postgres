@@ -471,6 +471,56 @@ is($s->query_safe("SELECT '[1,10]'::fc_pl_rng2 @> 7"), 't',
 	'fc_pl_rng2 sees CREATE OR REPLACE on long-lived typcache FmgrInfo');
 $s->quit;
 
+# Path D (at default function_cache_max_size = 0): failed recompile while
+# long-lived TypeCacheEntry fn_extra links exist must preserve link_count across
+# the in-place header reuse and recover cleanly once a valid body is restored.
+$s = $node->background_psql('postgres');
+is($s->query_safe("SELECT '[1,10]'::fc_pl_rng1 @> 5"), 't',
+	'Path D: fc_pl_rng1 link populated at limit 0');
+is($s->query_safe("SELECT '[1,10]'::fc_pl_rng2 @> 5"), 't',
+	'Path D: fc_pl_rng2 link populated at limit 0');
+$node->safe_psql(
+	'postgres', q{
+SET check_function_bodies = off;
+CREATE OR REPLACE FUNCTION fc_pl_cmp(a int4, b int4) RETURNS int4
+  LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  RETURN nonexistent_var_for_failed_recompile;
+END;
+$$;
+});
+my $err_out = '';
+is($s->query("SELECT '[1,10]'::fc_pl_rng1 @> 5", \$err_out), '',
+	'Path D: fc_pl_rng1 fails cleanly on broken body');
+like($err_out, qr/nonexistent_var_for_failed_recompile/,
+	'Path D: fc_pl_rng1 reports compile error');
+$err_out = '';
+is($s->query("SELECT '[1,10]'::fc_pl_rng2 @> 5", \$err_out), '',
+	'Path D: fc_pl_rng2 fails cleanly on broken body');
+like($err_out, qr/nonexistent_var_for_failed_recompile/,
+	'Path D: fc_pl_rng2 reports compile error');
+$err_out = '';
+is($s->query("SELECT fc_pl_cmp(1, 2)", \$err_out), '',
+	'Path D: direct call fails cleanly on broken body');
+like($err_out, qr/nonexistent_var_for_failed_recompile/,
+	'Path D: direct call reports compile error');
+$node->safe_psql(
+	'postgres', q{
+CREATE OR REPLACE FUNCTION fc_pl_cmp(a int4, b int4) RETURNS int4
+  LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  RETURN CASE WHEN a < b THEN -1 WHEN a > b THEN 1 ELSE 0 END;
+END;
+$$;
+});
+is($s->query_safe("SELECT '[1,10]'::fc_pl_rng1 @> 5"), 't',
+	'Path D: fc_pl_rng1 recovers after restoring valid body');
+is($s->query_safe("SELECT '[1,10]'::fc_pl_rng2 @> 5"), 't',
+	'Path D: fc_pl_rng2 recovers after restoring valid body');
+is($s->query_safe("SELECT fc_pl_cmp(1, 2)"), '-1',
+	'Path D: direct call recovers after restoring valid body');
+$s->quit;
+
 # ---------------------------------------------------------------------------
 # 9. Aborted transaction (CleanupTransaction -> AtEOXact_FuncCache)
 # ---------------------------------------------------------------------------

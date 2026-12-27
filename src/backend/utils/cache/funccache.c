@@ -537,7 +537,10 @@ delete_function(CachedFunction *func)
 	cfunc_clock_delete(func);
 	cfunc_hashtable_delete(func);
 
-	/* invalidate pg_proc match fields so any fn_extra holder recompiles */
+	/*
+	 * invalidate pg_proc match fields so any fn_extra holder revalidates
+	 * (adopts a replacement from the hash table, or recompiles)
+	 */
 	func->fn_xmin = InvalidTransactionId;
 	ItemPointerSetInvalid(&func->fn_tid);
 	func->scallback = NULL;
