@@ -570,7 +570,7 @@ cfunc_evict_one(CachedFunction *func)
 /*
  * FuncCacheEvictSome
  *		Shrink the function cache below function_cache_max_size using a CLOCK
- *		sweep with a capped per-transaction access counter.
+ *		sweep with a capped count of transactions that accessed each entry.
  *
  * Only idle, evictable entries not touched in the current transaction (except
  * at transaction end, after funccache_tick has advanced) are eligible.
@@ -690,11 +690,13 @@ cached_function_ref_link(CachedFunction *function)
 }
 
 /*
- * Release an fn_extra link pointing to function.  If the entry has already
- * been evicted and has no active executions or remaining links, free its
- * CachedFunction header now.  The dcallback == NULL guard avoids freeing an
- * entry that was invalidated by pg_proc replacement while use_count > 0 and
- * intentionally left without running dcallback.
+ * Release an fn_extra link pointing to function.  If the entry is no longer in
+ * the hash table and its storage has been released (evicted, superseded after
+ * a pg_proc change, or left empty by a failed recompile), and it has no active
+ * executions or remaining links, free its CachedFunction header now.  The
+ * dcallback == NULL guard avoids freeing an entry that was invalidated by
+ * pg_proc replacement while use_count > 0 and intentionally left without
+ * running dcallback.
  */
 void
 cached_function_unref_link(CachedFunction *function)

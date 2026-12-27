@@ -147,8 +147,8 @@ typedef struct CachedFunction
 	/* bookkeeping for function_cache_max_size; managed by funccache.c only */
 	dlist_node	clock_node;
 	Size		fn_memsize;
-	uint32		fn_cache_tick;
-	uint8		fn_cache_count;
+	uint32		fn_cache_tick;	/* funccache_tick of last access */
+	uint8		fn_cache_count; /* capped count of accessing transactions (0..3) */
 } CachedFunction;
 
 extern CachedFunction *cached_function_compile(FunctionCallInfo fcinfo,
