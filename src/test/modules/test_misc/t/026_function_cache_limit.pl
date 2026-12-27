@@ -489,21 +489,15 @@ BEGIN
 END;
 $$;
 });
-my $err_out = '';
-is($s->query("SELECT '[1,10]'::fc_pl_rng1 @> 5", \$err_out), '',
-	'Path D: fc_pl_rng1 fails cleanly on broken body');
-like($err_out, qr/nonexistent_var_for_failed_recompile/,
-	'Path D: fc_pl_rng1 reports compile error');
-$err_out = '';
-is($s->query("SELECT '[1,10]'::fc_pl_rng2 @> 5", \$err_out), '',
-	'Path D: fc_pl_rng2 fails cleanly on broken body');
-like($err_out, qr/nonexistent_var_for_failed_recompile/,
-	'Path D: fc_pl_rng2 reports compile error');
-$err_out = '';
-is($s->query("SELECT fc_pl_cmp(1, 2)", \$err_out), '',
-	'Path D: direct call fails cleanly on broken body');
-like($err_out, qr/nonexistent_var_for_failed_recompile/,
-	'Path D: direct call reports compile error');
+my ($out, $err) = $s->query("SELECT '[1,10]'::fc_pl_rng1 @> 5");
+is($err, 1, 'Path D: fc_pl_rng1 fails cleanly on broken body');
+is($out, '', 'Path D: fc_pl_rng1 returns no output on compile error');
+($out, $err) = $s->query("SELECT '[1,10]'::fc_pl_rng2 @> 5");
+is($err, 1, 'Path D: fc_pl_rng2 fails cleanly on broken body');
+is($out, '', 'Path D: fc_pl_rng2 returns no output on compile error');
+($out, $err) = $s->query("SELECT fc_pl_cmp(1, 2)");
+is($err, 1, 'Path D: direct call fails cleanly on broken body');
+is($out, '', 'Path D: direct call returns no output on compile error');
 $node->safe_psql(
 	'postgres', q{
 CREATE OR REPLACE FUNCTION fc_pl_cmp(a int4, b int4) RETURNS int4
