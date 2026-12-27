@@ -23,7 +23,9 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_type.h"
+#include "common/cryptohash.h"
 #include "common/hashfn.h"
+#include "common/sha2.h"
 #include "miscadmin.h"
 #include "nodes/flatcopy.h"
 #include "nodes/nodeFuncs.h"
@@ -72,6 +74,8 @@ StaticAssertDecl(SHCACHE_PLAN_EPOCH_BUCKETS % 64 == 0,
 				 "dependency bitmap holds whole words");
 StaticAssertDecl(sizeof(SharedPlanDep) == MAXALIGN(sizeof(SharedPlanDep)),
 				 "SharedPlanDep must be MAXALIGN'd");
+StaticAssertDecl(sizeof(((CachedPlanSource *) 0)->query_hash) == PG_SHA256_DIGEST_LENGTH,
+				 "query_hash must hold a SHA-256 digest");
 
 /*
  * Fingerprint the analyzed and rewritten query tree.
@@ -88,22 +92,46 @@ StaticAssertDecl(sizeof(SharedPlanDep) == MAXALIGN(sizeof(SharedPlanDep)),
 static void
 SharedPlanQueryHash(CachedPlanSource *plansource)
 {
+	pg_cryptohash_ctx *ctx;
 	char	   *str;
-	int			len;
+	Size		len;
 
 	if (plansource->has_query_hash)
 		return;
 
 	str = nodeToString(plansource->query_list);
-	len = (int) strlen(str);
-	plansource->query_hash[0] =
-		hash_bytes_extended((const unsigned char *) str, len, 0);
-	plansource->query_hash[1] =
-		hash_bytes_extended((const unsigned char *) str, len, 1);
+	len = strlen(str);
+	ctx = pg_cryptohash_create(PG_SHA256);
+	if (ctx == NULL || pg_cryptohash_init(ctx) < 0 ||
+		pg_cryptohash_update(ctx, (const uint8 *) str, len) < 0)
+	{
+		pg_cryptohash_free(ctx);
+		pfree(str);
+		elog(ERROR, "could not hash query tree");
+	}
+
 	/* nodeToString() omits queryId, which restored plans carry */
 	foreach_node(Query, query, plansource->query_list)
-		plansource->query_hash[0] = hash_combine64(plansource->query_hash[0],
-												   (uint64) query->queryId);
+	{
+		uint64		qid = (uint64) query->queryId;
+
+		if (pg_cryptohash_update(ctx, (const uint8 *) &qid, sizeof(qid)) < 0)
+		{
+			pg_cryptohash_free(ctx);
+			pfree(str);
+			elog(ERROR, "could not hash query tree");
+		}
+	}
+
+	if (pg_cryptohash_final(ctx, plansource->query_hash,
+							sizeof(plansource->query_hash)) < 0)
+	{
+		pg_cryptohash_free(ctx);
+		pfree(str);
+		elog(ERROR, "could not finalize query tree hash");
+	}
+
+	pg_cryptohash_free(ctx);
 	plansource->has_query_hash = true;
 	pfree(str);
 }
@@ -471,15 +499,17 @@ SharedPlanAdoptStmtLocations(CachedPlanSource *plansource, List *stmt_list)
 }
 
 /*
- * Attempt to restore a generic CachedPlan from an SHCACHE_FOUND payload.
- * Returns a valid, executor-locked CachedPlan on success (after calling
- * SharedCacheConfirmHitInstall), or NULL on stale/race failure.
- * *stale_deps_out is set when the entry's dependencies have changed, so the
- * caller should delete it.
+ * Attempt to restore a generic CachedPlan from an SHCACHE_FOUND payload
+ * allocated directly in plan_context.  Takes ownership of plan_context
+ * (deleting it on error or rejection).  Returns a valid, executor-locked
+ * CachedPlan on success (after calling SharedCacheConfirmHitInstall), or NULL
+ * on stale/race failure.  *stale_deps_out is set when the entry's dependencies
+ * have changed, so the caller should delete it.
  */
 CachedPlan *
 RestoreSharedPlan(CachedPlanSource *plansource,
-				  const void *payload, Size payload_len,
+				  MemoryContext plan_context,
+				  void *payload, Size payload_len,
 				  const ShCacheLoadHandle *handle,
 				  bool expect_evicted_meta,
 				  double *generic_cost_out,
@@ -487,9 +517,8 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 {
 	const SharedPlanPayloadHeader *hdr;
 	const SharedPlanDep *deps;
-	const FlatNodeImage *flat_img;
+	FlatNodeImage *flat_img;
 	Size		deps_bytes;
-	MemoryContext plan_context;
 	MemoryContext oldcxt = CurrentMemoryContext;
 	List	   *plist;
 	CachedPlan *plan = NULL;
@@ -499,12 +528,14 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 	if (payload_len < sizeof(SharedPlanPayloadHeader))
 	{
 		SharedCacheRejectHitInstall(handle);
+		MemoryContextDelete(plan_context);
 		return NULL;
 	}
 	hdr = (const SharedPlanPayloadHeader *) payload;
 	if (hdr->magic != SHARED_PLAN_PAYLOAD_MAGIC || hdr->ndep > SHCACHE_PLAN_EPOCH_BUCKETS)
 	{
 		SharedCacheRejectHitInstall(handle);
+		MemoryContextDelete(plan_context);
 		return NULL;
 	}
 
@@ -512,17 +543,19 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 	if (sizeof(SharedPlanPayloadHeader) + deps_bytes + (Size) hdr->flat_len != payload_len)
 	{
 		SharedCacheRejectHitInstall(handle);
+		MemoryContextDelete(plan_context);
 		return NULL;
 	}
 
 	deps = (const SharedPlanDep *) ((const char *) payload + sizeof(SharedPlanPayloadHeader));
-	flat_img = (const FlatNodeImage *) ((const char *) deps + deps_bytes);
+	flat_img = (FlatNodeImage *) ((char *) payload + sizeof(SharedPlanPayloadHeader) + deps_bytes);
 
 	for (uint16 i = 0; i < hdr->ndep; i++)
 	{
 		if (deps[i].bucket >= SHCACHE_PLAN_EPOCH_BUCKETS)
 		{
 			SharedCacheRejectHitInstall(handle);
+			MemoryContextDelete(plan_context);
 			return NULL;
 		}
 	}
@@ -530,18 +563,16 @@ RestoreSharedPlan(CachedPlanSource *plansource,
 	{
 		SharedCacheRejectHitInstall(handle);
 		*stale_deps_out = true;
+		MemoryContextDelete(plan_context);
 		return NULL;
 	}
 
-	plan_context = AllocSetContextCreate(CurrentMemoryContext,
-										 "CachedPlan",
-										 ALLOCSET_START_SMALL_SIZES);
 	MemoryContextCopyAndSetIdentifier(plan_context, plansource->query_string);
 
 	/* Do not return from inside PG_TRY: it would leave the handler installed */
 	PG_TRY();
 	{
-		plist = (List *) FlatNodeRestore(flat_img, hdr->flat_len, plan_context);
+		plist = (List *) FlatNodeRestoreInPlace(flat_img, hdr->flat_len);
 		if (plist == NULL)
 			SharedCacheRejectHitInstall(handle);
 		else

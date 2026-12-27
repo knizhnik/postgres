@@ -150,6 +150,16 @@ extern ShCacheLookupResult SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 														void **data_out,
 														Size *len_out,
 														ShCacheLoadHandle *handle);
+extern ShCacheLookupResult SharedCacheLookupOrBeginLoadInContext(ShCacheKind kind,
+																 Oid db_id,
+																 int16 cache_id,
+																 uint32 obj_hash,
+																 const void *key_bytes,
+																 uint16 key_len,
+																 MemoryContext hit_cxt,
+																 void **data_out,
+																 Size *len_out,
+																 ShCacheLoadHandle *handle);
 
 extern bool SharedCacheConfirmHitInstall(const ShCacheLoadHandle *handle);
 extern void SharedCacheRejectHitInstall(const ShCacheLoadHandle *handle);

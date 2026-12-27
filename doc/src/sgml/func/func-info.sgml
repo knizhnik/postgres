@@ -4224,6 +4224,26 @@ acl      | {postgres=arwdDxtm/postgres,foo=r/postgres}
         Total shared invalidation messages processed by the shared cache.
        </para></entry>
       </row>
+
+      <row>
+       <entry role="catalog_table_entry"><para role="column_definition">
+        <structfield>shcache_plan_hits</structfield> <type>bigint</type>
+       </para>
+       <para>
+        Total generic plan lookups served from the shared cache across all
+        backends when <xref linkend="guc-shared-plan-cache"/> is enabled.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry role="catalog_table_entry"><para role="column_definition">
+        <structfield>shcache_plan_misses</structfield> <type>bigint</type>
+       </para>
+       <para>
+        Total generic plan lookups that missed in the shared cache across all
+        backends when <xref linkend="guc-shared-plan-cache"/> is enabled.
+       </para></entry>
+      </row>
      </tbody>
     </tgroup>
    </table>

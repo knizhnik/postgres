@@ -16,6 +16,7 @@
 #define PLANCACHE_H
 
 #include "access/tupdesc.h"
+#include "common/sha2.h"
 #include "lib/ilist.h"
 #include "nodes/params.h"
 #include "tcop/cmdtag.h"
@@ -172,8 +173,8 @@ typedef struct CachedPlanSource
 	struct EvictedRelLock *planner_locks;
 	int			nplanner_locks;
 	bool		has_planner_locks;
-	/* fingerprint of query_list, computed when first needed for sharing */
-	uint64		query_hash[2];
+	/* SHA-256 fingerprint of query_list, computed when first needed for sharing */
+	uint8		query_hash[PG_SHA256_DIGEST_LENGTH];
 	bool		has_query_hash;
 } CachedPlanSource;
 

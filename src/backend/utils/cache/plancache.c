@@ -1990,32 +1990,38 @@ TryLockedGenericPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 							&key_buf, &key_len, &key_hash))
 		return NULL;
 
-	sh_res = SharedCacheLookupOrBeginLoad(SHCACHE_KIND_PLAN,
-										  MyDatabaseId, 0,
-										  key_hash,
-										  key_buf, key_len,
-										  &sh_payload,
-										  &sh_payload_len,
-										  &sh_handle);
-	if (sh_res == SHCACHE_FOUND)
 	{
-		plan = RestoreSharedPlan(plansource, sh_payload, sh_payload_len,
-								 &sh_handle, true,
-								 &sh_generic_cost, &stale_deps);
-		pfree(sh_payload);
-		if (plan == NULL && stale_deps)
-			SharedCacheInvalidateKey(SHCACHE_KIND_PLAN,
-									 MyDatabaseId, 0,
-									 key_hash, key_buf, key_len);
-	}
-	else if (sh_res == SHCACHE_MISS_LOAD)
-	{
-		SharedCacheAbortLoad(&sh_handle);
-		plan = NULL;
-	}
-	else
-	{
-		plan = NULL;
+		MemoryContext plan_context;
+
+		plan_context = AllocSetContextCreate(CurrentMemoryContext,
+											 "CachedPlan",
+											 ALLOCSET_START_SMALL_SIZES);
+		sh_res = SharedCacheLookupOrBeginLoadInContext(SHCACHE_KIND_PLAN,
+													   MyDatabaseId, 0,
+													   key_hash,
+													   key_buf, key_len,
+													   plan_context,
+													   &sh_payload,
+													   &sh_payload_len,
+													   &sh_handle);
+		if (sh_res == SHCACHE_FOUND)
+		{
+			plan = RestoreSharedPlan(plansource, plan_context,
+									 sh_payload, sh_payload_len,
+									 &sh_handle, true,
+									 &sh_generic_cost, &stale_deps);
+			if (plan == NULL && stale_deps)
+				SharedCacheInvalidateKey(SHCACHE_KIND_PLAN,
+										 MyDatabaseId, 0,
+										 key_hash, key_buf, key_len);
+		}
+		else
+		{
+			MemoryContextDelete(plan_context);
+			if (sh_res == SHCACHE_MISS_LOAD)
+				SharedCacheAbortLoad(&sh_handle);
+			plan = NULL;
+		}
 	}
 
 	if (key_buf != key_stack)
@@ -2213,22 +2219,28 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 				Size		sh_payload_len = 0;
 				ShCacheLookupResult sh_res;
 
-				sh_res = SharedCacheLookupOrBeginLoad(SHCACHE_KIND_PLAN,
-													  MyDatabaseId, 0,
-													  key_hash,
-													  key_buf, key_len,
-													  &sh_payload,
-													  &sh_payload_len,
-													  &sh_handle);
+				MemoryContext plan_context;
+
+				plan_context = AllocSetContextCreate(CurrentMemoryContext,
+													 "CachedPlan",
+													 ALLOCSET_START_SMALL_SIZES);
+				sh_res = SharedCacheLookupOrBeginLoadInContext(SHCACHE_KIND_PLAN,
+															   MyDatabaseId, 0,
+															   key_hash,
+															   key_buf, key_len,
+															   plan_context,
+															   &sh_payload,
+															   &sh_payload_len,
+															   &sh_handle);
 				if (sh_res == SHCACHE_FOUND)
 				{
 					bool		stale_deps = false;
 
-					plan = RestoreSharedPlan(plansource, sh_payload, sh_payload_len,
+					plan = RestoreSharedPlan(plansource, plan_context,
+											 sh_payload, sh_payload_len,
 											 &sh_handle, false,
 											 &sh_generic_cost,
 											 &stale_deps);
-					pfree(sh_payload);
 					if (plan != NULL)
 					{
 						sh_hit = true;
@@ -2265,9 +2277,11 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 						}
 					}
 				}
-				else if (sh_res == SHCACHE_MISS_LOAD)
+				else
 				{
-					sh_need_publish = true;
+					MemoryContextDelete(plan_context);
+					if (sh_res == SHCACHE_MISS_LOAD)
+						sh_need_publish = true;
 				}
 
 				if (key_buf != key_stack)

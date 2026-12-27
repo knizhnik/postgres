@@ -1946,17 +1946,19 @@ ShCacheEntryMatches(const ShCacheEntry *e,
 /*
  * Probe L2 for an entry; on miss, optionally register a LOADING stub so
  * concurrent backends wait briefly rather than stampeding the system catalogs.
+ * Hit payloads are allocated in hit_cxt (or CurTransactionContext if NULL).
  */
 ShCacheLookupResult
-SharedCacheLookupOrBeginLoad(ShCacheKind kind,
-							 Oid db_id,
-							 int16 cache_id,
-							 uint32 obj_hash,
-							 const void *key_bytes,
-							 uint16 key_len,
-							 void **data_out,
-							 Size *len_out,
-							 ShCacheLoadHandle *handle)
+SharedCacheLookupOrBeginLoadInContext(ShCacheKind kind,
+									  Oid db_id,
+									  int16 cache_id,
+									  uint32 obj_hash,
+									  const void *key_bytes,
+									  uint16 key_len,
+									  MemoryContext hit_cxt,
+									  void **data_out,
+									  Size *len_out,
+									  ShCacheLoadHandle *handle)
 {
 	uint32		bucket_hash;
 	uint32		part_idx;
@@ -1967,6 +1969,7 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 	uint64		kind_epoch;
 	bool		sleeping = false;
 	instr_time	wait_start;
+	MemoryContext alloc_cxt = hit_cxt != NULL ? hit_cxt : CurTransactionContext;
 
 	memset(handle, 0, sizeof(ShCacheLoadHandle));
 	handle->stub_dp = InvalidDsaPointer;
@@ -2019,7 +2022,7 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 					void	   *buf;
 					uint32		dlen = e->data_len;
 
-					buf = MemoryContextAllocExtended(CurTransactionContext,
+					buf = MemoryContextAllocExtended(alloc_cxt,
 													 dlen, MCXT_ALLOC_NO_OOM);
 					if (buf == NULL)
 					{
@@ -2267,7 +2270,7 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 						void	   *buf;
 						uint32		dlen = e->data_len;
 
-						buf = MemoryContextAllocExtended(CurTransactionContext,
+						buf = MemoryContextAllocExtended(alloc_cxt,
 														 dlen, MCXT_ALLOC_NO_OOM);
 						if (buf != NULL)
 						{
@@ -2345,6 +2348,23 @@ SharedCacheLookupOrBeginLoad(ShCacheKind kind,
 		INJECTION_POINT("shcache-load-started", NULL);
 
 	return SHCACHE_MISS_LOAD;
+}
+
+ShCacheLookupResult
+SharedCacheLookupOrBeginLoad(ShCacheKind kind,
+							 Oid db_id,
+							 int16 cache_id,
+							 uint32 obj_hash,
+							 const void *key_bytes,
+							 uint16 key_len,
+							 void **data_out,
+							 Size *len_out,
+							 ShCacheLoadHandle *handle)
+{
+	return SharedCacheLookupOrBeginLoadInContext(kind, db_id, cache_id,
+												 obj_hash, key_bytes, key_len,
+												 CurTransactionContext,
+												 data_out, len_out, handle);
 }
 
 /*

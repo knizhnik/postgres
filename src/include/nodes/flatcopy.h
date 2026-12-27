@@ -45,5 +45,6 @@ extern FlatNodeImage *FlatNodeSerialize(const void *root, Size max_bytes,
 										bool *stack_too_deep);
 extern void *FlatNodeRestore(const FlatNodeImage *img, Size img_len,
 							 MemoryContext target_ctx);
+extern void *FlatNodeRestoreInPlace(FlatNodeImage *img, Size img_len);
 
 #endif							/* FLATCOPY_H */

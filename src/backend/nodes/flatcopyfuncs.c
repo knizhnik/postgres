@@ -817,6 +817,41 @@ FlatNodeSerialize(const void *root, Size max_bytes, Size *out_len,
  *		Restore a FlatNodeImage into target_ctx via one allocation, one
  *		memcpy(), and a linear pointer relocation loop.
  */
+static bool
+FlatNodeValidateHeader(const FlatNodeImage *img, Size img_len)
+{
+	/* The image comes from shared memory, so check it before trusting it */
+	return img_len >= sizeof(FlatNodeImage) &&
+		img->magic == FLAT_NODE_IMAGE_MAGIC &&
+		img->data_len > 0 &&
+		img->data_len == MAXALIGN(img->data_len) &&
+		img->root_off < img->data_len &&
+		img->root_off == MAXALIGN(img->root_off) &&
+		(uint64) img_len == sizeof(FlatNodeImage) + (uint64) img->data_len +
+		(uint64) img->nrelocs * sizeof(uint32);
+}
+
+static bool
+FlatNodeApplyRelocs(char *dst, uint32 data_len,
+					const uint32 *relocs, uint32 nrelocs)
+{
+	uintptr_t	base = (uintptr_t) dst;
+
+	for (uint32 i = 0; i < nrelocs; i++)
+	{
+		uint32		off = relocs[i];
+		uintptr_t  *slot;
+
+		if (off % sizeof(uintptr_t) != 0 ||
+			(uint64) off + sizeof(uintptr_t) > data_len ||
+			*(slot = (uintptr_t *) (dst + off)) >= data_len)
+			return false;
+		*slot += base;
+	}
+
+	return true;
+}
+
 void *
 FlatNodeRestore(const FlatNodeImage *img, Size img_len,
 				MemoryContext target_ctx)
@@ -824,20 +859,10 @@ FlatNodeRestore(const FlatNodeImage *img, Size img_len,
 	char	   *dst;
 	const char *data_src;
 	const uint32 *relocs;
-	uintptr_t	base;
-	uint32		nrelocs;
 
 	Assert(img != NULL);
 
-	/* The image comes from shared memory, so check it before trusting it */
-	if (img_len < sizeof(FlatNodeImage) ||
-		img->magic != FLAT_NODE_IMAGE_MAGIC ||
-		img->data_len == 0 ||
-		img->data_len != MAXALIGN(img->data_len) ||
-		img->root_off >= img->data_len ||
-		img->root_off != MAXALIGN(img->root_off) ||
-		(uint64) img_len != sizeof(FlatNodeImage) + (uint64) img->data_len +
-		(uint64) img->nrelocs * sizeof(uint32))
+	if (!FlatNodeValidateHeader(img, img_len))
 		return NULL;
 
 	dst = (char *) MemoryContextAlloc(target_ctx, img->data_len);
@@ -846,22 +871,36 @@ FlatNodeRestore(const FlatNodeImage *img, Size img_len,
 
 	memcpy(dst, data_src, img->data_len);
 
-	base = (uintptr_t) dst;
-	nrelocs = img->nrelocs;
-	for (uint32 i = 0; i < nrelocs; i++)
+	if (!FlatNodeApplyRelocs(dst, img->data_len, relocs, img->nrelocs))
 	{
-		uint32		off = relocs[i];
-		uintptr_t  *slot;
-
-		if (off % sizeof(uintptr_t) != 0 ||
-			(uint64) off + sizeof(uintptr_t) > img->data_len ||
-			*(slot = (uintptr_t *) (dst + off)) >= img->data_len)
-		{
-			pfree(dst);
-			return NULL;
-		}
-		*slot += base;
+		pfree(dst);
+		return NULL;
 	}
+
+	return (void *) (dst + img->root_off);
+}
+
+/*
+ * Relocate a FlatNodeImage already sitting in its destination memory context
+ * without a second memcpy().  img must be MAXALIGN'd.
+ */
+void *
+FlatNodeRestoreInPlace(FlatNodeImage *img, Size img_len)
+{
+	char	   *dst;
+	const uint32 *relocs;
+
+	Assert(img != NULL);
+	Assert((uintptr_t) img == MAXALIGN((uintptr_t) img));
+
+	if (!FlatNodeValidateHeader(img, img_len))
+		return NULL;
+
+	dst = (char *) img + sizeof(FlatNodeImage);
+	relocs = (const uint32 *) (dst + img->data_len);
+
+	if (!FlatNodeApplyRelocs(dst, img->data_len, relocs, img->nrelocs))
+		return NULL;
 
 	return (void *) (dst + img->root_off);
 }
