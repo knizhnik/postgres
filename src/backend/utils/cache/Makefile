@@ -24,6 +24,7 @@ OBJS = \
 	relcache.o \
 	relfilenumbermap.o \
 	relmapper.o \
+	sharedplan.o \
 	shcache.o \
 	spccache.o \
 	syscache.o \

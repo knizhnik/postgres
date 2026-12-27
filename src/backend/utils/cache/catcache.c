@@ -118,6 +118,9 @@ static bool catcache_evicting = false;
 /* max number of (cache, bucket) visits per eviction call */
 #define CATCACHE_EVICT_MAX_STEPS 4096
 
+/* the sweep covers 1/CATCACHE_SWEEP_FRACTION of a cache before moving on */
+#define CATCACHE_SWEEP_FRACTION 32
+
 static inline HeapTuple SearchCatCacheInternal(CatCache *cache,
 											   int nkeys,
 											   Datum v1, Datum v2,
@@ -2749,6 +2752,10 @@ CatCacheClockVisit(CatCache *cache)
  *		Shrink the catcaches to about 90% of catalog_cache_max_size using a
  *		CLOCK sweep over all caches in round-robin order.
  *
+ * Each turn covers a fixed fraction of a cache's buckets.  Visiting one bucket
+ * per turn instead would sweep small caches many times for each sweep of a
+ * large one, evicting their entries sooner however often they are used.
+ *
  * The amount of work per call is bounded; if the sweep could not free enough
  * (for example because most entries are pinned or were recently used), the
  * next entry creation continues where this one stopped.  The limit is
@@ -2775,7 +2782,19 @@ CatCacheEvictSome(void)
 			cache = slist_container(CatCache, cc_next,
 									slist_head_node(&CacheHdr->ch_caches));
 
-		CatCacheClockVisit(cache);
+		if (cache->cc_ntup > 0 || cache->cc_nlist > 0)
+		{
+			int			nvisits = 1 + Max(cache->cc_nbuckets, cache->cc_nlbuckets) /
+				CATCACHE_SWEEP_FRACTION;
+
+			CatCacheClockVisit(cache);
+			while (--nvisits > 0 && CatCacheTotalBytes > target &&
+				   step < CATCACHE_EVICT_MAX_STEPS)
+			{
+				CatCacheClockVisit(cache);
+				step++;
+			}
+		}
 
 		if (slist_has_next(&CacheHdr->ch_caches, &cache->cc_next))
 			cache = slist_container(CatCache, cc_next,

@@ -42,6 +42,7 @@
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/plancat.h"
+#include "optimizer/planmain.h"
 #include "optimizer/prep.h"
 #include "parser/parse_agg.h"
 #include "utils/builtins.h"
@@ -49,6 +50,7 @@
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/sharedplan.h"
 #include "utils/syscache.h"
 
 static bool preprocess_aggrefs_walker(Node *node, PlannerInfo *root);
@@ -61,6 +63,7 @@ static int	find_compatible_trans(PlannerInfo *root, Aggref *newagg,
 								  Oid aggcombinefn,
 								  Oid aggserialfn, Oid aggdeserialfn,
 								  Datum initValue, bool initValueIsNull,
+								  const char *initValueText,
 								  List *transnos);
 static Datum GetAggInitVal(Datum textInitVal, Oid transtype);
 
@@ -134,6 +137,7 @@ preprocess_aggref(Aggref *aggref, PlannerInfo *root)
 	Datum		textInitVal;
 	Datum		initValue;
 	bool		initValueIsNull;
+	char	   *initValueText = NULL;
 	bool		transtypeByVal;
 	int16		transtypeLen;
 	Oid			inputTypes[FUNC_MAX_ARGS];
@@ -211,7 +215,10 @@ preprocess_aggref(Aggref *aggref, PlannerInfo *root)
 	if (initValueIsNull)
 		initValue = (Datum) 0;
 	else
+	{
 		initValue = GetAggInitVal(textInitVal, aggtranstype);
+		initValueText = TextDatumGetCString(textInitVal);
+	}
 
 	ReleaseSysCache(aggTuple);
 
@@ -263,6 +270,7 @@ preprocess_aggref(Aggref *aggref, PlannerInfo *root)
 										aggcombinefn,
 										aggserialfn, aggdeserialfn,
 										initValue, initValueIsNull,
+										initValueText,
 										same_input_transnos);
 		if (transno == -1)
 		{
@@ -281,6 +289,7 @@ preprocess_aggref(Aggref *aggref, PlannerInfo *root)
 			transinfo->aggtransspace = aggtransspace;
 			transinfo->initValue = initValue;
 			transinfo->initValueIsNull = initValueIsNull;
+			transinfo->initValueText = initValueText;
 
 			transno = list_length(root->aggtransinfos);
 			root->aggtransinfos = lappend(root->aggtransinfos, transinfo);
@@ -323,10 +332,17 @@ preprocess_aggref(Aggref *aggref, PlannerInfo *root)
 					 * the aggregate to do this, but for now, that seems like
 					 * overkill for this one case.
 					 */
-					if ((transinfo->serialfn_oid == F_ARRAY_AGG_SERIALIZE ||
-						 transinfo->deserialfn_oid == F_ARRAY_AGG_DESERIALIZE) &&
-						!agg_args_support_sendreceive(aggref))
-						root->hasNonSerialAggs = true;
+					if (transinfo->serialfn_oid == F_ARRAY_AGG_SERIALIZE ||
+						transinfo->deserialfn_oid == F_ARRAY_AGG_DESERIALIZE)
+					{
+						/* ALTER TYPE can change these functions */
+						foreach_node(TargetEntry, tle, aggref->args)
+							record_plan_type_dependency(root,
+														exprType((Node *) tle->expr));
+
+						if (!agg_args_support_sendreceive(aggref))
+							root->hasNonSerialAggs = true;
+					}
 				}
 			}
 		}
@@ -460,6 +476,7 @@ find_compatible_trans(PlannerInfo *root, Aggref *newagg, bool shareable,
 					  Oid aggcombinefn,
 					  Oid aggserialfn, Oid aggdeserialfn,
 					  Datum initValue, bool initValueIsNull,
+					  const char *initValueText,
 					  List *transnos)
 {
 	ListCell   *lc;
@@ -512,7 +529,15 @@ find_compatible_trans(PlannerInfo *root, Aggref *newagg, bool shareable,
 		if (!initValueIsNull && !pertrans->initValueIsNull &&
 			datumIsEqual(initValue, pertrans->initValue,
 						 transtypeByVal, transtypeLen))
+		{
+			/*
+			 * Different texts can stop meaning the same value, for example
+			 * 'today' and a date, or a table's name and its OID.
+			 */
+			if (strcmp(initValueText, pertrans->initValueText) != 0)
+				MarkPlanUnshareable();
 			return transno;
+		}
 	}
 	return -1;
 }

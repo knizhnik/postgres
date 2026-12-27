@@ -16,6 +16,7 @@
 
 #include "access/nbtree.h"
 #include "access/sysattr.h"
+#include "access/transam.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_type.h"
 #include "nodes/makefuncs.h"
@@ -34,6 +35,7 @@
 #include "rewrite/rewriteManip.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/sharedplan.h"
 #include "utils/typcache.h"
 
 /* These parameters are set by GUC */
@@ -935,6 +937,10 @@ create_grouping_expr_infos(PlannerInfo *root)
 											   exprCollation((Node *) tle->expr),
 											   ObjectIdGetDatum(tce->btree_opintype))))
 			return;
+
+		/* What an extension's function read is not recorded */
+		if (equalimageproc >= FirstUnpinnedObjectId)
+			MarkPlanUnshareable();
 
 		exprs = lappend(exprs, tle->expr);
 		sortgrouprefs = lappend_int(sortgrouprefs, tle->ressortgroupref);

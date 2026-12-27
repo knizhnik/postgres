@@ -19,6 +19,7 @@
 #include <math.h>
 
 #include "access/sysattr.h"
+#include "access/transam.h"
 #include "access/tsmapi.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_operator.h"
@@ -49,6 +50,7 @@
 #include "rewrite/rewriteManip.h"
 #include "utils/lsyscache.h"
 #include "utils/selfuncs.h"
+#include "utils/sharedplan.h"
 
 
 /* Bitmask flags for pushdown_safety_info.unsafeFlags */
@@ -2486,6 +2488,10 @@ find_window_run_conditions(Query *subquery, AttrNumber attno,
 	 */
 	if (res == NULL || res->monotonic == MONOTONICFUNC_NONE)
 		return false;
+
+	/* What an extension's support function read is not recorded */
+	if (prosupport >= FirstUnpinnedObjectId)
+		MarkPlanUnshareable();
 
 	runopexpr = NULL;
 	runoperator = InvalidOid;

@@ -21,6 +21,7 @@
 
 #include "access/htup_details.h"
 #include "access/table.h"
+#include "access/transam.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_language.h"
@@ -61,6 +62,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/sharedplan.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
@@ -114,6 +116,7 @@ typedef struct
 	Var		   *case_var;
 } grouping_walker_ctx;
 
+static void record_domain_dependencies(PlannerInfo *root, Oid typid);
 static bool contain_agg_clause_walker(Node *node, void *context);
 static bool find_window_functions_walker(Node *node, WindowFuncLists *lists);
 static bool contain_subplans_walker(Node *node, void *context);
@@ -137,6 +140,10 @@ static bool grouping_check_operands(Oid opno, Oid inputcollid,
 									List *args, grouping_walker_ctx *ctx);
 static bool grouping_check_operand(Node *arg, Oid opno, Oid inputcollid,
 								   grouping_walker_ctx *ctx);
+static void ece_note_folding(Node *node,
+							 eval_const_expressions_context *context);
+static void ece_note_field_selection(Node *arg,
+									 eval_const_expressions_context *context);
 static Node *eval_const_expressions_mutator(Node *node,
 											eval_const_expressions_context *context);
 static bool contain_non_const_walker(Node *node, void *context);
@@ -3017,7 +3024,8 @@ estimate_expression_value(PlannerInfo *root, Node *node)
 
 /* Generic macro for applying evaluate_expr */
 #define ece_evaluate_expr(node) \
-	((Node *) evaluate_expr((Expr *) (node), \
+	(ece_note_folding((Node *) (node), context), \
+	 (Node *) evaluate_expr((Expr *) (node), \
 							exprType((Node *) (node)), \
 							exprTypmod((Node *) (node)), \
 							exprCollation((Node *) (node))))
@@ -4019,7 +4027,14 @@ eval_const_expressions_mutator(Node *node,
 				node = ece_generic_processing(node);
 				/* If all arguments are Consts, we can fold to a constant */
 				if (ece_all_arguments_const(node))
+				{
+					/* As in fix_expr_common(), which won't see it now */
+					if (IsA(node, SubscriptingRef) &&
+						context->root != NULL && !context->estimate)
+						record_plan_subscript_dependency(context->root,
+														 (SubscriptingRef *) node);
 					return ece_evaluate_expr(node);
+				}
 				return node;
 			}
 		case T_CoalesceExpr:
@@ -4175,6 +4190,7 @@ eval_const_expressions_mutator(Node *node,
 						newvar->varreturningtype = ((Var *) arg)->varreturningtype;
 						/* New Var is nullable by same rels as the old one */
 						newvar->varnullingrels = ((Var *) arg)->varnullingrels;
+						ece_note_field_selection(arg, context);
 						return (Node *) newvar;
 					}
 				}
@@ -4196,7 +4212,10 @@ eval_const_expressions_mutator(Node *node,
 							fselect->resulttype == exprType(fld) &&
 							fselect->resulttypmod == exprTypmod(fld) &&
 							fselect->resultcollid == exprCollation(fld))
+						{
+							ece_note_field_selection(arg, context);
 							return fld;
+						}
 					}
 				}
 				newfselect = makeNode(FieldSelect);
@@ -4214,7 +4233,10 @@ eval_const_expressions_mutator(Node *node,
 											  newfselect->resulttype,
 											  newfselect->resulttypmod,
 											  newfselect->resultcollid))
+					{
+						ece_note_field_selection(arg, context);
 						return ece_evaluate_expr(newfselect);
+					}
 				}
 				return (Node *) newfselect;
 			}
@@ -4462,8 +4484,8 @@ eval_const_expressions_mutator(Node *node,
 				{
 					/* Record dependency, if this isn't estimation mode */
 					if (context->root && !context->estimate)
-						record_plan_type_dependency(context->root,
-													cdomain->resulttype);
+						record_domain_dependencies(context->root,
+												   cdomain->resulttype);
 
 					/* Generate RelabelType to substitute for CoerceToDomain */
 					return applyRelabelType(arg,
@@ -4985,6 +5007,11 @@ simplify_function(Oid funcid, Oid result_type, int32 result_typmod,
 
 		/* catch a possible API misunderstanding */
 		Assert(newexpr != (Expr *) &fexpr);
+
+		/* What an extension's support function read is not recorded */
+		if (newexpr && !context->estimate &&
+			func_form->prosupport >= FirstUnpinnedObjectId)
+			MarkPlanUnshareable();
 	}
 
 	if (!newexpr && allow_non_const)
@@ -5035,7 +5062,12 @@ simplify_aggref(Aggref *aggref, eval_const_expressions_context *context)
 		Assert(newnode != (Node *) aggref || newnode == NULL);
 
 		if (newnode != NULL)
+		{
+			/* As for SupportRequestSimplify */
+			if (!context->estimate && prosupport >= FirstUnpinnedObjectId)
+				MarkPlanUnshareable();
 			return newnode;
+		}
 	}
 
 	return (Node *) aggref;
@@ -5680,8 +5712,164 @@ evaluate_function(Oid funcid, Oid result_type, int32 result_typmod,
 	newexpr->args = args;
 	newexpr->location = -1;
 
+	ece_note_folding((Node *) newexpr, context);
+
 	return evaluate_expr((Expr *) newexpr, result_type, result_typmod,
 						 result_collid);
+}
+
+/*
+ * A constraint added to a parent domain applies to its children, but
+ * changes only the parent's pg_type row.
+ */
+static void
+record_domain_dependencies(PlannerInfo *root, Oid typid)
+{
+	for (;;)
+	{
+		HeapTuple	tup;
+		Form_pg_type typform;
+		Oid			basetype;
+		bool		is_domain;
+
+		tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(typid));
+		if (!HeapTupleIsValid(tup))
+			elog(ERROR, "cache lookup failed for type %u", typid);
+		typform = (Form_pg_type) GETSTRUCT(tup);
+		is_domain = (typform->typtype == TYPTYPE_DOMAIN);
+		basetype = typform->typbasetype;
+		ReleaseSysCache(tup);
+
+		if (!is_domain)
+			break;
+		record_plan_type_dependency(root, typid);
+		typid = basetype;
+	}
+}
+
+/*
+ * Folding runs functions whose results can depend on things the plan does
+ * not record: a user-defined function, or a support function of a user-defined
+ * type, can read tables or settings.  Such a plan must not be shared with other
+ * backends.
+ */
+typedef struct
+{
+	bool		calls_function;
+	bool		calls_user_function;
+	bool		has_user_type;
+	bool		builds_user_rowtype;
+} folding_scan_context;
+
+static bool
+any_function_checker(Oid funcid, void *context)
+{
+	return true;
+}
+
+static bool
+user_function_checker(Oid funcid, void *context)
+{
+	return funcid >= FirstUnpinnedObjectId;
+}
+
+static bool
+folding_scan_walker(Node *node, void *context)
+{
+	folding_scan_context *scan = (folding_scan_context *) context;
+
+	if (node == NULL)
+		return false;
+	if (check_functions_in_node(node, any_function_checker, NULL))
+		scan->calls_function = true;
+	if (check_functions_in_node(node, user_function_checker, NULL))
+		scan->calls_user_function = true;
+	if (IsA(node, Const))
+	{
+		Oid			type = ((Const *) node)->consttype;
+
+		/* an anonymous record may have fields of user types */
+		if (type >= FirstUnpinnedObjectId ||
+			type == RECORDOID || type == RECORDARRAYOID)
+			scan->has_user_type = true;
+	}
+
+	/*
+	 * A folded composite value has its type's current layout.  If it is
+	 * simplified further, the type may no longer appear in the finished plan.
+	 */
+	if ((IsA(node, RowExpr) &&
+		 ((RowExpr *) node)->row_typeid >= FirstUnpinnedObjectId) ||
+		(IsA(node, ConvertRowtypeExpr) &&
+		 ((ConvertRowtypeExpr *) node)->resulttype >= FirstUnpinnedObjectId))
+		scan->builds_user_rowtype = true;
+
+	/*
+	 * check_functions_in_node() does not report the functions these two call.
+	 * The other nodes it ignores are either not folded or call no type's
+	 * functions when they are.
+	 */
+	if (IsA(node, MinMaxExpr))
+	{
+		Oid			type = ((MinMaxExpr *) node)->minmaxtype;
+
+		scan->calls_function = true;
+		if (lookup_type_cache(type, TYPECACHE_CMP_PROC)->cmp_proc >=
+			FirstUnpinnedObjectId)
+			scan->calls_user_function = true;
+	}
+	else if (IsA(node, SubscriptingRef))
+	{
+		Oid			type = ((SubscriptingRef *) node)->refcontainertype;
+
+		scan->calls_function = true;
+		if (get_typsubscript(type, NULL) >= FirstUnpinnedObjectId)
+			scan->calls_user_function = true;
+	}
+
+	return expression_tree_walker(node, folding_scan_walker, context);
+}
+
+static void
+ece_note_folding(Node *node, eval_const_expressions_context *context)
+{
+	folding_scan_context scan = {0};
+
+	/* Estimates are not stored in the plan */
+	if (context->estimate)
+		return;
+
+	folding_scan_walker(node, &scan);
+	if (scan.calls_user_function || scan.builds_user_rowtype ||
+		(scan.calls_function && scan.has_user_type))
+		MarkPlanUnshareable();
+}
+
+/*
+ * Selecting a field of arg, a composite value, was simplified because the type
+ * still has that field.  The composite type may no longer appear in the
+ * finished plan, so the plan must not be shared unless it records the type's
+ * relation, as it does for a row of a table in the query.
+ */
+static void
+ece_note_field_selection(Node *arg, eval_const_expressions_context *context)
+{
+	/* Estimates are not stored in the plan */
+	if (context->estimate || exprType(arg) < FirstUnpinnedObjectId)
+		return;
+
+	if (IsA(arg, Var) && ((Var *) arg)->varlevelsup == 0 &&
+		context->root != NULL && context->root->parse != NULL)
+	{
+		int			varno = ((Var *) arg)->varno;
+		List	   *rtable = context->root->parse->rtable;
+
+		if (varno > 0 && varno <= list_length(rtable) &&
+			rt_fetch(varno, rtable)->rtekind == RTE_RELATION)
+			return;
+	}
+
+	MarkPlanUnshareable();
 }
 
 /*
@@ -6007,6 +6195,16 @@ inline_function(Oid funcid, Oid result_type, Oid result_collid,
 		}
 		i++;
 	}
+
+	/*
+	 * A body kept as text was parsed just now, after the shared plan key was
+	 * built.  What its names and literals mean depends on state that neither
+	 * the key nor the plan records, such as which objects exist in the
+	 * schemas of search_path.  A BEGIN ATOMIC or RETURN body was parsed when
+	 * the function was created.
+	 */
+	if (isNull && !context->estimate)
+		MarkPlanUnshareable();
 
 	/*
 	 * Whew --- we can make the substitution.  Copy the modified expression
@@ -6336,6 +6534,10 @@ inline_function_in_from(PlannerInfo *root, RangeTblEntry *rte)
 		querytree = (Query *)
 			DatumGetPointer(OidFunctionCall1(funcform->prosupport,
 											 PointerGetDatum(&req)));
+
+		/* What an extension's support function read is not recorded */
+		if (querytree && funcform->prosupport >= FirstUnpinnedObjectId)
+			MarkPlanUnshareable();
 	}
 
 	/*
@@ -6582,6 +6784,18 @@ inline_sql_function_in_from(PlannerInfo *root,
 	 * fine; just make sure we use the upper Query.
 	 */
 	querytree = linitial_node(Query, querytree_list);
+
+	/* as in inline_function() */
+	if (isNull)
+		MarkPlanUnshareable();
+
+	/*
+	 * The columns of the result type are not recorded in the plan, and
+	 * check_sql_fn_retval() depends on them.
+	 */
+	if (functypclass == TYPEFUNC_COMPOSITE &&
+		fexpr->funcresulttype >= FirstUnpinnedObjectId)
+		MarkPlanUnshareable();
 
 	return querytree;
 }

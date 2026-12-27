@@ -386,6 +386,7 @@ CHKVAL
 CIEN_context
 CIRCLE
 CMPDAffix
+CollectLocksContext
 CONTEXT
 COP
 CRITICAL_SECTION
@@ -768,6 +769,9 @@ EventTriggerData
 EventTriggerEvent
 EventTriggerInfo
 EventTriggerQueryState
+EvictedInvalItem
+EvictedQueryMeta
+EvictedRelLock
 ExceptionLabelMap
 ExceptionMap
 ExecAuxRowMark
@@ -870,6 +874,9 @@ FixedParallelState
 FixedParamState
 Fitness
 FlagMode
+FlatChunk
+FlatCopyState
+FlatNodeImage
 Float
 FlushPosition
 FmgrBuiltin
@@ -2885,6 +2892,8 @@ SharedInvalidationMessage
 SharedJitInstrumentation
 SharedMaterialInfo
 SharedMemoizeInfo
+SharedPlanDep
+SharedPlanPayloadHeader
 SharedRecordTableEntry
 SharedRecordTableKey
 SharedRecordTypmodRegistry
@@ -3813,6 +3822,7 @@ float8KEY
 floating_decimal_32
 floating_decimal_64
 fmgr_hook_type
+folding_scan_context
 foreign_glob_cxt
 foreign_loc_cxt
 freefunc

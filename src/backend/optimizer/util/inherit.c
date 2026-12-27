@@ -37,6 +37,7 @@
 #include "partitioning/partdesc.h"
 #include "partitioning/partprune.h"
 #include "utils/rel.h"
+#include "utils/sharedplan.h"
 
 
 static void expand_partitioned_rtentry(PlannerInfo *root, RelOptInfo *relinfo,
@@ -336,6 +337,13 @@ expand_partitioned_rtentry(PlannerInfo *root, RelOptInfo *relinfo,
 
 	/* A partitioned table should always have a partition descriptor. */
 	Assert(partdesc);
+
+	/*
+	 * whether a partition being detached is included depends on the
+	 * snapshot, so don't share such a plan with other backends.
+	 */
+	if (partdesc->detached_exist)
+		MarkPlanUnshareable();
 
 	/* Nothing further to do here if there are no partitions. */
 	if (partdesc->nparts == 0)
