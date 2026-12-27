@@ -29,14 +29,34 @@
 #include "common/hashfn.h"
 #include "funcapi.h"
 #include "utils/funccache.h"
+#include "utils/guc_hooks.h"
 #include "utils/hsearch.h"
 #include "utils/syscache.h"
 
+
+/* GUC parameter (kilobytes, 0 = unlimited) */
+int			function_cache_max_size = 0;
+
+#define FUNCCACHE_EVICT_MAX_HEADROOM	(256 * 1024)
+#define FUNCCACHE_MAX_ACCESS_COUNT		3
 
 /*
  * Hash table for cached functions
  */
 static HTAB *cfunc_hashtable = NULL;
+
+/*
+ * CLOCK list and accounting for evictable entries (those with scallback != NULL)
+ */
+static dlist_head FuncCacheClockList = DLIST_STATIC_INIT(FuncCacheClockList);
+static uint64 FuncCacheTotalBytes = 0;
+static int64 FuncCacheEntries = 0;
+static uint64 FuncCacheCompiles = 0;
+static uint64 FuncCacheEvictions = 0;
+static uint32 funccache_tick = 1;	/* advanced at every transaction end */
+static uint32 funccache_exhausted_tick = 0;
+static bool funccache_eoxact_dirty = false;
+static bool funccache_evicting = false;
 
 typedef struct CachedFunctionHashEntry
 {
@@ -48,6 +68,10 @@ typedef struct CachedFunctionHashEntry
 
 static uint32 cfunc_hash(const void *key, Size keysize);
 static int	cfunc_match(const void *key1, const void *key2, Size keysize);
+static void cfunc_clock_insert(CachedFunction *function);
+static void cfunc_clock_delete(CachedFunction *function);
+static void FuncCacheRefreshAllSizes(void);
+static void FuncCacheEvictSome(bool at_eoxact, CachedFunction *exclude);
 
 
 /*
@@ -437,14 +461,53 @@ cfunc_resolve_polymorphic_argtypes(int numargs,
 }
 
 /*
+ * Add an evictable function to the CLOCK list and account for its initial size.
+ */
+static void
+cfunc_clock_insert(CachedFunction *function)
+{
+	Size		sz;
+
+	Assert(function->scallback != NULL);
+	Assert(dlist_node_is_detached(&function->clock_node));
+
+	sz = function->scallback(function);
+	function->fn_memsize = sz;
+	function->fn_cache_tick = funccache_tick;
+	function->fn_cache_count = 0;
+
+	FuncCacheTotalBytes += sz;
+	FuncCacheEntries++;
+	dlist_push_tail(&FuncCacheClockList, &function->clock_node);
+	funccache_eoxact_dirty = true;
+}
+
+/*
+ * Remove a function from the CLOCK list and uncount its bytes.  Idempotent.
+ */
+static void
+cfunc_clock_delete(CachedFunction *function)
+{
+	if (dlist_node_is_detached(&function->clock_node))
+		return;
+
+	dlist_delete_thoroughly(&function->clock_node);
+	Assert(FuncCacheTotalBytes >= function->fn_memsize);
+	FuncCacheTotalBytes -= function->fn_memsize;
+	function->fn_memsize = 0;
+	Assert(FuncCacheEntries > 0);
+	FuncCacheEntries--;
+}
+
+/*
  * delete_function - clean up as much as possible of a stale function cache
  *
- * We can't release the CachedFunction struct itself, because of the
- * possibility that there are fn_extra pointers to it.  We can release
- * the subsidiary storage, but only if there are no active evaluations
- * in progress.  Otherwise we'll just leak that storage.  Since the
- * case would only occur if a pg_proc update is detected during a nested
- * recursive call on the function, a leak seems acceptable.
+ * We can't release the CachedFunction struct itself here, because the caller
+ * may still be about to reuse it or hold an fn_extra pointer to it.  We can
+ * release the subsidiary storage, but only if there are no active evaluations
+ * in progress.  Otherwise we'll just leak that storage.  Since that case
+ * would only occur if a pg_proc update is detected during a nested recursive
+ * call on the function, a leak seems acceptable.
  *
  * Note that this can be called more than once if there are multiple fn_extra
  * pointers to the same function cache.  Hence be careful not to do things
@@ -453,8 +516,14 @@ cfunc_resolve_polymorphic_argtypes(int numargs,
 static void
 delete_function(CachedFunction *func)
 {
-	/* remove function from hash table (might be done already) */
+	/* remove function from CLOCK list and hash table (might be done already) */
+	cfunc_clock_delete(func);
 	cfunc_hashtable_delete(func);
+
+	/* invalidate pg_proc match fields so any fn_extra holder recompiles */
+	func->fn_xmin = InvalidTransactionId;
+	ItemPointerSetInvalid(&func->fn_tid);
+	func->scallback = NULL;
 
 	/* release the function's storage if safe and not done already */
 	if (func->use_count == 0 &&
@@ -463,6 +532,223 @@ delete_function(CachedFunction *func)
 		func->dcallback(func);
 		func->dcallback = NULL;
 	}
+}
+
+/*
+ * Evict an idle function from the cache, freeing the CachedFunction header
+ * too if no fn_extra link references it.
+ */
+static void
+cfunc_evict_one(CachedFunction *func)
+{
+	Assert(func->use_count == 0);
+
+	delete_function(func);
+	FuncCacheEvictions++;
+
+	if (func->link_count == 0)
+		pfree(func);
+}
+
+/*
+ * FuncCacheEvictSome
+ *		Shrink the function cache below function_cache_max_size using a CLOCK
+ *		sweep with a capped per-transaction access counter.
+ *
+ * Only idle, evictable entries not touched in the current transaction (except
+ * at transaction end, after funccache_tick has advanced) are eligible.
+ */
+static void
+FuncCacheEvictSome(bool at_eoxact, CachedFunction *exclude)
+{
+	uint64		limit_bytes;
+	uint64		headroom;
+	uint64		target;
+	int64		nentries;
+	int64		max_steps;
+
+	if (funccache_evicting || function_cache_max_size <= 0)
+		return;
+	if (dlist_is_empty(&FuncCacheClockList))
+		return;
+
+	limit_bytes = (uint64) function_cache_max_size * 1024;
+	if (FuncCacheTotalBytes <= limit_bytes)
+		return;
+
+	funccache_evicting = true;
+
+	headroom = Min(limit_bytes / 10, (uint64) FUNCCACHE_EVICT_MAX_HEADROOM);
+	target = limit_bytes - headroom;
+	nentries = FuncCacheEntries;
+	max_steps = Max(nentries * (FUNCCACHE_MAX_ACCESS_COUNT + 1), 64);
+
+	for (int64 step = 0;
+		 step < max_steps && FuncCacheTotalBytes > target &&
+		 !dlist_is_empty(&FuncCacheClockList);
+		 step++)
+	{
+		dlist_node *node = dlist_pop_head_node(&FuncCacheClockList);
+		CachedFunction *func = dlist_container(CachedFunction, clock_node, node);
+
+		if (func == exclude || func->use_count != 0 ||
+			(!at_eoxact && func->fn_cache_tick == funccache_tick))
+		{
+			dlist_push_tail(&FuncCacheClockList, &func->clock_node);
+			continue;
+		}
+
+		if (func->fn_cache_count > 0)
+		{
+			func->fn_cache_count--;
+			dlist_push_tail(&FuncCacheClockList, &func->clock_node);
+			continue;
+		}
+
+		/*
+		 * Push back before refreshing/evicting so that clock_node stays
+		 * properly linked until cfunc_clock_delete() unlinks it.
+		 */
+		dlist_push_tail(&FuncCacheClockList, &func->clock_node);
+
+		/*
+		 * Refresh the candidate's size first: plan_cache_max_size may have
+		 * already dropped its generic plans or query trees.
+		 */
+		if (func->scallback != NULL)
+		{
+			Size		cur_sz = func->scallback(func);
+
+			cached_function_set_size(func, cur_sz);
+			if (FuncCacheTotalBytes <= target)
+				break;
+		}
+
+		cfunc_evict_one(func);
+	}
+
+	if (FuncCacheTotalBytes > limit_bytes)
+	{
+		if (!at_eoxact)
+			funccache_exhausted_tick = funccache_tick;
+		else
+			funccache_eoxact_dirty = false;
+	}
+
+	funccache_evicting = false;
+}
+
+/*
+ * Recompute fn_memsize for every evictable cached function.
+ */
+static void
+FuncCacheRefreshAllSizes(void)
+{
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &FuncCacheClockList)
+	{
+		CachedFunction *func = dlist_container(CachedFunction, clock_node,
+											   iter.cur);
+
+		if (func->scallback != NULL)
+		{
+			Size		cur_sz = func->scallback(func);
+
+			if (cur_sz != func->fn_memsize)
+			{
+				Assert(FuncCacheTotalBytes >= func->fn_memsize);
+				FuncCacheTotalBytes = FuncCacheTotalBytes - func->fn_memsize + cur_sz;
+				func->fn_memsize = cur_sz;
+			}
+		}
+	}
+}
+
+void
+cached_function_ref_link(CachedFunction *function)
+{
+	function->link_count++;
+}
+
+void
+cached_function_unref_link(CachedFunction *function)
+{
+	Assert(function->link_count > 0);
+	function->link_count--;
+
+	if (function->link_count == 0 &&
+		function->use_count == 0 &&
+		function->fn_hashkey == NULL &&
+		function->dcallback == NULL)
+		pfree(function);
+}
+
+void
+cached_function_set_size(CachedFunction *function, Size new_size)
+{
+	if (dlist_node_is_detached(&function->clock_node))
+		return;
+
+	if (new_size != function->fn_memsize)
+	{
+		if (new_size > function->fn_memsize && !funccache_evicting)
+			funccache_eoxact_dirty = true;
+		Assert(FuncCacheTotalBytes >= function->fn_memsize);
+		FuncCacheTotalBytes = FuncCacheTotalBytes - function->fn_memsize + new_size;
+		function->fn_memsize = new_size;
+	}
+}
+
+void
+cached_function_refresh_size(CachedFunction *function)
+{
+	if (function->scallback == NULL ||
+		dlist_node_is_detached(&function->clock_node))
+		return;
+
+	cached_function_set_size(function, function->scallback(function));
+}
+
+void
+cached_function_notify_unused(void)
+{
+	funccache_eoxact_dirty = true;
+}
+
+void
+assign_function_cache_max_size(int newval, void *extra)
+{
+	if (newval > 0)
+	{
+		FuncCacheRefreshAllSizes();
+		funccache_exhausted_tick = 0;
+		funccache_eoxact_dirty = true;
+	}
+}
+
+void
+AtEOXact_FuncCache(void)
+{
+	funccache_tick++;
+	if (funccache_tick == 0)
+		funccache_tick = 1;
+
+	if (unlikely(function_cache_max_size > 0) &&
+		FuncCacheTotalBytes > (uint64) function_cache_max_size * 1024 &&
+		funccache_eoxact_dirty)
+		FuncCacheEvictSome(true, NULL);
+}
+
+void
+FuncCacheGetLimitStats(uint64 *bytes, int64 *nentries,
+					   uint64 *compiles, uint64 *evictions)
+{
+	FuncCacheRefreshAllSizes();
+	*bytes = FuncCacheTotalBytes;
+	*nentries = FuncCacheEntries;
+	*compiles = FuncCacheCompiles;
+	*evictions = FuncCacheEvictions;
 }
 
 /*
@@ -479,6 +765,9 @@ delete_function(CachedFunction *func)
  * ccallback and dcallback are function-language-specific callbacks to
  * compile and delete a cached function entry.  dcallback can be NULL
  * if there's nothing for it to do.
+ *
+ * scallback returns the memory owned by a cached function entry; pass NULL
+ * to opt out of eviction under function_cache_max_size.
  *
  * cacheEntrySize is the function-language-specific size of the cache entry
  * (which embeds a CachedFunction struct and typically has many more fields
@@ -505,6 +794,7 @@ cached_function_compile(FunctionCallInfo fcinfo,
 						CachedFunction *function,
 						CachedFunctionCompileCallback ccallback,
 						CachedFunctionDeleteCallback dcallback,
+						CachedFunctionSizeCallback scallback,
 						Size cacheEntrySize,
 						bool includeResultType,
 						bool forValidator)
@@ -567,8 +857,8 @@ recheck:
 			 * what a corner case this is.)
 			 *
 			 * If we found the function struct via fn_extra then it's possible
-			 * a replacement has already been made, so go back and recheck the
-			 * hashtable.
+			 * a replacement has already been made (for example, after an
+			 * eviction), so check the hashtable before reusing this struct.
 			 */
 			if (function->use_count != 0)
 			{
@@ -576,14 +866,48 @@ recheck:
 				if (!hashkey_valid)
 					goto recheck;
 			}
+			else if (!hashkey_valid)
+			{
+				CachedFunction *existing;
+
+				compute_function_hashkey(fcinfo, procStruct, &hashkey,
+										 cacheEntrySize, includeResultType,
+										 forValidator);
+				hashkey_valid = true;
+				existing = cfunc_hashtable_lookup(&hashkey);
+				if (existing != NULL)
+				{
+					function = existing;
+					goto recheck;
+				}
+			}
 		}
 	}
 
 	/*
-	 * If the function wasn't found or was out-of-date, we have to compile it.
+	 * On a cache hit, record at most one access per transaction for the
+	 * function_cache_max_size CLOCK sweep.
 	 */
-	if (!function_valid)
+	if (function_valid)
 	{
+		if (function->scallback != NULL &&
+			function->fn_cache_tick != funccache_tick)
+		{
+			function->fn_cache_tick = funccache_tick;
+			if (function->fn_cache_count < FUNCCACHE_MAX_ACCESS_COUNT)
+				function->fn_cache_count++;
+		}
+	}
+	else
+	{
+		/*
+		 * Evict cold functions before compiling a new one if over the limit.
+		 */
+		if (unlikely(function_cache_max_size > 0) &&
+			FuncCacheTotalBytes > (uint64) function_cache_max_size * 1024 &&
+			funccache_exhausted_tick != funccache_tick)
+			FuncCacheEvictSome(false, function);
+
 		/*
 		 * Calculate hashkey if we didn't already; we'll need it to store the
 		 * completed function.
@@ -595,8 +919,8 @@ recheck:
 
 		/*
 		 * Create the new function struct, if not done already.  The function
-		 * cache entry will be kept for the life of the backend, so put it in
-		 * TopMemoryContext.
+		 * cache entry will be kept until evicted (or for the life of the
+		 * backend), so put it in TopMemoryContext.
 		 */
 		Assert(cacheEntrySize >= sizeof(CachedFunction));
 		if (function == NULL)
@@ -607,8 +931,14 @@ recheck:
 		}
 		else
 		{
-			/* re-using a previously existing struct, so clear it out */
+			/*
+			 * Re-using a previously existing struct, so clear it out while
+			 * preserving link_count for any fn_extra links pointing here.
+			 */
+			uint64		saved_link_count = function->link_count;
+
 			memset(function, 0, cacheEntrySize);
+			function->link_count = saved_link_count;
 		}
 
 		/*
@@ -642,11 +972,15 @@ recheck:
 		function->fn_xmin = HeapTupleHeaderGetRawXmin(procTup->t_data);
 		function->fn_tid = procTup->t_self;
 		function->dcallback = dcallback;
+		function->scallback = scallback;
+		FuncCacheCompiles++;
 
 		/*
-		 * Add the completed struct to the hash table.
+		 * Add the completed struct to the hash table and CLOCK list.
 		 */
 		cfunc_hashtable_insert(function, &hashkey);
+		if (scallback != NULL)
+			cfunc_clock_insert(function);
 	}
 
 	ReleaseSysCache(procTup);

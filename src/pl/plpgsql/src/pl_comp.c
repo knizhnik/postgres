@@ -92,6 +92,29 @@ static PLpgSQL_type *build_datatype(HeapTuple typeTup, int32 typmod,
 static void plpgsql_start_datums(void);
 static void plpgsql_finish_datums(PLpgSQL_function *function);
 
+/*
+ * Per-FmgrInfo link to a cached PLpgSQL_function, registered in fn_mcxt so
+ * funccache.c knows when no fn_extra pointers remain and can pfree evicted
+ * PLpgSQL_function structs.
+ */
+typedef struct PLpgSQL_fn_extra
+{
+	PLpgSQL_function *func;
+	MemoryContextCallback mcb;
+} PLpgSQL_fn_extra;
+
+static void
+RemovePLpgSQLFnExtra(void *arg)
+{
+	PLpgSQL_fn_extra *link = (PLpgSQL_fn_extra *) arg;
+
+	if (link->func != NULL)
+	{
+		cached_function_unref_link(&link->func->cfunc);
+		link->func = NULL;
+	}
+}
+
 /* ----------
  * plpgsql_compile		Make an execution tree for a PL/pgSQL function.
  *
@@ -105,21 +128,25 @@ static void plpgsql_finish_datums(PLpgSQL_function *function);
 PLpgSQL_function *
 plpgsql_compile(FunctionCallInfo fcinfo, bool forValidator)
 {
+	PLpgSQL_fn_extra *link = (PLpgSQL_fn_extra *) fcinfo->flinfo->fn_extra;
+	PLpgSQL_function *prev = link ? link->func : NULL;
 	PLpgSQL_function *function;
 
 	/*
-	 * funccache.c manages re-use of existing PLpgSQL_function caches.
+	 * funccache.c manages re-use and eviction of PLpgSQL_function caches.
 	 *
-	 * In PL/pgSQL we use fn_extra directly as the pointer to the long-lived
-	 * function cache entry; we have no need for any query-lifespan cache.
-	 * Also, we don't need to make the cache key depend on composite result
-	 * type (at least for now).
+	 * We store a small PLpgSQL_fn_extra wrapper in fn_mcxt with a reset
+	 * callback so funccache.c can track fn_extra references and free evicted
+	 * PLpgSQL_function headers once no FmgrInfo points to them.  Also, we
+	 * don't need to make the cache key depend on composite result type (at
+	 * least for now).
 	 */
 	function = (PLpgSQL_function *)
 		cached_function_compile(fcinfo,
-								fcinfo->flinfo->fn_extra,
+								(CachedFunction *) prev,
 								plpgsql_compile_callback,
 								plpgsql_delete_callback,
+								plpgsql_size_callback,
 								sizeof(PLpgSQL_function),
 								false,
 								forValidator);
@@ -127,7 +154,27 @@ plpgsql_compile(FunctionCallInfo fcinfo, bool forValidator)
 	/*
 	 * Save pointer in FmgrInfo to avoid search on subsequent calls
 	 */
-	fcinfo->flinfo->fn_extra = function;
+	if (!forValidator && fcinfo->flinfo->fn_mcxt != NULL)
+	{
+		if (link == NULL)
+		{
+			link = (PLpgSQL_fn_extra *)
+				MemoryContextAllocZero(fcinfo->flinfo->fn_mcxt,
+									   sizeof(PLpgSQL_fn_extra));
+			link->mcb.func = RemovePLpgSQLFnExtra;
+			link->mcb.arg = link;
+			MemoryContextRegisterResetCallback(fcinfo->flinfo->fn_mcxt,
+											   &link->mcb);
+			fcinfo->flinfo->fn_extra = link;
+		}
+		if (link->func != function)
+		{
+			if (link->func != NULL)
+				cached_function_unref_link(&link->func->cfunc);
+			link->func = function;
+			cached_function_ref_link(&function->cfunc);
+		}
+	}
 
 	/*
 	 * Finally return the compiled function

@@ -2187,6 +2187,29 @@ include_dir 'conf.d'
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-function-cache-max-size" xreflabel="function_cache_max_size">
+      <term>
+       <varname>function_cache_max_size</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>function_cache_max_size</varname> configuration parameter</primary>
+       </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Sets a soft limit on the memory used by compiled PL/pgSQL and SQL
+        functions (including their cached SPI plans) in each server process.
+        When it is exceeded, compiled functions that are not currently
+        executing are evicted using a clock sweep and are recompiled when
+        called again.  Languages that store session-persistent user state on
+        cached functions (such as PL/Python's <literal>SD</literal>
+        dictionary) are not evicted.  If this value is specified without units,
+        it is taken as kilobytes.  The default is <literal>0</literal>, which
+        means no limit.  Only superusers and users with the appropriate
+        <literal>SET</literal> privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-shared-cache-max-size" xreflabel="shared_cache_max_size">
       <term>
        <varname>shared_cache_max_size</varname> (<type>integer</type>)

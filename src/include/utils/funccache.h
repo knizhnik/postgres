@@ -17,7 +17,10 @@
 
 #include "access/htup_details.h"
 #include "fmgr.h"
+#include "lib/ilist.h"
 #include "storage/itemptr.h"
+
+extern PGDLLIMPORT int function_cache_max_size;
 
 struct CachedFunctionHashKey;	/* forward references */
 struct CachedFunction;
@@ -43,6 +46,15 @@ typedef void (*CachedFunctionCompileCallback) (FunctionCallInfo fcinfo,
  * subsidiary data of cfunc, but not the struct CachedFunction itself.
  */
 typedef void (*CachedFunctionDeleteCallback) (struct CachedFunction *cfunc);
+
+/*
+ * Callback returning the memory (in bytes) currently owned by cfunc,
+ * including the CachedFunction struct itself, its compilation context, and
+ * any saved plans it references.  Passing NULL opts out of eviction under
+ * function_cache_max_size (e.g. for languages with session-persistent
+ * per-function user state such as PL/Python's SD dictionary).
+ */
+typedef Size (*CachedFunctionSizeCallback) (struct CachedFunction *cfunc);
 
 /*
  * Hash lookup key for functions.  This must account for all aspects
@@ -110,20 +122,39 @@ typedef struct CachedFunction
 	/* xmin and ctid of function's pg_proc row; used to detect invalidation */
 	TransactionId fn_xmin;
 	ItemPointerData fn_tid;
-	/* deletion callback */
+	/* deletion and size callbacks */
 	CachedFunctionDeleteCallback dcallback;
+	CachedFunctionSizeCallback scallback;
 
 	/* this field changes when the function is used: */
 	uint64		use_count;
+
+	/* number of fn_extra link structs referencing this struct */
+	uint64		link_count;
+
+	/* bookkeeping for function_cache_max_size; managed by funccache.c only */
+	dlist_node	clock_node;
+	Size		fn_memsize;
+	uint32		fn_cache_tick;
+	uint8		fn_cache_count;
 } CachedFunction;
 
 extern CachedFunction *cached_function_compile(FunctionCallInfo fcinfo,
 											   CachedFunction *function,
 											   CachedFunctionCompileCallback ccallback,
 											   CachedFunctionDeleteCallback dcallback,
+											   CachedFunctionSizeCallback scallback,
 											   Size cacheEntrySize,
 											   bool includeResultType,
 											   bool forValidator);
+extern void cached_function_ref_link(CachedFunction *function);
+extern void cached_function_unref_link(CachedFunction *function);
+extern void cached_function_set_size(CachedFunction *function, Size new_size);
+extern void cached_function_refresh_size(CachedFunction *function);
+extern void cached_function_notify_unused(void);
+extern void AtEOXact_FuncCache(void);
+extern void FuncCacheGetLimitStats(uint64 *bytes, int64 *nentries,
+								   uint64 *compiles, uint64 *evictions);
 extern void cfunc_resolve_polymorphic_argtypes(int numargs,
 											   Oid *argtypes,
 											   char *argmodes,

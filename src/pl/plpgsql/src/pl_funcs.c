@@ -775,6 +775,83 @@ plpgsql_delete_callback(CachedFunction *cfunc)
 	plpgsql_free_function_memory((PLpgSQL_function *) cfunc);
 }
 
+static void size_stmt(PLpgSQL_stmt *stmt, void *context);
+static void size_expr(PLpgSQL_expr *expr, void *context);
+
+static void
+size_stmt(PLpgSQL_stmt *stmt, void *context)
+{
+	if (stmt == NULL)
+		return;
+	plpgsql_statement_tree_walker(stmt, size_stmt, size_expr, context);
+}
+
+static void
+size_expr(PLpgSQL_expr *expr, void *context)
+{
+	if (expr != NULL)
+	{
+		Size		sz = expr->plan ? SPI_plan_memsize(expr->plan) : 0;
+
+		expr->plan_memsize = sz;
+		*(Size *) context += sz;
+	}
+}
+
+/*
+ * Size callback used by funccache.c.
+ *
+ * Recomputes the total memory owned by a compiled PL/pgSQL function (its
+ * PLpgSQL_function header, fn_cxt, and all prepared SPI plans) and resyncs
+ * each expr->plan_memsize and func->plans_memsize so incremental updates in
+ * pl_exec.c stay drift-free even if plan_cache_max_size evicted generic plans.
+ */
+Size
+plpgsql_size_callback(CachedFunction *cfunc)
+{
+	PLpgSQL_function *func = (PLpgSQL_function *) cfunc;
+	Size		plans_total = 0;
+	Size		total = sizeof(PLpgSQL_function);
+
+	if (func->fn_cxt)
+		total += MemoryContextMemAllocated(func->fn_cxt, true);
+
+	for (int i = 0; i < func->ndatums; i++)
+	{
+		PLpgSQL_datum *d = func->datums[i];
+
+		switch (d->dtype)
+		{
+			case PLPGSQL_DTYPE_VAR:
+			case PLPGSQL_DTYPE_PROMISE:
+				{
+					PLpgSQL_var *var = (PLpgSQL_var *) d;
+
+					size_expr(var->default_val, &plans_total);
+					size_expr(var->cursor_explicit_expr, &plans_total);
+				}
+				break;
+			case PLPGSQL_DTYPE_ROW:
+			case PLPGSQL_DTYPE_RECFIELD:
+				break;
+			case PLPGSQL_DTYPE_REC:
+				{
+					PLpgSQL_rec *rec = (PLpgSQL_rec *) d;
+
+					size_expr(rec->default_val, &plans_total);
+				}
+				break;
+			default:
+				elog(ERROR, "unrecognized data type: %d", d->dtype);
+		}
+	}
+
+	size_stmt((PLpgSQL_stmt *) func->action, &plans_total);
+	func->plans_memsize = plans_total;
+
+	return total + plans_total;
+}
+
 
 /**********************************************************************
  * Debug functions for analyzing the compiled code

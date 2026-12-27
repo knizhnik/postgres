@@ -211,6 +211,7 @@ static void sql_compile_callback(FunctionCallInfo fcinfo,
 								 CachedFunction *cfunc,
 								 bool forValidator);
 static void sql_delete_callback(CachedFunction *cfunc);
+static Size sql_size_callback(CachedFunction *cfunc);
 static void sql_postrewrite_callback(List *querytree_list, void *arg);
 static void postquel_start(execution_state *es, SQLFunctionCachePtr fcache);
 static bool postquel_getnext(execution_state *es, SQLFunctionCachePtr fcache);
@@ -603,6 +604,7 @@ init_sql_fcache(FunctionCallInfo fcinfo, bool lazyEvalOK)
 								(CachedFunction *) fcache->func,
 								sql_compile_callback,
 								sql_delete_callback,
+								sql_size_callback,
 								sizeof(SQLFunctionHashEntry),
 								true,
 								false);
@@ -619,6 +621,8 @@ init_sql_fcache(FunctionCallInfo fcinfo, bool lazyEvalOK)
 		{
 			Assert(fcache->func->cfunc.use_count > 0);
 			fcache->func->cfunc.use_count--;
+			if (fcache->func->cfunc.use_count == 0)
+				cached_function_notify_unused();
 		}
 		fcache->func = func;
 		func->cfunc.use_count++;
@@ -700,6 +704,8 @@ init_execution_state(SQLFunctionCachePtr fcache)
 								  fcache->paramLI,
 								  fcache->cowner,
 								  NULL);
+	if (unlikely(function_cache_max_size > 0))
+		cached_function_refresh_size(&fcache->func->cfunc);
 
 	/*
 	 * If necessary, make esarray[] bigger to hold the needed state.
@@ -1025,6 +1031,8 @@ prepare_next_query(SQLFunctionHashEntry *func)
 		MemoryContextDelete(func->pcontext);
 		func->pcontext = NULL;
 	}
+
+	cached_function_refresh_size(&func->cfunc);
 }
 
 /*
@@ -1232,6 +1240,36 @@ sql_delete_callback(CachedFunction *cfunc)
 	if (func->hcontext)
 		MemoryContextDelete(func->hcontext);
 	func->hcontext = NULL;
+}
+
+/*
+ * Size callback for funccache.c.
+ *
+ * Returns the memory owned by this SQLFunctionHashEntry: its header,
+ * hcontext (which includes pcontext as a child while present), and each
+ * CachedPlanSource's context and generic plan context.
+ */
+static Size
+sql_size_callback(CachedFunction *cfunc)
+{
+	SQLFunctionHashEntry *func = (SQLFunctionHashEntry *) cfunc;
+	Size		total = sizeof(SQLFunctionHashEntry);
+	ListCell   *lc;
+
+	if (func->hcontext)
+		total += MemoryContextMemAllocated(func->hcontext, true);
+
+	foreach(lc, func->plansource_list)
+	{
+		CachedPlanSource *ps = (CachedPlanSource *) lfirst(lc);
+
+		if (ps->context)
+			total += MemoryContextMemAllocated(ps->context, true);
+		if (ps->gplan && ps->gplan->context)
+			total += MemoryContextMemAllocated(ps->gplan->context, true);
+	}
+
+	return total;
 }
 
 /*
@@ -2021,6 +2059,8 @@ RemoveSQLFunctionCache(void *arg)
 	{
 		Assert(fcache->func->cfunc.use_count > 0);
 		fcache->func->cfunc.use_count--;
+		if (fcache->func->cfunc.use_count == 0)
+			cached_function_notify_unused();
 		/* This should be unnecessary, but let's just be sure: */
 		fcache->func = NULL;
 	}

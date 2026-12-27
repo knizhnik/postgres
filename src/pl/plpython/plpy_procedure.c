@@ -131,11 +131,17 @@ PLy_procedure_get(FunctionCallInfo fcinfo, bool forValidator)
 	 * assume that we'll build a new hash entry if the composite rowtype
 	 * changes.
 	 */
+	/*
+	 * PL/Python procedures expose session-persistent user state via the SD
+	 * dictionary (proc->statics), so pass NULL for scallback to opt out of
+	 * eviction under function_cache_max_size.
+	 */
 	proc = (PLyProcedure *)
 		cached_function_compile(fcinfo,
 								(CachedFunction *) pcache->proc,
 								PLy_compile_callback,
 								PLy_delete_callback,
+								NULL,
 								sizeof(PLyProcedure),
 								true,
 								forValidator);

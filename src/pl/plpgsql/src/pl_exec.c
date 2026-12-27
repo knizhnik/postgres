@@ -344,6 +344,8 @@ static void exec_eval_cleanup(PLpgSQL_execstate *estate);
 
 static void exec_prepare_plan(PLpgSQL_execstate *estate,
 							  PLpgSQL_expr *expr, int cursorOptions);
+static void plpgsql_update_expr_memsize(PLpgSQL_execstate *estate,
+										PLpgSQL_expr *expr);
 static void exec_simple_check_plan(PLpgSQL_execstate *estate, PLpgSQL_expr *expr);
 static bool exec_is_simple_query(PLpgSQL_expr *expr);
 static void exec_save_simple_expr(PLpgSQL_expr *expr, CachedPlan *cplan);
@@ -2284,6 +2286,9 @@ exec_stmt_call(PLpgSQL_execstate *estate, PLpgSQL_stmt_call *stmt)
 		elog(ERROR, "SPI_execute_plan_extended failed executing query \"%s\": %s",
 			 expr->query, SPI_result_code_string(rc));
 
+	if (unlikely(function_cache_max_size > 0))
+		plpgsql_update_expr_memsize(estate, expr);
+
 	after_lxid = MyProc->vxid.lxid;
 
 	if (before_lxid != after_lxid)
@@ -2350,6 +2355,8 @@ make_callstmt_target(PLpgSQL_execstate *estate, PLpgSQL_expr *expr)
 	 * already stale and needs to be updated.
 	 */
 	cplan = SPI_plan_get_cached_plan(expr->plan);
+	if (unlikely(function_cache_max_size > 0))
+		plpgsql_update_expr_memsize(estate, expr);
 	if (cplan == NULL || list_length(cplan->stmt_list) != 1)
 		elog(ERROR, "query for CALL statement is not a CallStmt");
 	pstmt = linitial_node(PlannedStmt, cplan->stmt_list);
@@ -2998,6 +3005,9 @@ exec_stmt_forc(PLpgSQL_execstate *estate, PLpgSQL_stmt_forc *stmt)
 	if (portal == NULL)
 		elog(ERROR, "could not open cursor: %s",
 			 SPI_result_code_string(SPI_result));
+
+	if (unlikely(function_cache_max_size > 0))
+		plpgsql_update_expr_memsize(estate, query);
 
 	/*
 	 * If cursor variable was NULL, store the generated portal name in it,
@@ -3662,6 +3672,8 @@ exec_stmt_return_query(PLpgSQL_execstate *estate,
 		if (rc < 0)
 			elog(ERROR, "SPI_execute_plan_extended failed executing query \"%s\": %s",
 				 expr->query, SPI_result_code_string(rc));
+		if (unlikely(function_cache_max_size > 0))
+			plpgsql_update_expr_memsize(estate, expr);
 	}
 	else
 	{
@@ -4250,6 +4262,38 @@ exec_prepare_plan(PLpgSQL_execstate *estate,
 
 	/* Check to see if it's a simple expression */
 	exec_simple_check_plan(estate, expr);
+
+	/* Update function cache memory accounting */
+	plpgsql_update_expr_memsize(estate, expr);
+}
+
+/*
+ * Incrementally update the function cache's memory accounting after an
+ * expression's SPI plan is prepared or may have gained/replaced a generic plan.
+ */
+static void
+plpgsql_update_expr_memsize(PLpgSQL_execstate *estate, PLpgSQL_expr *expr)
+{
+	PLpgSQL_function *func = estate->func;
+	Size		new_sz;
+	Size		total;
+
+	/* Inline DO blocks are not stored in funccache */
+	if (func->cfunc.fn_hashkey == NULL)
+		return;
+
+	new_sz = expr->plan ? SPI_plan_memsize(expr->plan) : 0;
+	if (new_sz == expr->plan_memsize)
+		return;
+
+	Assert(func->plans_memsize >= expr->plan_memsize);
+	func->plans_memsize = func->plans_memsize - expr->plan_memsize + new_sz;
+	expr->plan_memsize = new_sz;
+
+	total = sizeof(PLpgSQL_function) +
+		(func->fn_cxt ? MemoryContextMemAllocated(func->fn_cxt, true) : 0) +
+		func->plans_memsize;
+	cached_function_set_size(&func->cfunc, total);
 }
 
 
@@ -4417,6 +4461,9 @@ exec_stmt_execsql(PLpgSQL_execstate *estate,
 	 */
 	rc = SPI_execute_plan_with_paramlist(expr->plan, paramLI,
 										 estate->readonly_func, tcount);
+
+	if (unlikely(function_cache_max_size > 0))
+		plpgsql_update_expr_memsize(estate, expr);
 
 	/*
 	 * Check for error, and set FOUND if appropriate (for historical reasons
@@ -4934,6 +4981,9 @@ exec_stmt_open(PLpgSQL_execstate *estate, PLpgSQL_stmt_open *stmt)
 	if (portal == NULL)
 		elog(ERROR, "could not open cursor: %s",
 			 SPI_result_code_string(SPI_result));
+
+	if (unlikely(function_cache_max_size > 0))
+		plpgsql_update_expr_memsize(estate, query);
 
 	/*
 	 * If cursor variable was NULL, store the generated portal name in it,
@@ -5960,6 +6010,8 @@ exec_run_select(PLpgSQL_execstate *estate,
 		if (*portalP == NULL)
 			elog(ERROR, "could not open implicit cursor for query \"%s\": %s",
 				 expr->query, SPI_result_code_string(SPI_result));
+		if (unlikely(function_cache_max_size > 0))
+			plpgsql_update_expr_memsize(estate, expr);
 		exec_eval_cleanup(estate);
 		return SPI_OK_CURSOR;
 	}
@@ -5969,6 +6021,8 @@ exec_run_select(PLpgSQL_execstate *estate,
 	 */
 	rc = SPI_execute_plan_with_paramlist(expr->plan, paramLI,
 										 estate->readonly_func, maxtuples);
+	if (unlikely(function_cache_max_size > 0))
+		plpgsql_update_expr_memsize(estate, expr);
 	if (rc != SPI_OK_SELECT)
 	{
 		/*
@@ -6267,6 +6321,9 @@ exec_eval_simple_expr(PLpgSQL_execstate *estate,
 		oldcontext = MemoryContextSwitchTo(get_eval_mcontext(estate));
 		cplan = SPI_plan_get_cached_plan(expr->plan);
 		MemoryContextSwitchTo(oldcontext);
+
+		if (unlikely(function_cache_max_size > 0))
+			plpgsql_update_expr_memsize(estate, expr);
 
 		/*
 		 * We can't get a failure here, because the number of

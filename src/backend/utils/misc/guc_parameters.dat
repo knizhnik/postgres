@@ -1147,6 +1147,17 @@
   boot_val => 'true',
 },
 
+{ name => 'function_cache_max_size', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'Sets a soft limit on the size of compiled functions cached in each backend.',
+  long_desc => '0 means no limit.',
+  flags => 'GUC_UNIT_KB',
+  variable => 'function_cache_max_size',
+  boot_val => '0',
+  min => '0',
+  max => 'MAX_KILOBYTES',
+  assign_hook => 'assign_function_cache_max_size',
+},
+
 { name => 'geqo', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_GEQO',
   short_desc => 'Enables genetic query optimization.',
   long_desc => 'This algorithm attempts to do planning without exhaustive searching.',
