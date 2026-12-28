@@ -93,13 +93,15 @@ static void plpgsql_start_datums(void);
 static void plpgsql_finish_datums(PLpgSQL_function *function);
 
 /*
- * Per-FmgrInfo link to a cached PLpgSQL_function, registered in fn_mcxt so
- * funccache.c knows when no fn_extra pointers remain and can pfree evicted
- * PLpgSQL_function structs.
+ * Per-FmgrInfo pointer to a cached PLpgSQL_function, with a reset callback in
+ * fn_mcxt.  "linked" means the pointer is counted in the function's
+ * link_count, so funccache.c keeps the struct allocated while we hold it.
+ * See funccache_links_required.
  */
 typedef struct PLpgSQL_fn_extra
 {
 	PLpgSQL_function *func;
+	bool		linked;
 	MemoryContextCallback mcb;
 } PLpgSQL_fn_extra;
 
@@ -108,9 +110,10 @@ RemovePLpgSQLFnExtra(void *arg)
 {
 	PLpgSQL_fn_extra *link = (PLpgSQL_fn_extra *) arg;
 
-	if (link->func != NULL)
+	if (link->linked)
 	{
 		cached_function_unref_link(&link->func->cfunc);
+		link->linked = false;
 		link->func = NULL;
 	}
 }
@@ -129,15 +132,25 @@ PLpgSQL_function *
 plpgsql_compile(FunctionCallInfo fcinfo, bool forValidator)
 {
 	PLpgSQL_fn_extra *link = (PLpgSQL_fn_extra *) fcinfo->flinfo->fn_extra;
-	PLpgSQL_function *prev = (!forValidator && link) ? link->func : NULL;
+	PLpgSQL_function *prev = NULL;
 	PLpgSQL_function *function;
 	CachedFunctionSizeCallback scallback;
+
+	/*
+	 * An unlinked pointer saved before function_cache_max_size was first
+	 * enabled may point to a struct that has since been freed, so look the
+	 * function up again instead of reading it.
+	 */
+	if (!forValidator && link &&
+		(link->linked || !funccache_links_required))
+		prev = link->func;
 
 	/*
 	 * funccache.c manages re-use and eviction of PLpgSQL_function caches.
 	 *
 	 * We store a small PLpgSQL_fn_extra wrapper in fn_mcxt with a reset
-	 * callback so funccache.c can track fn_extra references and free evicted
+	 * callback.  Once function_cache_max_size has been enabled, the wrapper
+	 * links to the function, so funccache.c can free evicted
 	 * PLpgSQL_function headers once no FmgrInfo points to them.  Also, we
 	 * don't need to make the cache key depend on composite result type (at
 	 * least for now).
@@ -176,12 +189,15 @@ plpgsql_compile(FunctionCallInfo fcinfo, bool forValidator)
 											   &link->mcb);
 			fcinfo->flinfo->fn_extra = link;
 		}
-		if (link->func != function)
+		if (link->func != function ||
+			link->linked != funccache_links_required)
 		{
-			if (link->func != NULL)
+			if (link->linked)
 				cached_function_unref_link(&link->func->cfunc);
 			link->func = function;
-			cached_function_ref_link(&function->cfunc);
+			link->linked = funccache_links_required;
+			if (link->linked)
+				cached_function_ref_link(&function->cfunc);
 		}
 	}
 

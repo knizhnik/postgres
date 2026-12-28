@@ -37,6 +37,15 @@
 /* GUC parameter (kilobytes, 0 = unlimited) */
 int			function_cache_max_size = 0;
 
+/*
+ * True once function_cache_max_size has been non-zero in this backend; never
+ * reset.  Until then nothing frees a CachedFunction header, so callers may keep
+ * pointers to them without cached_function_ref_link().  It stays set if the
+ * limit returns to 0: eviction may already have freed headers under unlinked
+ * pointers, and releasing the last link still frees a header.
+ */
+bool		funccache_links_required = false;
+
 #define FUNCCACHE_EVICT_MAX_HEADROOM	(256 * 1024)
 #define FUNCCACHE_MAX_ACCESS_COUNT		3
 
@@ -778,6 +787,8 @@ assign_function_cache_max_size(int newval, void *extra)
 
 	if (newval > 0)
 	{
+		funccache_links_required = true;
+
 		/*
 		 * While function_cache_max_size was 0, entries were added to the
 		 * CLOCK list with fn_memsize == 0 to avoid accounting overhead; fill
@@ -836,7 +847,8 @@ FuncCacheGetLimitStats(uint64 *bytes, int64 *nentries,
  * and link_count == 0; callers that store the pointer in fn_extra
  * must either keep use_count > 0 for the pointer's entire lifetime
  * (e.g., via a MemoryContextCallback in fn_mcxt) or bracket the stored
- * pointer with cached_function_ref_link() / cached_function_unref_link().
+ * pointer with cached_function_ref_link() / cached_function_unref_link()
+ * (see funccache_links_required).
  *
  * ccallback and dcallback are function-language-specific callbacks to
  * compile and delete a cached function entry.  dcallback can be NULL

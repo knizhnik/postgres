@@ -471,10 +471,12 @@ is($s->query_safe("SELECT '[1,10]'::fc_pl_rng2 @> 7"), 't',
 	'fc_pl_rng2 sees CREATE OR REPLACE on long-lived typcache FmgrInfo');
 $s->quit;
 
-# Path D (at default function_cache_max_size = 0): failed recompile while
+# Path D (limit enabled once, then back to 0): failed recompile while
 # long-lived TypeCacheEntry fn_extra links exist must preserve link_count across
 # the in-place header reuse and recover cleanly once a valid body is restored.
 $s = $node->background_psql('postgres', on_error_stop => 0);
+$s->query_safe("SET function_cache_max_size = '64kB'");
+$s->query_safe('SET function_cache_max_size = 0');
 is($s->query_safe("SELECT '[1,10]'::fc_pl_rng1 @> 5"), 't',
 	'Path D: fc_pl_rng1 link populated at limit 0');
 is($s->query_safe("SELECT '[1,10]'::fc_pl_rng2 @> 5"), 't',
@@ -519,6 +521,31 @@ is($s->query_safe("SELECT '[1,10]'::fc_pl_rng2 @> 5"), 't',
 	'Path D: fc_pl_rng2 recovers after restoring valid body');
 is($s->query_safe("SELECT fc_pl_cmp(1, 2)"), '-1',
 	'Path D: direct call recovers after restoring valid body');
+$s->quit;
+
+# Path E: fn_extra pointers saved before the limit was first enabled hold no
+# link, so eviction frees the header under them.  They must not be read again,
+# even after the limit is back at 0.
+$s = $node->background_psql('postgres');
+is($s->query_safe("SELECT '[1,10]'::fc_pl_rng1 @> 5"), 't',
+	'Path E: fc_pl_rng1 pointer saved while limit never enabled');
+is($s->query_safe("SELECT '[1,10]'::fc_pl_rng2 @> 5"), 't',
+	'Path E: fc_pl_rng2 pointer saved while limit never enabled');
+$s->query_safe("SET function_cache_max_size = '64kB'");
+for my $i (0 .. 25)
+{
+	$s->query_safe("SELECT fc_pl_$i(1)");
+}
+$compiles_before_reuse =
+  $s->query_safe('SELECT funccache_compiles FROM pg_cache_stats()');
+$s->query_safe('SET function_cache_max_size = 0');
+is($s->query_safe("SELECT '[2,8]'::fc_pl_rng1 @> 4"), 't',
+	'Path E: fc_pl_rng1 works after its unlinked entry was evicted');
+is($s->query_safe("SELECT '[2,8]'::fc_pl_rng2 @> 4"), 't',
+	'Path E: fc_pl_rng2 works after its unlinked entry was evicted');
+is($s->query_safe('SELECT funccache_compiles FROM pg_cache_stats()'),
+	$compiles_before_reuse + 1,
+	'Path E: fc_pl_cmp was evicted and recompiled once for both pointers');
 $s->quit;
 
 # ---------------------------------------------------------------------------

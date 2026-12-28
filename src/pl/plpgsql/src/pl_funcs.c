@@ -760,8 +760,8 @@ plpgsql_free_function_memory(PLpgSQL_function *func)
 
 	/*
 	 * And finally, release all subsidiary memory.  The PLpgSQL_function
-	 * struct itself is managed by funccache.c and freed once no fn_extra
-	 * links (link_count == 0) reference it.
+	 * struct itself is not freed here: funccache.c owns it for cached
+	 * functions, and inline blocks keep it in the caller's context.
 	 */
 	if (func->fn_cxt)
 		MemoryContextDelete(func->fn_cxt);

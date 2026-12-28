@@ -21,6 +21,7 @@
 #include "storage/itemptr.h"
 
 extern PGDLLIMPORT int function_cache_max_size;
+extern PGDLLIMPORT bool funccache_links_required;
 
 struct CachedFunctionHashKey;	/* forward references */
 struct CachedFunction;
@@ -164,11 +165,15 @@ extern CachedFunction *cached_function_compile(FunctionCallInfo fcinfo,
 											   bool forValidator);
 /*
  * Reference tracking for callers that store a CachedFunction pointer in
- * fn_extra without keeping use_count > 0 across calls.  An unhashed struct
- * whose storage has been released (evicted, superseded after a pg_proc change,
- * or left empty by a failed recompile) is pfree()'d as soon as
- * use_count == 0 && link_count == 0, regardless of scallback or
- * function_cache_max_size.
+ * fn_extra without keeping use_count > 0 across calls.  A struct is pfree()'d
+ * when it is evicted with link_count == 0, or when releasing the last link
+ * finds it unused, unhashed and its storage already released (after eviction,
+ * a pg_proc change, or a failed recompile), whatever function_cache_max_size
+ * is then.
+ *
+ * A caller may store a pointer without taking a link while
+ * funccache_links_required is false, but must not dereference that pointer
+ * once it is true.
  */
 extern void cached_function_ref_link(CachedFunction *function);
 extern void cached_function_unref_link(CachedFunction *function);
