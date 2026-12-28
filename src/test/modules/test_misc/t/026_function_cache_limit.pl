@@ -758,5 +758,91 @@ if ($has_plpython)
 	$s->quit;
 }
 
+# ---------------------------------------------------------------------------
+# 14. The last fn_extra link to an entry is released while the entry is being
+#     rebuilt in place
+# ---------------------------------------------------------------------------
+# A partition support function's FmgrInfo lives as long as the relcache entry,
+# which an invalidation can destroy while the function is being recompiled.
+# Blocking the compile on a table lock makes the invalidation arrive in the
+# middle of it.
+$node->safe_psql(
+	'postgres', q{
+CREATE TABLE fc_lockme (x int);
+CREATE FUNCTION fc_hash(v int4, seed int8) RETURNS int8
+  LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN v; END $$;
+CREATE OPERATOR CLASS fc_hash_ops FOR TYPE int4 USING hash AS
+  OPERATOR 1 =, FUNCTION 2 fc_hash(int4, int8);
+CREATE TABLE fc_part (a int) PARTITION BY HASH (a fc_hash_ops);
+CREATE TABLE fc_part0 PARTITION OF fc_part
+  FOR VALUES WITH (MODULUS 1, REMAINDER 0);
+});
+
+my $replace_fc_hash = sub {
+	my ($body) = @_;
+	$node->safe_psql(
+		'postgres', qq{
+SET check_function_bodies = off;
+CREATE OR REPLACE FUNCTION fc_hash(v int4, seed int8) RETURNS int8
+  LANGUAGE plpgsql IMMUTABLE AS \$\$ $body \$\$;
+});
+};
+
+# Returns the session and the output of the call that recompiled fc_hash.
+my $recompile_across_inval = sub {
+	my ($body, $column) = @_;
+
+	# The first compile must not look up fc_lockme, or the second one would
+	# find it cached and take no lock.
+	$replace_fc_hash->('BEGIN RETURN v; END');
+	my $session = $node->background_psql('postgres', on_error_stop => 0);
+	$session->query_safe("SET function_cache_max_size = '1MB'");
+	# Link fc_hash from the partition key of fc_part.
+	$session->query_safe('INSERT INTO fc_part (a) VALUES (1)');
+	$replace_fc_hash->($body);
+
+	my $locker = $node->background_psql('postgres');
+	$locker->query_safe('BEGIN; LOCK TABLE fc_lockme');
+	$session->query_until(qr/started/,
+		"\\echo started\nSELECT fc_hash(7, 0);\n");
+	$node->poll_query_until(
+		'postgres', q{
+SELECT count(*) > 0 FROM pg_locks
+WHERE relation = 'fc_lockme'::regclass AND NOT granted
+}) or die "recompile of fc_hash did not block on fc_lockme";
+	$node->safe_psql('postgres',
+		"ALTER TABLE fc_part ADD COLUMN $column int");
+	$locker->query_safe('COMMIT');
+	$locker->quit;
+
+	my ($output) = $session->query("SELECT 'done'");
+	return ($session, $output);
+};
+
+my ($session, $output) =
+  $recompile_across_inval->('DECLARE r fc_lockme; BEGIN RETURN v; END', 'b');
+is($session->{stderr}, '',
+	'recompile survives the release of its last link');
+is($output, "7\ndone", 'recompiled function returns its result');
+$session->{stderr} = '';
+is($session->query_safe('SELECT fc_hash(8, 0)'),
+	'8', 'the rebuilt entry can be called again');
+is($session->query_safe('SELECT funccache_compiles FROM pg_cache_stats()'),
+	'2', 'the rebuilt entry stays cached');
+$session->quit;
+
+($session, $output) = $recompile_across_inval->(
+	'DECLARE r fc_lockme; x fc_no_such_type; BEGIN RETURN v; END', 'c');
+like(
+	$session->{stderr},
+	qr/type "fc_no_such_type" does not exist/,
+	'recompile that fails after losing its last link reports the error');
+$session->{stderr} = '';
+$replace_fc_hash->('BEGIN RETURN v; END');
+$session->query_safe('INSERT INTO fc_part (a) VALUES (2)');
+is($session->query_safe('SELECT fc_hash(8, 0)'),
+	'8', 'function recovers after a failed recompile');
+$session->quit;
+
 $node->stop;
 done_testing();

@@ -896,6 +896,7 @@ cached_function_compile(FunctionCallInfo fcinfo,
 	bool		function_valid = false;
 	bool		hashkey_valid = false;
 	bool		new_function = false;
+	bool		held_link;
 
 	/*
 	 * Lookup the pg_proc tuple by Oid; we'll need it in any case
@@ -1038,12 +1039,23 @@ recheck:
 		}
 
 		/*
+		 * A reused struct is out of the hash table while it is rebuilt, so
+		 * cached_function_unref_link() would free it if its last fn_extra
+		 * link were released during compilation (for example, by a relcache
+		 * invalidation).  Hold a link of our own until it is back.
+		 */
+		held_link = !new_function && function->link_count > 0;
+		if (held_link)
+			function->link_count++;
+
+		/*
 		 * However, if function compilation fails, we'd like not to leak the
 		 * function struct, so use a PG_TRY block to prevent that.  (It's up
 		 * to the compile callback function to avoid its own internal leakage
-		 * in such cases.)  Unfortunately, freeing the struct is only safe if
-		 * we just allocated it: otherwise there are probably fn_extra
-		 * pointers to it.
+		 * in such cases.)  A struct we just allocated can simply be freed.  A
+		 * reused one may still have fn_extra pointers to it: releasing our
+		 * link frees it only if theirs are all gone, and one that had no link
+		 * stays, since there may be pointers to it that hold none.
 		 */
 		PG_TRY();
 		{
@@ -1056,6 +1068,8 @@ recheck:
 		{
 			if (new_function)
 				pfree(function);
+			else if (held_link)
+				cached_function_unref_link(function);
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
@@ -1074,6 +1088,8 @@ recheck:
 		 * Add the completed struct to the hash table and CLOCK list.
 		 */
 		cfunc_hashtable_insert(function, &hashkey);
+		if (held_link)
+			function->link_count--;
 		FuncCacheCompiles++;
 		if (scallback != NULL)
 			cfunc_clock_insert(function);
