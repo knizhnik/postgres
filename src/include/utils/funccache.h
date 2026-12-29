@@ -17,7 +17,11 @@
 
 #include "access/htup_details.h"
 #include "fmgr.h"
+#include "lib/ilist.h"
 #include "storage/itemptr.h"
+
+extern PGDLLIMPORT int function_cache_max_size;
+extern PGDLLIMPORT bool funccache_links_required;
 
 struct CachedFunctionHashKey;	/* forward references */
 struct CachedFunction;
@@ -40,9 +44,30 @@ typedef void (*CachedFunctionCompileCallback) (FunctionCallInfo fcinfo,
 
 /*
  * Callback called when discarding a cache entry.  Free any free-able
- * subsidiary data of cfunc, but not the struct CachedFunction itself.
+ * subsidiary data of cfunc, but not the struct CachedFunction itself
+ * (on eviction, funccache.c frees it once use_count and link_count are zero).
+ *
+ * When a non-NULL CachedFunctionSizeCallback is registered, this callback
+ * may be invoked during transaction end (AtEOXact_FuncCache()) when no
+ * transaction or resource owner is active; it must not throw an ERROR,
+ * acquire locks, access system catalogs, or allocate memory.
  */
 typedef void (*CachedFunctionDeleteCallback) (struct CachedFunction *cfunc);
+
+/*
+ * Callback returning the memory (in bytes) currently owned by cfunc,
+ * including the CachedFunction struct itself, its compilation context, and
+ * any saved plans it references.  Passing NULL opts out of eviction under
+ * function_cache_max_size (e.g. for PL/Python, whose per-procedure Python
+ * globals and Py_XDECREF() teardown cannot safely be evicted at transaction
+ * end).
+ *
+ * This callback may be invoked from AtEOXact_FuncCache() and from the
+ * function_cache_max_size GUC assign hook (including during transaction
+ * abort); it must not throw an ERROR, acquire locks, access catalogs,
+ * allocate memory, or re-enter funccache.c.
+ */
+typedef Size (*CachedFunctionSizeCallback) (struct CachedFunction *cfunc);
 
 /*
  * Hash lookup key for functions.  This must account for all aspects
@@ -110,20 +135,74 @@ typedef struct CachedFunction
 	/* xmin and ctid of function's pg_proc row; used to detect invalidation */
 	TransactionId fn_xmin;
 	ItemPointerData fn_tid;
-	/* deletion callback */
+	/* deletion and size callbacks */
 	CachedFunctionDeleteCallback dcallback;
+	CachedFunctionSizeCallback scallback;
 
 	/* this field changes when the function is used: */
 	uint64		use_count;
+
+	/*
+	 * number of cached_function_ref_link() references (fn_extra pointers kept
+	 * without holding use_count, e.g. PL/pgSQL)
+	 */
+	uint64		link_count;
+
+	/* bookkeeping for function_cache_max_size; managed by funccache.c only */
+	dlist_node	clock_node;
+	Size		fn_memsize;
+	uint32		fn_cache_tick;	/* funccache_tick of last access */
+	uint8		fn_cache_count; /* capped count of accessing transactions (0..3) */
 } CachedFunction;
 
 extern CachedFunction *cached_function_compile(FunctionCallInfo fcinfo,
 											   CachedFunction *function,
 											   CachedFunctionCompileCallback ccallback,
 											   CachedFunctionDeleteCallback dcallback,
+											   CachedFunctionSizeCallback scallback,
 											   Size cacheEntrySize,
 											   bool includeResultType,
 											   bool forValidator);
+/*
+ * Reference tracking for callers that store a CachedFunction pointer in
+ * fn_extra without keeping use_count > 0 across calls.  A struct is pfree()'d
+ * when it is evicted with link_count == 0, or when releasing the last link
+ * finds it unused, unhashed and its storage already released (after eviction,
+ * a pg_proc change, or a failed recompile), whatever function_cache_max_size
+ * is then.
+ *
+ * A caller may store a pointer without taking a link while
+ * funccache_links_required is false, but must not dereference that pointer
+ * once it is true.
+ */
+extern void cached_function_ref_link(CachedFunction *function);
+extern void cached_function_unref_link(CachedFunction *function);
+
+/*
+ * Incremental and full size-accounting helpers for languages whose cached
+ * function memory grows after compilation (e.g., as plans are prepared).
+ */
+extern void cached_function_set_size(CachedFunction *function, Size new_size);
+extern void cached_function_refresh_size(CachedFunction *function);
+
+/*
+ * Notify funccache.c that an evictable entry's use_count has dropped to zero,
+ * re-arming transaction-end eviction if a prior sweep found only pinned entries.
+ */
+extern void cached_function_notify_unused(void);
+
+/*
+ * Permanently opt an already-compiled function out of function_cache_max_size
+ * eviction (removing it from the CLOCK list and clearing scallback).  Used
+ * when a PL/pgSQL instrumentation plugin is loaded mid-session and may retain
+ * raw PLpgSQL_function pointers across calls.
+ */
+extern void cached_function_disable_eviction(CachedFunction *function);
+
+/* Transaction-end eviction hook and pg_cache_stats() reporter */
+extern void AtEOXact_FuncCache(void);
+extern void FuncCacheGetLimitStats(uint64 *bytes, int64 *nentries,
+								   uint64 *compiles, uint64 *evictions);
 extern void cfunc_resolve_polymorphic_argtypes(int numargs,
 											   Oid *argtypes,
 											   char *argmodes,

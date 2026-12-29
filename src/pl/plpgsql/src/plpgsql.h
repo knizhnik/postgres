@@ -249,6 +249,7 @@ typedef struct PLpgSQL_expr
 	 * as zeroes/NULLs until we first parse/plan the query.
 	 */
 	SPIPlanPtr	plan;			/* plan, or NULL if not made yet */
+	Size		plan_memsize;	/* last accounted SPI_plan_memsize(plan) */
 	Bitmapset  *paramnos;		/* all dnos referenced by this query */
 
 	/* fields for "simple expression" fast-path execution: */
@@ -964,6 +965,7 @@ typedef struct PLpgSQL_function
 	PLpgSQL_trigtype fn_is_trigger;
 	Oid			fn_input_collation;
 	MemoryContext fn_cxt;
+	Size		plans_memsize;	/* sum of expr->plan_memsize for this func */
 
 	Oid			fn_rettype;
 	int			fn_rettyplen;
@@ -1300,6 +1302,7 @@ extern const char *plpgsql_getdiag_kindname(PLpgSQL_getdiag_kind kind);
 extern void plpgsql_mark_local_assignment_targets(PLpgSQL_function *func);
 extern void plpgsql_free_function_memory(PLpgSQL_function *func);
 extern void plpgsql_delete_callback(CachedFunction *cfunc);
+extern Size plpgsql_size_callback(CachedFunction *cfunc);
 extern void plpgsql_dumptree(PLpgSQL_function *func);
 
 /*

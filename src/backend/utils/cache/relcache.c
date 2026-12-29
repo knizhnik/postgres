@@ -89,6 +89,7 @@
 #include "utils/catcache.h"
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
+#include "utils/funccache.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -3432,24 +3433,28 @@ RelCacheGetLimitStats(uint64 *bytes, int64 *nentries, uint64 *builds,
 }
 
 /*
- * pg_cache_stats - SQL-callable report of catcache, relcache, and shared L2
- * cache sizes and hit/miss/eviction counters.
+ * pg_cache_stats - SQL-callable report of catcache, relcache, function cache,
+ * and shared L2 cache sizes and hit/miss/eviction counters.
  */
 Datum
 pg_cache_stats(PG_FUNCTION_ARGS)
 {
 	TupleDesc	tupdesc;
-	Datum		values[22];
-	bool		nulls[22] = {false};
+	Datum		values[26];
+	bool		nulls[26] = {false};
 	uint64		cbytes,
 				cloads,
 				cevict,
 				rbytes,
 				rbuilds,
-				revict;
+				revict,
+				fbytes,
+				fcompiles,
+				fevict;
 	int64		ctuples,
 				clists,
-				rentries;
+				rentries,
+				fentries;
 	ShCacheStats shstats;
 
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
@@ -3457,6 +3462,7 @@ pg_cache_stats(PG_FUNCTION_ARGS)
 
 	CatCacheGetLimitStats(&cbytes, &ctuples, &clists, &cloads, &cevict);
 	RelCacheGetLimitStats(&rbytes, &rentries, &rbuilds, &revict);
+	FuncCacheGetLimitStats(&fbytes, &fentries, &fcompiles, &fevict);
 	SharedCacheGetStats(&shstats);
 
 	values[0] = Int64GetDatum((int64) cbytes);
@@ -3481,6 +3487,10 @@ pg_cache_stats(PG_FUNCTION_ARGS)
 	values[19] = Int64GetDatum((int64) shstats.invals);
 	values[20] = Int64GetDatum((int64) shstats.plan_hits);
 	values[21] = Int64GetDatum((int64) shstats.plan_misses);
+	values[22] = Int64GetDatum((int64) fbytes);
+	values[23] = Int64GetDatum(fentries);
+	values[24] = Int64GetDatum((int64) fcompiles);
+	values[25] = Int64GetDatum((int64) fevict);
 
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }

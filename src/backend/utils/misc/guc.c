@@ -5382,6 +5382,7 @@ guc_ignored_for_plan_cache(const char *name)
 		"default_transaction_deferrable",
 		"default_transaction_isolation",
 		"default_transaction_read_only",
+		"function_cache_max_size",
 		"idle_in_transaction_session_timeout",
 		"idle_session_timeout",
 		"lock_timeout",

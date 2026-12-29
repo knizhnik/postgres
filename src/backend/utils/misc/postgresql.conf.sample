@@ -152,6 +152,7 @@
 #catalog_cache_max_size = 0             # 0 disables per-backend catcache limit
 #relation_cache_max_size = 0            # 0 disables per-backend relcache limit
 #plan_cache_max_size = 0                # 0 disables per-backend plan cache limit
+#function_cache_max_size = 0            # 0 disables per-backend function cache limit
 #shared_cache_max_size = 0              # 0 disables shared L2 metadata cache
 #shared_plan_cache = off                # share generic cached plans in shared L2 cache
 #max_stack_depth = 2MB                  # min 100kB

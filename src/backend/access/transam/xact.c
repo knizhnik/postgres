@@ -64,6 +64,7 @@
 #include "storage/smgr.h"
 #include "utils/builtins.h"
 #include "utils/combocid.h"
+#include "utils/funccache.h"
 #include "utils/guc.h"
 #include "utils/injection_point.h"
 #include "utils/inval.h"
@@ -2560,6 +2561,7 @@ CommitTransaction(void)
 	TopTransactionResourceOwner = NULL;
 
 	AtCommit_Memory();
+	AtEOXact_FuncCache();
 
 	s->fullTransactionId = InvalidFullTransactionId;
 	s->subTransactionId = InvalidSubTransactionId;
@@ -2858,6 +2860,7 @@ PrepareTransaction(void)
 	TopTransactionResourceOwner = NULL;
 
 	AtCommit_Memory();
+	AtEOXact_FuncCache();
 
 	s->fullTransactionId = InvalidFullTransactionId;
 	s->subTransactionId = InvalidSubTransactionId;
@@ -3115,6 +3118,7 @@ CleanupTransaction(void)
 	TopTransactionResourceOwner = NULL;
 
 	AtCleanup_Memory();			/* and transaction memory */
+	AtEOXact_FuncCache();
 
 	s->fullTransactionId = InvalidFullTransactionId;
 	s->subTransactionId = InvalidSubTransactionId;

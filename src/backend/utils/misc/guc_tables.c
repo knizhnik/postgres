@@ -98,6 +98,7 @@
 #include "utils/catcache.h"
 #include "utils/bytea.h"
 #include "utils/float.h"
+#include "utils/funccache.h"
 #include "utils/guc_hooks.h"
 #include "utils/guc_tables.h"
 #include "utils/inval.h"

@@ -130,12 +130,19 @@ PLy_procedure_get(FunctionCallInfo fcinfo, bool forValidator)
 	 * get_call_result_type() when that's composite, so that we can safely
 	 * assume that we'll build a new hash entry if the composite rowtype
 	 * changes.
+	 *
+	 * Pass NULL for scallback to opt out of eviction under
+	 * function_cache_max_size: each PLyProcedure owns per-procedure Python
+	 * globals (proc->globals), and PLy_delete_callback() invokes Py_XDECREF()
+	 * on Python objects, which may run arbitrary finalizers and is not safe
+	 * to call from AtEOXact_FuncCache() outside a transaction.
 	 */
 	proc = (PLyProcedure *)
 		cached_function_compile(fcinfo,
 								(CachedFunction *) pcache->proc,
 								PLy_compile_callback,
 								PLy_delete_callback,
+								NULL,
 								sizeof(PLyProcedure),
 								true,
 								forValidator);

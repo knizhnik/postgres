@@ -408,6 +408,7 @@ CachedFunctionCompileCallback
 CachedFunctionDeleteCallback
 CachedFunctionHashEntry
 CachedFunctionHashKey
+CachedFunctionSizeCallback
 CachedPlan
 CachedPlanSource
 CallContext
@@ -1997,6 +1998,7 @@ PLpgSQL_exception
 PLpgSQL_exception_block
 PLpgSQL_execstate
 PLpgSQL_expr
+PLpgSQL_fn_extra
 PLpgSQL_function
 PLpgSQL_getdiag_kind
 PLpgSQL_if_elsif

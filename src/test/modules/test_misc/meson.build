@@ -34,6 +34,7 @@ tests += {
       't/023_shared_cache_crash_recovery.pl',
       't/024_plan_cache_limit.pl',
       't/025_shared_plan_cache.pl',
+      't/026_function_cache_limit.pl',
     ],
     # The injection points are cluster-wide, so disable installcheck
     'runningcheck': false,

@@ -2187,6 +2187,43 @@ include_dir 'conf.d'
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-function-cache-max-size" xreflabel="function_cache_max_size">
+      <term>
+       <varname>function_cache_max_size</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>function_cache_max_size</varname> configuration parameter</primary>
+       </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Sets a soft limit on the memory used by compiled PL/pgSQL and SQL
+        functions (including their cached plans) in each server process.
+        When it is exceeded, compiled functions that are not currently in use
+        are evicted using a clock sweep and are recompiled when called again.
+        Functions used in the current transaction are kept until it ends, so a
+        single transaction can exceed the limit.  Functions currently in use
+        (or pinned by long-lived caches) still count toward the limit; if they
+        alone exceed it, all other idle functions will be evicted at
+        transaction end.
+        When <xref linkend="guc-plan-cache-max-size"/> is also set, a
+        function's cached plans count toward both limits;
+        <varname>plan_cache_max_size</varname> may discard generic plans and
+        query trees while keeping the compiled function, whereas
+        <varname>function_cache_max_size</varname> evicts the entire compiled
+        function entry.  Functions in other languages, such as PL/Python, are
+        not counted toward this limit and are never evicted by it, nor are
+        PL/pgSQL functions compiled or executed while a
+        <structname>PLpgSQL_plugin</structname> instrumentation extension is
+        active in the session (previously compiled PL/pgSQL functions opt out
+        once touched while the plugin is active).  If this
+        value is specified without units,
+        it is taken as kilobytes.  The default is <literal>0</literal>, which
+        means no limit.  Only superusers and users with the appropriate
+        <literal>SET</literal> privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-shared-cache-max-size" xreflabel="shared_cache_max_size">
       <term>
        <varname>shared_cache_max_size</varname> (<type>integer</type>)

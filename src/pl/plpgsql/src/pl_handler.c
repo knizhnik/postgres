@@ -282,8 +282,20 @@ plpgsql_call_handler(PG_FUNCTION_ARGS)
 	}
 	PG_FINALLY();
 	{
+		/*
+		 * If a PLpgSQL_plugin was loaded while this function was executing,
+		 * opt it out of eviction before releasing use_count in case the
+		 * plugin retained a raw PLpgSQL_function pointer.
+		 */
+		if (unlikely(plpgsql_plugin_ptr != NULL &&
+					 *plpgsql_plugin_ptr != NULL &&
+					 func->cfunc.scallback != NULL))
+			cached_function_disable_eviction(&func->cfunc);
+
 		/* Decrement use-count, restore cur_estate */
 		func->cfunc.use_count--;
+		if (unlikely(function_cache_max_size > 0) && func->cfunc.use_count == 0)
+			cached_function_notify_unused();
 		func->cur_estate = save_cur_estate;
 
 		/* Be sure to release the procedure resowner if any */

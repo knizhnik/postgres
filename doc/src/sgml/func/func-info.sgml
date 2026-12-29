@@ -4002,9 +4002,9 @@ acl      | {postgres=arwdDxtm/postgres,foo=r/postgres}
        </para>
        <para>
         Returns memory usage and activity counters for the calling process's
-        catalog and relation caches and for the cluster-wide shared cache, as
-        shown in <xref linkend="functions-pg-cache-stats"/>.  This function is
-        restricted to superusers and roles with privileges of
+        catalog, relation, and function caches and for the cluster-wide shared
+        cache, as shown in <xref linkend="functions-pg-cache-stats"/>.  This
+        function is restricted to superusers and roles with privileges of
         <literal>pg_read_all_stats</literal> by default.
        </para></entry>
       </row>
@@ -4242,6 +4242,48 @@ acl      | {postgres=arwdDxtm/postgres,foo=r/postgres}
        <para>
         Total generic plan lookups that missed in the shared cache across all
         backends when <xref linkend="guc-shared-plan-cache"/> is enabled.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry role="catalog_table_entry"><para role="column_definition">
+        <structfield>funccache_bytes</structfield> <type>bigint</type>
+       </para>
+       <para>
+        Total bytes currently accounted for evictable compiled functions
+        (PL/pgSQL and SQL functions, including their cached plans) in this
+        backend.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry role="catalog_table_entry"><para role="column_definition">
+        <structfield>funccache_entries</structfield> <type>bigint</type>
+       </para>
+       <para>
+        Number of evictable compiled function cache entries currently held by
+        this backend.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry role="catalog_table_entry"><para role="column_definition">
+        <structfield>funccache_compiles</structfield> <type>bigint</type>
+       </para>
+       <para>
+        Total compilations performed through this backend's function cache
+        since startup (including non-evictable languages such as PL/Python
+        and validator compiles).
+       </para></entry>
+      </row>
+
+      <row>
+       <entry role="catalog_table_entry"><para role="column_definition">
+        <structfield>funccache_evictions</structfield> <type>bigint</type>
+       </para>
+       <para>
+        Total compiled function entries evicted by this backend to stay within
+        <xref linkend="guc-function-cache-max-size"/>.
        </para></entry>
       </row>
      </tbody>
